@@ -24,7 +24,7 @@ struct SettingsView: View {
             case .general: return "battery launch login completion length opacity appearance enable predictions accuracy confidence careful frequent quality"
             case .engine: return "download gguf RAM memory local model"
             case .context: return "privacy screenshots clipboard screen recording accessibility"
-            case .personalization: return "privacy history learning writing erase delete sync iCloud voice name instructions"
+            case .personalization: return "privacy history learning writing erase delete sync iCloud voice name instructions scope reuse phrases app"
             case .textTools: return "autocorrect spelling language macros alternatives synonyms delay"
             case .emoji: return "skin tone gender shortcode"
             case .shortcuts: return "keyboard hotkey accept tab escape"
@@ -507,7 +507,7 @@ private struct AppOverrideDetail: View {
                 Text("Mid-line: show completions even when there's text after the cursor on the same line.")
                     .font(.caption).foregroundStyle(.secondary)
                 TriStatePicker(title: "Autocorrect", value: $override.autocorrectEnabled)
-                TriStatePicker(title: "Learn from my writing here", value: $override.learnFromWriting)
+                TriStatePicker(title: "Learn and reuse my writing here", value: $override.learnFromWriting)
                 TriStatePicker(title: "Disable Tab key", value: $override.disableTabKey,
                               onLabel: "Disabled", offLabel: "Enabled")
                 Text("Turn this on for apps where Tab has important native functionality (e.g. indenting, switching fields).")

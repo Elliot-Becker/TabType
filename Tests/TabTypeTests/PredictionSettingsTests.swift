@@ -38,21 +38,37 @@ final class PredictionSettingsTests: XCTestCase {
         let settings = settings()
         settings.predictionStyle = .careful
         settings.collectTypingHistory = false
+        settings.personalizationScope = .currentApp
         var disabled = AppOverride()
         disabled.enabled = false
         disabled.predictionStyle = "future-style"
         settings.appOverrides = ["test.app": disabled]
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings.syncSnapshot)) as? [String: Any])
         object.removeValue(forKey: "predictionStyle")
+        object.removeValue(forKey: "personalizationScope")
         let legacy = try JSONDecoder().decode(SyncedSettings.self, from: JSONSerialization.data(withJSONObject: object))
         settings.apply(legacy)
         XCTAssertEqual(settings.predictionStyle, .careful)
         XCTAssertFalse(settings.collectTypingHistory)
+        XCTAssertEqual(settings.personalizationScope, .currentApp)
         XCTAssertEqual(settings.appOverrides["test.app"]?.enabled, false)
         object["predictionStyle"] = "future-style"
+        object["personalizationScope"] = "future-scope"
+        settings.personalizationScope = .allApps
         settings.apply(try JSONDecoder().decode(SyncedSettings.self, from: JSONSerialization.data(withJSONObject: object)))
         XCTAssertEqual(settings.predictionStyle, .careful)
+        XCTAssertEqual(settings.personalizationScope, .currentApp)
         XCTAssertFalse(AppPolicyStore.policy(forBundleId: "test.app").isEnabled)
+    }
+
+    func testScopeDefaultsToCurrentAppAndSyncRoundTripPreservesExplicitChoice() throws {
+        let settings = settings()
+        XCTAssertEqual(settings.personalizationScope, .currentApp)
+        settings.personalizationScope = .allApps
+        let synced = try JSONDecoder().decode(SyncedSettings.self, from: JSONEncoder().encode(settings.syncSnapshot))
+        settings.personalizationScope = .currentApp
+        settings.apply(synced)
+        XCTAssertEqual(settings.personalizationScope, .allApps)
     }
 
     func testAppAndWebsiteStylesResolveWithoutLosingAnExplicitDisable() throws {

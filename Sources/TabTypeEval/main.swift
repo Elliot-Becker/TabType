@@ -126,10 +126,28 @@ case "run":
         cases = Array(cases.prefix(limit))
     }
     guard !cases.isEmpty else { fail("case file is empty") }
+    let history = try option("--history").map { try JSONL.read(CorpusEntry.self, from: url($0)) }
+    let historyScope = option("--history-scope").flatMap(PersonalizationScope.init(rawValue:)) ?? .allApps
+    if let raw = option("--history-scope"), PersonalizationScope(rawValue: raw) == nil {
+        fail("--history-scope must be currentApp or allApps")
+    }
+    if let history {
+        // This mode excludes the case's source document. Reject an unrelated
+        // history file instead of silently leaking the test continuation.
+        for c in cases {
+            guard let entry = Int(c.id.split(separator: "-").first ?? ""), history.indices.contains(entry),
+                  history[entry].app == c.app, history[entry].category == c.category,
+                  history[entry].text.hasPrefix(c.prefix + c.truth) else {
+                fail("--history requires the source corpus for these cases (leave-one-document-out); mismatch at \(c.id)")
+            }
+        }
+    }
     var configuration = ["casesSHA256": try digest(url(casesPath)),
                          "modelSHA256": try digest(url(modelPath)),
                          "engineBinarySHA256": try digest(url(CommandLine.arguments[0])),
                          "caseCount": String(cases.count)]
+    if let path = option("--history") { configuration["historySHA256"] = try digest(url(path)) }
+    configuration["historyScope"] = historyScope.rawValue
     let runtime = try LlamaRuntime(modelPath: modelPath)
     let backend: CompletionBackend
     switch option("--backend") ?? "decoder" {
@@ -174,8 +192,7 @@ case "run":
                                  noisy: arguments.contains("--noise"),
                                  sections: arguments.contains("--sections"),
                                  conversations: !arguments.contains("--plain-chat"),
-                                 history: try option("--history").map { try JSONL.read(CorpusEntry.self, from: url($0)) },
-                                 hintFactor: hintFactor, style: style)
+                                 history: history, hintFactor: hintFactor, style: style, historyScope: historyScope)
     case let other:
         fail("unknown backend \(other)")
     }

@@ -22,6 +22,7 @@ struct SyncedSettings: Codable, Equatable {
     var disabledDomains: Set<String>
     var appOverrides: [String: AppOverride]
     var predictionStyle: String?
+    var personalizationScope: String?
 }
 
 extension AppSettings {
@@ -45,7 +46,7 @@ extension AppSettings {
             personalizationStrength: personalizationStrength,
             recordWithoutAccepts: recordWithoutAccepts, collectTypingHistory: collectTypingHistory,
             disabledDomains: disabledDomains, appOverrides: appOverrides,
-            predictionStyle: predictionStyle.rawValue)
+            predictionStyle: predictionStyle.rawValue, personalizationScope: personalizationScope.rawValue)
     }
 
     func apply(_ s: SyncedSettings) {
@@ -70,5 +71,8 @@ extension AppSettings {
         recordWithoutAccepts = s.recordWithoutAccepts; collectTypingHistory = s.collectTypingHistory
         disabledDomains = s.disabledDomains; appOverrides = s.appOverrides
         if let style = s.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) { predictionStyle = style }
+        // Older peers omit this preference. An unknown explicit scope must not
+        // broaden reuse to all apps; keep the stricter current-app boundary.
+        if let raw = s.personalizationScope { personalizationScope = PersonalizationScope(rawValue: raw) ?? .currentApp }
     }
 }

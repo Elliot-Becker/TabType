@@ -108,6 +108,9 @@ final class AppSettings: ObservableObject {
     }
 
     // MARK: Personalization
+    @Published var personalizationScope: PersonalizationScope {
+        didSet { defaults.set(personalizationScope.rawValue, forKey: Keys.personalizationScope) }
+    }
     @Published var authorName: String { didSet { defaults.set(authorName, forKey: Keys.authorName) } }
     @Published var writingStyle: String { didSet { defaults.set(writingStyle, forKey: Keys.writingStyle) } }
     @Published var customInstructions: String { didSet { defaults.set(customInstructions, forKey: Keys.customInstructions) } }
@@ -196,6 +199,7 @@ final class AppSettings: ObservableObject {
         writingStyle = defaults.string(forKey: Keys.writingStyle) ?? ""
         customInstructions = defaults.string(forKey: Keys.customInstructions) ?? ""
         collectTypingHistory = defaults.object(forKey: Keys.collectTypingHistory) as? Bool ?? false
+        personalizationScope = defaults.string(forKey: Keys.personalizationScope).flatMap(PersonalizationScope.init(rawValue:)) ?? .currentApp
         personalizationStrength = defaults.string(forKey: Keys.personalizationStrength) ?? "balanced"
         alternativesAfterDelay = defaults.object(forKey: Keys.alternativesAfterDelay) as? Bool ?? false
         synonymsAfterDelay = defaults.object(forKey: Keys.synonymsAfterDelay) as? Bool ?? false
@@ -277,6 +281,7 @@ final class AppSettings: ObservableObject {
         static let customInstructions = "customInstructions"
         static let collectTypingHistory = "collectTypingHistory"
         static let personalizationStrength = "personalizationStrength"
+        static let personalizationScope = "personalizationScope"
         static let alternativesAfterDelay = "alternativesAfterDelay"
         static let synonymsAfterDelay = "synonymsAfterDelay"
         static let labsDelay = "labsDelay"

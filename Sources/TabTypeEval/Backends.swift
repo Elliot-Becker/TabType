@@ -83,10 +83,11 @@ final class DecoderBackend: CompletionBackend {
     /// Leave-one-out personal history: each case retrieves only from OTHER corpus
     /// entries (case ids start with their entry index).
     private let history: [CorpusEntry]?
+    private let historyScope: PersonalizationScope
     private let hintFactor: Double
     private let noisy: Bool
     private let conversations: Bool
-    private var indexes: [Int: SuffixIndex] = [:]
+    private var indexes: [Int: ScopedSuffixIndex] = [:]
     private(set) var hintsOffered = 0
     private(set) var hintsUsed = 0
     private(set) var lastConfidence: Double?
@@ -97,10 +98,12 @@ final class DecoderBackend: CompletionBackend {
     init(runtime: LlamaRuntime, options: DecoderOptions, threshold: Double,
          template: ModelTemplate?, templateName: String, authorName: String?, situationHeader: Bool = false,
          noisy: Bool = false, sections: Bool = false, conversations: Bool = true,
-         history: [CorpusEntry]? = nil, hintFactor: Double = 0.5, style: PredictionStyle? = nil) {
+         history: [CorpusEntry]? = nil, hintFactor: Double = 0.5, style: PredictionStyle? = nil,
+         historyScope: PersonalizationScope = .allApps) {
         self.noisy = noisy
         self.conversations = conversations
         self.history = history
+        self.historyScope = historyScope
         self.hintFactor = hintFactor
         self.runtime = runtime
         self.options = options
@@ -121,10 +124,14 @@ final class DecoderBackend: CompletionBackend {
         var options = self.options
         var support = 0
         if let history, let entry = Int(evalCase.id.split(separator: "-").first ?? "") {
-            let index = indexes[entry] ?? SuffixIndex(documents: history.enumerated()
-                .filter { $0.offset != entry }.map(\.element.text))
+            let index = indexes[entry] ?? ScopedSuffixIndex(documents: history.enumerated()
+                .filter { $0.offset != entry }
+                .map { .init(bundleId: $0.element.app ?? "", text: $0.element.text) })
             indexes[entry] = index
-            if let hint = index.continuation(after: evalCase.prefix) {
+            // App-less cases cannot establish a current-app boundary.
+            let hint = (historyScope == .currentApp && evalCase.app == nil) ? nil
+                : index.continuation(after: evalCase.prefix, bundleId: evalCase.app ?? "", scope: historyScope)
+            if let hint {
                 options.hint = Array(hint.text.utf8)
                 support = hint.support
                 hintsOffered += 1
