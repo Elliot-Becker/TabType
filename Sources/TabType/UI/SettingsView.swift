@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import TabTypeKit
 
 struct SettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
@@ -20,7 +21,7 @@ struct SettingsView: View {
         var keywords: String {
             switch self {
             case .setup: return "permissions accessibility recording start"
-            case .general: return "battery launch login completion length opacity appearance enable predictions"
+            case .general: return "battery launch login completion length opacity appearance enable predictions accuracy confidence careful frequent quality"
             case .engine: return "download gguf RAM memory local model"
             case .context: return "privacy screenshots clipboard screen recording accessibility"
             case .personalization: return "privacy history learning writing erase delete sync iCloud voice name instructions"
@@ -219,6 +220,13 @@ struct GeneralSettingsView: View {
             }
 
             Section("Accepting") {
+                Picker("Prediction style", selection: $settings.predictionStyle) {
+                    ForEach(PredictionStyle.allCases, id: \.self) { style in
+                        Text(style.rawValue.capitalized).tag(style)
+                    }
+                }
+                Text("Careful shows fewer guesses and shorter phrases. Frequent shows more often and keeps longer phrases. Balanced keeps the usual behavior.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Completion length", selection: $settings.completionLength) {
                     Text("Short (1–2 words)").tag("short")
                     Text("Medium (2–4 words)").tag("medium")
@@ -486,6 +494,15 @@ private struct AppOverrideDetail: View {
             }
             Section("Completions") {
                 TriStatePicker(title: "Enable completions", value: $override.enabled)
+                Picker("Prediction style", selection: Binding(
+                    get: { override.predictionStyle.flatMap(PredictionStyle.init(rawValue:))?.rawValue ?? "default" },
+                    set: { override.predictionStyle = $0 == "default" ? nil : $0 }
+                )) {
+                    Text("Default").tag("default")
+                    ForEach(PredictionStyle.allCases, id: \.self) { style in
+                        Text(style.rawValue.capitalized).tag(style.rawValue)
+                    }
+                }
                 TriStatePicker(title: "Mid-line completions", value: $override.midLineEnabled)
                 Text("Mid-line: show completions even when there's text after the cursor on the same line.")
                     .font(.caption).foregroundStyle(.secondary)

@@ -76,6 +76,7 @@ final class DecoderBackend: CompletionBackend {
     private let runtime: LlamaRuntime
     private let options: DecoderOptions
     private let threshold: Double
+    private let style: PredictionStyle?
     /// nil: the Phase 0/2 document prompt (`EvalPrompt`), kept for comparison.
     private let assembler: PromptAssembler?
     private let authorName: String?
@@ -89,11 +90,14 @@ final class DecoderBackend: CompletionBackend {
     private(set) var hintsOffered = 0
     private(set) var hintsUsed = 0
     private(set) var lastConfidence: Double?
+    private(set) var lastWords: [WordScore]?
+    private(set) var lastFollowsHint = false
+    private(set) var lastHintSupport = 0
 
     init(runtime: LlamaRuntime, options: DecoderOptions, threshold: Double,
          template: ModelTemplate?, templateName: String, authorName: String?, situationHeader: Bool = false,
          noisy: Bool = false, sections: Bool = false, conversations: Bool = true,
-         history: [CorpusEntry]? = nil, hintFactor: Double = 0.5) {
+         history: [CorpusEntry]? = nil, hintFactor: Double = 0.5, style: PredictionStyle? = nil) {
         self.noisy = noisy
         self.conversations = conversations
         self.history = history
@@ -101,6 +105,7 @@ final class DecoderBackend: CompletionBackend {
         self.runtime = runtime
         self.options = options
         self.threshold = threshold
+        self.style = style
         let counter: @Sendable (String) -> Int = { [runtime] in runtime.tokenize($0, addSpecial: false, parseSpecial: false).count }
         self.assembler = template.map { PromptAssembler(template: $0, situationHeader: situationHeader,
                                                         sections: sections, tokenCount: sections ? counter : nil) }
@@ -128,7 +133,12 @@ final class DecoderBackend: CompletionBackend {
         let result = try CompletionDecoder.complete(text, model: runtime, options: options)
         if result?.followsHint == true { hintsUsed += 1 }
         lastConfidence = result?.confidence ?? 0
-        let gate = (result?.followsHint == true && support >= 2) ? threshold * hintFactor : threshold
+        lastWords = result?.words ?? []
+        lastFollowsHint = result?.followsHint ?? false
+        lastHintSupport = support
+        let gate = style?.threshold(base: threshold, midword: PredictionStyle.isMidword(evalCase.prefix),
+            followsHint: lastFollowsHint, hintSupport: support, repeatedPhraseFactor: hintFactor)
+            ?? ((lastFollowsHint && support >= 2) ? threshold * hintFactor : threshold)
         guard let result, result.confidence >= gate else { return nil }
         return result.text
     }

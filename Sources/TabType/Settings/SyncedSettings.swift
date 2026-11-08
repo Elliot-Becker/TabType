@@ -1,4 +1,5 @@
 import Foundation
+import TabTypeKit
 
 /// The preferences that follow the author between Macs (machine-specific ones —
 /// menu bar icon, accessory button, logging, enabled state — stay local).
@@ -20,6 +21,7 @@ struct SyncedSettings: Codable, Equatable {
     var recordWithoutAccepts, collectTypingHistory: Bool
     var disabledDomains: Set<String>
     var appOverrides: [String: AppOverride]
+    var predictionStyle: String?
 }
 
 extension AppSettings {
@@ -42,7 +44,8 @@ extension AppSettings {
             alternativesAfterDelay: alternativesAfterDelay, synonymsAfterDelay: synonymsAfterDelay, labsDelay: labsDelay,
             personalizationStrength: personalizationStrength,
             recordWithoutAccepts: recordWithoutAccepts, collectTypingHistory: collectTypingHistory,
-            disabledDomains: disabledDomains, appOverrides: appOverrides)
+            disabledDomains: disabledDomains, appOverrides: appOverrides,
+            predictionStyle: predictionStyle.rawValue)
     }
 
     func apply(_ s: SyncedSettings) {
@@ -66,5 +69,6 @@ extension AppSettings {
         personalizationStrength = s.personalizationStrength
         recordWithoutAccepts = s.recordWithoutAccepts; collectTypingHistory = s.collectTypingHistory
         disabledDomains = s.disabledDomains; appOverrides = s.appOverrides
+        if let style = s.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) { predictionStyle = style }
     }
 }
