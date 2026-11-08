@@ -41,6 +41,8 @@ struct TextToolsPane: View {
                 HStack {
                     Text("Delay")
                     Slider(value: $settings.labsDelay, in: 0.5...4, step: 0.5)
+                        .accessibilityLabel("Alternatives and synonyms delay")
+                        .accessibilityValue(String(format: "%.1f seconds", settings.labsDelay))
                     Text(String(format: "%.1f s", settings.labsDelay)).monospacedDigit()
                         .foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
                 }
@@ -464,11 +466,9 @@ struct AboutPane: View {
     }
 
     private static let acknowledgments: [(name: String, detail: String)] = [
-        ("Apple Foundation Models & Vision", "On-device AI completions and OCR — Apple Inc."),
-        ("MLX Swift", "Local model inference on Apple silicon — Apple / ml-explore"),
-        ("mlx-swift-lm", "LLM model implementations — ml-explore"),
-        ("swift-transformers", "Hugging Face model download — Hugging Face"),
-        ("Qwen2.5", "Local base models — Alibaba (Apache-2.0)"),
+        ("llama.cpp", "Local inference runtime — ggml-org (MIT)"),
+        ("Apple Vision", "On-device text recognition — Apple Inc."),
+        ("Qwen3", "Downloadable local base models — Qwen / Alibaba (Apache-2.0)"),
         ("gemoji", "Emoji shortcode dataset — GitHub (MIT)"),
         ("FrequencyWords", "Autocorrect frequency lists — Hermit Dave (MIT)"),
         ("SymSpell algorithm", "Symmetric-delete spelling correction — Wolf Garbe (MIT)"),
