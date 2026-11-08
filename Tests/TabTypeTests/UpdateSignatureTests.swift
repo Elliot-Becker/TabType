@@ -30,4 +30,16 @@ final class UpdateSignatureTests: XCTestCase {
         XCTAssertThrowsError(try UpdateSignatureVerifier.identity(at: adhoc))
         XCTAssertThrowsError(try UpdateSignatureVerifier.verifyUpdate(at: adhoc, replacing: adhoc))
     }
+
+    func testCertificateSignedFixtures() throws {
+        guard let folder = ProcessInfo.processInfo.environment["TABTYPE_SIGNING_FIXTURES"] else {
+            throw XCTSkip("Run Scripts/test-update-signatures.sh for real certificate and universal-binary fixtures")
+        }
+        let root = URL(fileURLWithPath: folder)
+        let installed = root.appendingPathComponent("installed")
+        XCTAssertNoThrow(try UpdateSignatureVerifier.verifyUpdate(at: root.appendingPathComponent("genuine"), replacing: installed))
+        for name in ["same-name-different-key", "different-identifier", "tampered", "mixed-signers"] {
+            XCTAssertThrowsError(try UpdateSignatureVerifier.verifyUpdate(at: root.appendingPathComponent(name), replacing: installed), name)
+        }
+    }
 }
