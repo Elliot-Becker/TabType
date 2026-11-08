@@ -80,10 +80,14 @@ switch command {
 case "make-cases":
     guard let input = positional() else { fail("make-cases needs a corpus .jsonl path") }
     let corpus = try JSONL.read(CorpusEntry.self, from: url(input))
+    let seed = option("--seed").map { raw -> UInt64 in
+        guard let value = UInt64(raw) else { fail("--seed must be a nonnegative UInt64 integer") }
+        return value
+    } ?? 42
     let generator = CaseGenerator(
         boundaryPerEntry: integer("--boundary", default: 4, range: 0...10_000),
         midwordPerEntry: integer("--midword", default: 2, range: 0...10_000),
-        seed: option("--seed").flatMap(UInt64.init) ?? 42)
+        seed: seed)
     let cases = generator.cases(from: corpus)
     let out = url(option("--out") ?? "eval/cases.jsonl")
     try JSONL.write(cases, to: out)
@@ -91,16 +95,16 @@ case "make-cases":
 
 case "smoke":
     guard let modelPath = option("--model") else { fail("smoke needs --model <file.gguf>") }
-    let loadStart = Date()
-    let runtime = try LlamaRuntime(modelPath: modelPath)
-    print(String(format: "loaded %@ in %.2fs · vocab %d · splice %@", runtime.modelDescription,
-                 Date().timeIntervalSince(loadStart), runtime.vocab.count, runtime.supportsSplice ? "yes" : "no"))
     let texts = option("--text").map { [$0] } ?? [
         "Hey Priya, thanks for sending the dashboard over. I'll take a look ",
         "Hey Priya, thanks for sending the dashboard over. I'll take a lo",
         "Could you please doub",
         "Thank you for the quick turnar",
     ]
+    let loadStart = Date()
+    let runtime = try LlamaRuntime(modelPath: modelPath)
+    print(String(format: "loaded %@ in %.2fs · vocab %d · splice %@", runtime.modelDescription,
+                 Date().timeIntervalSince(loadStart), runtime.vocab.count, runtime.supportsSplice ? "yes" : "no"))
     var options = DecoderOptions()
     options.maxWords = 4
     for text in texts {
@@ -142,36 +146,43 @@ case "run":
             }
         }
     }
+    // Validate every option before creating Metal resources: fail()/exit()
+    // with a live llama runtime can otherwise abort during process teardown.
+    let backendName = option("--backend") ?? "decoder"
+    guard ["decoder", "greedy"].contains(backendName) else { fail("unknown backend \(backendName)") }
+    let author = option("--author") ?? "Nilava Chowdhury"
+    let outPath = option("--out")
+    let baseline = try option("--baseline").map { try EvalRunner.load(url($0)) }
+    var options = DecoderOptions()
+    let style = option("--style").flatMap(PredictionStyle.init(rawValue:))
+    if option("--style") != nil, style == nil { fail("--style must be careful, balanced, or frequent") }
+    if let style { options.extensionThreshold = style.extensionThreshold }
+    options.maxWords = integer("--max-words", default: options.maxWords, range: 1...32)
+    options.extensionThreshold = extensionThreshold(default: options.extensionThreshold)
+    options.candidates = integer("--candidates", default: options.candidates, range: 1...32)
+    options.beamWidth = integer("--beam", default: options.beamWidth, range: 1...64)
+    options.beamBranching = integer("--branch", default: options.beamBranching, range: 1...32)
+    if arguments.contains("--beam-all-first-words") { options.beamFromBestFirstWord = false }
+    let templateName = option("--template") ?? "legacy"
+    let template = templateName == "legacy" ? nil : ModelTemplate.named(templateName)
+    if templateName != "legacy", template == nil { fail("unknown template \(templateName)") }
+    let threshold = probability("--threshold", default: style == nil ? 0 : options.showThreshold)
+    let hintFactor = probability("--hint-factor", default: 0.5)
     var configuration = ["casesSHA256": try digest(url(casesPath)),
                          "modelSHA256": try digest(url(modelPath)),
-                         "engineBinarySHA256": try digest(url(CommandLine.arguments[0])),
+                         "engineBinarySHA256": try digest(Bundle.main.executableURL ?? url(CommandLine.arguments[0])),
                          "caseCount": String(cases.count)]
     if let path = option("--history") { configuration["historySHA256"] = try digest(url(path)) }
     configuration["historyScope"] = historyScope.rawValue
     let runtime = try LlamaRuntime(modelPath: modelPath)
     let backend: CompletionBackend
-    switch option("--backend") ?? "decoder" {
+    switch backendName {
     case "greedy":
         backend = GreedyContinuationBackend(runtime: runtime)
     case "decoder":
-        var options = DecoderOptions()
-        let style = option("--style").flatMap(PredictionStyle.init(rawValue:))
-        if option("--style") != nil, style == nil { fail("--style must be careful, balanced, or frequent") }
-        if let style { options.extensionThreshold = style.extensionThreshold }
-        options.maxWords = integer("--max-words", default: options.maxWords, range: 1...32)
-        options.extensionThreshold = extensionThreshold(default: options.extensionThreshold)
-        options.candidates = integer("--candidates", default: options.candidates, range: 1...32)
-        options.beamWidth = integer("--beam", default: options.beamWidth, range: 1...64)
-        options.beamBranching = integer("--branch", default: options.beamBranching, range: 1...32)
-        if arguments.contains("--beam-all-first-words") { options.beamFromBestFirstWord = false }
-        let templateName = option("--template") ?? "legacy"
-        let template = templateName == "legacy" ? nil : ModelTemplate.named(templateName)
-        if templateName != "legacy", template == nil { fail("unknown template \(templateName)") }
-        let threshold = probability("--threshold", default: style == nil ? 0 : options.showThreshold)
-        let hintFactor = probability("--hint-factor", default: 0.5)
         configuration.merge([
             "template": templateName, "situationHeader": String(arguments.contains("--header")),
-            "author": option("--author") ?? "Nilava Chowdhury",
+            "author": author,
             "noisyContext": String(arguments.contains("--noise")),
             "sections": String(arguments.contains("--sections")),
             "conversations": String(!arguments.contains("--plain-chat")),
@@ -187,7 +198,7 @@ case "run":
         backend = DecoderBackend(runtime: runtime, options: options,
                                  threshold: threshold,
                                  template: template, templateName: templateName,
-                                 authorName: option("--author") ?? "Nilava Chowdhury",
+                                 authorName: author,
                                  situationHeader: arguments.contains("--header"),
                                  noisy: arguments.contains("--noise"),
                                  sections: arguments.contains("--sections"),
@@ -199,9 +210,8 @@ case "run":
     let run = try await EvalRunner.run(cases, backend: backend, configuration: configuration) { done, total in
         if done % 25 == 0 || done == total { print("  \(done)/\(total)") }
     }
-    let out = url(option("--out") ?? "eval/results/\(backend.name)-\(Int(Date().timeIntervalSince1970)).json")
+    let out = url(outPath ?? "eval/results/\(backend.name)-\(Int(Date().timeIntervalSince1970)).json")
     try EvalRunner.write(run, to: out)
-    let baseline = try option("--baseline").map { try EvalRunner.load(url($0)) }
     print(EvalReport.render(run, baseline: baseline))
     if let decoder = backend as? DecoderBackend, decoder.hintsOffered > 0 {
         print("personal history: hints offered \(decoder.hintsOffered), followed \(decoder.hintsUsed)")
