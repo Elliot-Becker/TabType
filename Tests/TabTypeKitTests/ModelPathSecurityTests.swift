@@ -83,6 +83,19 @@ final class ModelPathSecurityTests: XCTestCase {
         XCTAssertFalse(store.isInstalled(model))
     }
 
+    func testInstalledModelDoesNotTouchAnUnusedPartialPath() async throws {
+        let (root, store) = try fixture()
+        let model = entry("installed.gguf")
+        let destination = try store.url(for: model)
+        try Data("payload".utf8).write(to: destination)
+        let outside = root.appendingPathComponent("private.txt")
+        try Data("private".utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: destination.appendingPathExtension("part"), withDestinationURL: outside)
+        let installed = try await ModelDownloader().download(model, into: store)
+        XCTAssertEqual(installed, destination)
+        XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "private")
+    }
+
     func testDirectoriesAreNotModelsAndLiteralPercentNamesStayInsideFolder() throws {
         let (_, store) = try fixture()
         try FileManager.default.createDirectory(at: store.directory.appendingPathComponent("folder.gguf"), withIntermediateDirectories: true)

@@ -106,8 +106,8 @@ public final class ModelDownloader: @unchecked Sendable {
     public func download(_ entry: ModelCatalog.Entry, into store: ModelStore,
                          progress: Progress? = nil) async throws -> URL {
         let destination = try store.url(for: entry)
-        let partial = try store.partialURL(for: entry)
         if store.isInstalled(entry) { return destination }
+        let partial = try store.partialURL(for: entry)
         try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
 
         var attempt = 0
