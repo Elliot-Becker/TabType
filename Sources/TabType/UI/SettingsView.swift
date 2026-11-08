@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 struct SettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
@@ -84,35 +85,39 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        HSplitView {
+        HStack(spacing: 0) {
             VStack(spacing: 0) {
                 TextField("Find a setting", text: $search)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Find a setting")
                     .padding(12)
-            List(selection: $selection) {
-                ForEach(groups, id: \.0) { group in
-                    let visible = group.1.filter(matches)
-                    if !visible.isEmpty {
-                        SwiftUI.Section(group.0) {
-                            ForEach(visible) { section in
-                                Label(section.rawValue, systemImage: section.icon)
-                                    .padding(.vertical, 3)
-                                    .tag(section)
+                    .accessibilityIdentifier("settings.search")
+                List(selection: $selection) {
+                    ForEach(groups, id: \.0) { group in
+                        let visible = group.1.filter(matches)
+                        if !visible.isEmpty {
+                            SwiftUI.Section(group.0) {
+                                ForEach(visible) { section in
+                                    Label(section.rawValue, systemImage: section.icon)
+                                        .padding(.vertical, 3)
+                                        .tag(section)
+                                }
                             }
                         }
                     }
+                    if !Section.allCases.contains(where: matches) {
+                        Text("No matching settings").foregroundStyle(.secondary)
+                    }
                 }
-                if !Section.allCases.contains(where: matches) {
-                    Text("No matching settings").foregroundStyle(.secondary)
-                }
-            }
-            .listStyle(.sidebar)
+                .listStyle(.sidebar)
                     .frame(minHeight: 0, maxHeight: .infinity)
             }
-            .frame(minWidth: 212, idealWidth: 224, maxWidth: 260, maxHeight: .infinity)
+            .frame(width: 224)
+            .frame(minHeight: 0, maxHeight: .infinity)
+            Divider()
             VStack(alignment: .leading, spacing: 0) {
                 Text((selection ?? .setup).summary)
+                    .accessibilityIdentifier("settings.summary")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -367,7 +372,8 @@ struct AppsSettingsView: View {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         for id in settings.appOverrides.keys.sorted() where !id.hasPrefix("domain:") && !apps.contains(where: { $0.id == id }) {
             let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-            let name = url.map { FileManager.default.displayName(atPath: $0.path) } ?? id
+            let displayName = url.map { FileManager.default.displayName(atPath: $0.path) } ?? id
+            let name = displayName.hasSuffix(".app") ? String(displayName.dropLast(4)) : displayName
             apps.append(RunningApp(id: id, name: name, icon: url.map { NSWorkspace.shared.icon(forFile: $0.path) }))
         }
         apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }

@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// What TabType is allowed to read for extra context, grouped the way Cotypist's own
 /// Context pane is (Screenshot Settings / Clipboard Settings) rather than folded into
@@ -207,7 +208,6 @@ private struct KeyRecorder: NSViewRepresentable {
 
         override func keyDown(with event: NSEvent) {
             guard recording else { super.keyDown(with: event); return }
-            let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
             let b = KeyBinding(keyCode: Int(event.keyCode),
                                flags: cgFlags(from: event.modifierFlags))
             recording = false

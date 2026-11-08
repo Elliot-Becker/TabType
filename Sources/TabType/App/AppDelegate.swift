@@ -317,36 +317,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func openSettings() {
         if settingsWindow == nil {
             let view = SettingsView().environmentObject(settings).environmentObject(llamaModels)
-            let hosting = NSHostingController(rootView: view)
-            // AppKit supplies the size and unobscured content boundary below.
-            hosting.sizingOptions = []
-            hosting.safeAreaRegions = []
-            let container = NSViewController()
-            container.view = NSView()
-            container.addChild(hosting)
-            hosting.view.translatesAutoresizingMaskIntoConstraints = false
-            container.view.addSubview(hosting.view)
-            let window = NSWindow(contentViewController: container)
-            window.title = "TabType Settings"
-            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.setContentSize(NSSize(width: 860, height: 620))
-            window.contentMinSize = NSSize(width: 780, height: 540)
-            // Pin to AppKit's unobscured content area. SwiftUI's custom headers
-            // otherwise extend under the title bar in this manually hosted window.
-            let guide = window.contentLayoutGuide as! NSLayoutGuide
-            NSLayoutConstraint.activate([
-                hosting.view.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
-                hosting.view.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
-                hosting.view.topAnchor.constraint(equalTo: guide.topAnchor),
-                hosting.view.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
-            ])
-            window.isReleasedWhenClosed = false
+            let window = SettingsWindow.make(rootView: view)
             window.delegate = self
-            window.center()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak window, weak hosting] in
-                guard let window, let hosting else { return }
-                Log.shared.info("settings layout: mask=\(window.styleMask.rawValue) content=\(String(describing: window.contentView?.frame)) layout=\(window.contentLayoutRect) hosted=\(hosting.view.frame) safe=\(hosting.view.safeAreaInsets)")
-            }
             settingsWindow = window
             SettingsNavigator.shared.$title.removeDuplicates()
                 .sink { [weak self] title in self?.settingsWindow?.title = title }
