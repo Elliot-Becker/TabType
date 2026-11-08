@@ -53,6 +53,8 @@ enum ContentAccessPolicy {
     }
 
     static func current() -> Snapshot? {
+        var authorized = false
+        defer { if !authorized { invalidate() } }
         let settings = AppSettings.shared
         guard settings.isEnabled, engineAllowsContent?() != false,
               !IsSecureEventInputEnabled(),
@@ -76,6 +78,7 @@ enum ContentAccessPolicy {
                      credential: AccessibilityBridge.isCredentialField(element)) else { return nil }
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else { return nil }
+        authorized = true
         return Snapshot(generation: generation, pid: pid, bundleId: bundleId, host: host,
                         element: element, windowFrame: ContextReader.windowRect(of: element))
     }

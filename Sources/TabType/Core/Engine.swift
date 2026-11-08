@@ -1308,6 +1308,7 @@ final class Engine {
     /// If the token just before the boundary is a known emoticon (":-)"), replace it
     /// with the emoji. Returns true if a replacement was made.
     private func replaceEmoticon(boundary: Character) -> Bool {
+        guard let origin = ContentAccessPolicy.current() else { return false }
         guard buffer.count >= 2 else { return false }
         let withoutBoundary = String(buffer.dropLast())
         guard let token = withoutBoundary.split(whereSeparator: { $0 == " " || $0 == "\n" }).last,
@@ -1315,6 +1316,7 @@ final class Engine {
         let deleteCount = token.count + 1   // token + boundary
         buffer = String(buffer.dropLast(deleteCount)) + emoji + String(boundary)
         DispatchQueue.main.async {
+            guard ContentAccessPolicy.isCurrent(origin) else { self.discardSensitiveState(); return }
             self.dropPendingEdits()   // text changed other than by typing
             TextInserter.backspace(count: deleteCount)
             TextInserter.insert(emoji + String(boundary), strategy: .keystroke)
