@@ -62,6 +62,11 @@ app)
         cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
     fi
 
+    # Finder metadata copied with resource/framework bundles is not signable.
+    # Remove only packaging detritus; preserve quarantine and other protections.
+    xattr -dr com.apple.FinderInfo "$APP" 2>/dev/null || true
+    xattr -dr com.apple.ResourceFork "$APP" 2>/dev/null || true
+
     # Code signature. Prefer the stable self-signed "TabType Dev" identity (set up via
     # Scripts/setup-signing.sh) so macOS keeps Accessibility/Screen Recording grants
     # across rebuilds; fall back to ad-hoc if it isn't installed.
