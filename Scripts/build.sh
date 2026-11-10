@@ -98,10 +98,15 @@ app)
     if [[ "$IDENTITY" != "-" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -q "$IDENTITY"; then
         echo "Signing with \"$IDENTITY\" (stable — permissions persist)."
         codesign --force --deep --sign "$IDENTITY" \
+            --options runtime --timestamp \
             --identifier app.tabtype.TabType \
             --entitlements "$ROOT/Resources/TabType.entitlements" \
             "$APP"
     else
+        if [[ "${TABTYPE_REQUIRE_STABLE_SIGNING:-0}" == "1" ]]; then
+            echo "A stable signing identity is required for this build. No ad-hoc fallback was used." >&2
+            exit 1
+        fi
         echo "Signing ad-hoc (run Scripts/setup-signing.sh to persist permissions)."
         codesign --force --deep --sign - \
             --identifier app.tabtype.TabType \

@@ -744,8 +744,8 @@ struct AdvancedSettingsView: View {
     var body: some View {
         Form {
             Section("Diagnostics") {
-                Toggle("Verbose logging", isOn: $settings.verboseLog)
-                Text("Verbose logs can include typed text and context. Keep this off unless you need diagnostics, and review logs before sharing them.")
+                Toggle("Detailed event diagnostics", isOn: $settings.verboseLog)
+                Text("New logs contain fixed event names and numeric metrics, never your writing, suggestions, clipboard, website addresses or screenshots. Older logs may contain text; Delete Logs removes those too.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("Open Log in Console") {
@@ -768,7 +768,7 @@ struct AdvancedSettingsView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section {
-                Button("Turn Off Verbose Logging") {
+                Button("Turn Off Detailed Diagnostics") {
                     settings.verboseLog = false
                 }
             }

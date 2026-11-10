@@ -57,22 +57,22 @@ final class GhostAppearanceProbe: ObservableObject {
     ///
     nonisolated static func hasTextPixels(in rect: CGRect) async -> Bool? {
         guard rect.width >= 8, rect.height >= 6 else {
-            Log.shared.debug("occupancy: strip \(rect) too small — nil")
+            Log.shared.debug("ghostappearanceprobe.occupancy_strip")
             return nil
         }
         guard CGPreflightScreenCaptureAccess() else {
-            Log.shared.debug("occupancy: no screen-capture permission — nil")
+            Log.shared.debug("ghostappearanceprobe.occupancy_no_screen_capture_permission_nil")
             return nil
         }
         guard let image = await capture(rect: rect) else {
-            Log.shared.debug("occupancy: capture failed for \(rect) — nil")
+            Log.shared.debug("ghostappearanceprobe.occupancy_capture_failed_for")
             return nil
         }
         guard let spread = contrastSpread(image) else {
-            Log.shared.debug("occupancy: analysis failed — nil")
+            Log.shared.debug("ghostappearanceprobe.occupancy_analysis_failed_nil")
             return nil
         }
-        Log.shared.debug("occupancy: strip=\(rect) contrast=\(String(format: "%.3f", spread)) -> \(spread > 0.12 ? "OCCUPIED" : "free")")
+        Log.shared.debug("ghostappearanceprobe.occupancy_strip")
         return spread > 0.12
     }
 

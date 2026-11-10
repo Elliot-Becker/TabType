@@ -66,7 +66,7 @@ final class EmojiMatcher {
                 break
             }
         }
-        Log.shared.info("EmojiMatcher loaded \(all.count) emoji")
+        Log.shared.info("emojimatcher.emojimatcher_loaded")
     }
 
     /// Apply the preferred skin tone to an emoji's character when it supports one.

@@ -24,6 +24,8 @@ struct SyncedSettings: Codable, Equatable {
     var predictionStyle: String?
     var personalizationScope: String?
     var suggestionDisplayStyle: String?
+    var historyRetentionDays: Int?
+    var disabledLearningDomains: Set<String>?
 }
 
 extension AppSettings {
@@ -48,7 +50,8 @@ extension AppSettings {
             recordWithoutAccepts: recordWithoutAccepts, collectTypingHistory: collectTypingHistory,
             disabledDomains: disabledDomains, appOverrides: appOverrides,
             predictionStyle: predictionStyle.rawValue, personalizationScope: personalizationScope.rawValue,
-            suggestionDisplayStyle: suggestionDisplayStyle.rawValue)
+            suggestionDisplayStyle: suggestionDisplayStyle.rawValue,
+            historyRetentionDays: historyRetentionDays, disabledLearningDomains: disabledLearningDomains)
     }
 
     func apply(_ s: SyncedSettings) {
@@ -80,5 +83,7 @@ extension AppSettings {
         if let style = s.suggestionDisplayStyle.flatMap(SuggestionDisplayStyle.init(rawValue:)) {
             suggestionDisplayStyle = style
         }
+        if let days = s.historyRetentionDays, [0, 7, 30, 90, 365].contains(days) { historyRetentionDays = days }
+        if let domains = s.disabledLearningDomains { disabledLearningDomains = domains }
     }
 }

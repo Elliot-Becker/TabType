@@ -87,13 +87,13 @@ final class LlamaEngine {
         let quiet = request.speculative
         guard result.confidence >= threshold else {
             if quiet { return nil }
-            Log.shared.debug("v2: \"\(result.text)\" below threshold (conf \(String(format: "%.2f", result.confidence)) < \(String(format: "%.2f", threshold))) \(ms)ms\(cached ? " [cached]" : "")")
+            Log.shared.debug("prediction.decoded", count: result.promptTokens, milliseconds: ms)
             Statistics.shared.record(.belowConfidence)
             return nil
         }
         if quiet { return result.text }
         Statistics.shared.recordLatency(ms: ms)
-        Log.shared.debug("v2: \"\(result.text)\" conf \(String(format: "%.2f", result.confidence))\(result.followsHint ? " · from your writing" : "") · \(result.promptTokens) prompt tokens · \(ms)ms\(cached ? " [cached]" : "")")
+        Log.shared.debug("prediction.decoded", count: result.promptTokens, milliseconds: ms)
         return result.text
     }
 

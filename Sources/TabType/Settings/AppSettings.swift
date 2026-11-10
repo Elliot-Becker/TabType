@@ -176,6 +176,14 @@ final class AppSettings: ObservableObject {
     @Published var collectTypingHistory: Bool {
         didSet { defaults.set(collectTypingHistory, forKey: Keys.collectTypingHistory) }
     }
+    /// Existing installations retain their chosen data until an owner selects an
+    /// expiry policy. Fresh installations default to 30 days.
+    @Published var historyRetentionDays: Int {
+        didSet { defaults.set(historyRetentionDays, forKey: Keys.historyRetentionDays) }
+    }
+    @Published var disabledLearningDomains: Set<String> {
+        didSet { defaults.set(Array(disabledLearningDomains), forKey: Keys.disabledLearningDomains) }
+    }
 
     /// Browser domains where suggestions are disabled (bare hosts, e.g. "mail.google.com").
     @Published var disabledDomains: Set<String> { didSet { defaults.set(Array(disabledDomains), forKey: Keys.disabledDomains) } }
@@ -229,6 +237,10 @@ final class AppSettings: ObservableObject {
         writingStyle = defaults.string(forKey: Keys.writingStyle) ?? ""
         customInstructions = defaults.string(forKey: Keys.customInstructions) ?? ""
         collectTypingHistory = defaults.object(forKey: Keys.collectTypingHistory) as? Bool ?? false
+        let retention = defaults.object(forKey: Keys.historyRetentionDays) as? Int
+            ?? (defaults.object(forKey: Keys.collectTypingHistory) == nil ? 30 : 0)
+        historyRetentionDays = [0, 7, 30, 90, 365].contains(retention) ? retention : 30
+        disabledLearningDomains = Set(defaults.stringArray(forKey: Keys.disabledLearningDomains) ?? [])
         personalizationScope = defaults.string(forKey: Keys.personalizationScope).flatMap(PersonalizationScope.init(rawValue:)) ?? .currentApp
         personalizationStrength = defaults.string(forKey: Keys.personalizationStrength) ?? "balanced"
         alternativesAfterDelay = defaults.object(forKey: Keys.alternativesAfterDelay) as? Bool ?? false
@@ -311,6 +323,8 @@ final class AppSettings: ObservableObject {
         static let writingStyle = "writingStyle"
         static let customInstructions = "customInstructions"
         static let collectTypingHistory = "collectTypingHistory"
+        static let historyRetentionDays = "historyRetentionDays"
+        static let disabledLearningDomains = "disabledLearningDomains"
         static let personalizationStrength = "personalizationStrength"
         static let personalizationScope = "personalizationScope"
         static let alternativesAfterDelay = "alternativesAfterDelay"

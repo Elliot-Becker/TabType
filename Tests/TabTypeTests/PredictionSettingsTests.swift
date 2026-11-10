@@ -122,4 +122,30 @@ final class PredictionSettingsTests: XCTestCase {
         XCTAssertEqual(AppPolicyStore.policy(forBundleId: "com.apple.Safari").predictionStyle, .careful)
         XCTAssertEqual(AppPolicyStore.policy(forBundleId: "com.apple.Safari", host: "sub.example.com").predictionStyle, .frequent)
     }
+
+    func testRetentionUpgradePreservesExistingChoiceAndSyncKeepsExclusions() throws {
+        let name = "TabTypeTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        let overrides = AppPolicyStore.userOverrides
+        let verbose = Log.shared.verbose
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            AppPolicyStore.userOverrides = overrides
+            Log.shared.verbose = verbose
+        }
+        XCTAssertEqual(AppSettings(defaults: defaults).historyRetentionDays, 30)
+        defaults.set(true, forKey: "collectTypingHistory")
+        XCTAssertEqual(AppSettings(defaults: defaults).historyRetentionDays, 0)
+        let settings = AppSettings(defaults: defaults)
+        settings.historyRetentionDays = 7
+        settings.disabledLearningDomains = ["example.com"]
+        let snapshot = settings.syncSnapshot
+        settings.historyRetentionDays = 90
+        settings.disabledLearningDomains = []
+        settings.apply(snapshot)
+        XCTAssertEqual(settings.historyRetentionDays, 7)
+        XCTAssertEqual(settings.disabledLearningDomains, ["example.com"])
+        XCTAssertFalse(Updater.permitsReleaseUpdates(forkBuild: "2026.11.09.4"))
+        XCTAssertTrue(Updater.permitsReleaseUpdates(forkBuild: nil))
+    }
 }

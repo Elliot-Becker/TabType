@@ -51,14 +51,14 @@ final class PowerMonitor {
         let now = Self.readOnBattery()
         guard now != onBattery else { return }
         onBattery = now
-        Log.shared.info("power: \(now ? "on battery" : "on mains power")")
+        Log.shared.info("powermonitor.power")
         onBatteryChange?(now)
     }
 
     private func powerStateChanged(isLowPower now: Bool) {
         if now != isLowPower {
             isLowPower = now
-            Log.shared.info("power: low-power mode \(now ? "ON" : "off")")
+            Log.shared.info("powermonitor.power_low_power_mode")
         }
     }
 

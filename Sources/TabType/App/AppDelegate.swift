@@ -56,13 +56,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             .sink { [weak self] _ in self?.applyMacOSPredictiveText() }
             .store(in: &cancellables)
 
-        Log.shared.info("TabType launched. model=\(llamaModels.selectedID) ax=\(AccessibilityBridge.isTrusted()) screen=\(ScreenContextProvider.shared.hasPermission()) emoji=\(EmojiMatcher.shared.all.count)")
+        Log.shared.info("appdelegate.tabtype_launched_model")
 
         // Register bundled fonts so ghost text can match fields that use them.
-        Log.shared.info("ghost fonts: \(BundledFonts.families.joined(separator: ", "))")
+        Log.shared.info("appdelegate.ghost_fonts")
 
         // The author's own writing (opt-in) → suffix index for personal phrasing.
-        WritingStore.shared.importPendingFile()   // before the index is built
         PersonalIndex.shared.start()
 
         // Start loading the model + spell dictionary right away.
@@ -269,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     : nil
                 self.rebuildMenu()
                 if active {
-                    Log.shared.info("Secure Input active (held by \(holder ?? "unknown app")) — keystroke tap is blind")
+                    Log.shared.info("appdelegate.secure_input_active_held_by")
                 }
             }
         }

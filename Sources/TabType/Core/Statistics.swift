@@ -120,7 +120,7 @@ final class Statistics: ObservableObject {
         // Periodic funnel summary so a non-verbose run still leaves evidence of
         // WHERE suggestions die.
         if event == .requested, let n = funnel[.requested], n % 50 == 0 {
-            Log.shared.info("funnel: \(summaryLine())")
+            Log.shared.info("statistics.funnel")
         }
     }
 

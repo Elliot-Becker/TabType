@@ -55,4 +55,17 @@ final class PersonalIndexTests: XCTestCase {
         store.record(text, bundleId: "two", fieldKey: nil, kind: .message)
         XCTAssertEqual(store.allDocuments.map(\.bundleId), ["one", "two"])
     }
+
+    func testExcludedSourceIsRemovedFromAllAppReuseAndInvalidateIsImmediate() async throws {
+        let store = try store()
+        store.record("This confidential sample phrase must never be reused.", bundleId: "blocked", fieldKey: nil, kind: .message, host: "example.com")
+        store.record("This harmless sample phrase can be reused safely.", bundleId: "allowed", fieldKey: nil, kind: .message)
+        let index = PersonalIndex(store: store, rebuildDelay: 0, privacyFilter: { $0.host != "example.com" })
+        index.start()
+        try await waitForIndex(index)
+        XCTAssertNil(index.hint(after: "This confidential sample ", bundleId: "allowed", scope: .allApps, enabled: true))
+        XCTAssertNotNil(index.hint(after: "This harmless sample ", bundleId: "allowed", scope: .allApps, enabled: true))
+        index.invalidate()
+        XCTAssertNil(index.index)
+    }
 }

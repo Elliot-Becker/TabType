@@ -25,6 +25,7 @@ enum ContentAccessPolicy {
     ]
 
     static func invalidate() { generation &+= 1 }
+    static func isBrowser(_ bundleId: String) -> Bool { browsers.contains(bundleId) }
 
     nonisolated static func canonicalHost(_ host: String) -> String {
         WebsiteRule.host(from: host) ?? host.lowercased()

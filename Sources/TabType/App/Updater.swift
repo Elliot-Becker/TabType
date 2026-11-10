@@ -34,7 +34,7 @@ final class Updater: ObservableObject {
     private static let api = URL(string: "https://api.github.com/repos/nilava/TabType/releases?per_page=10")!
 
     var automatic: Bool {
-        get { defaults.object(forKey: Self.autoKey) as? Bool ?? true }
+        get { !isLocalFork && (defaults.object(forKey: Self.autoKey) as? Bool ?? true) }
         set { defaults.set(newValue, forKey: Self.autoKey); objectWillChange.send() }
     }
 
@@ -43,6 +43,8 @@ final class Updater: ObservableObject {
     }
 
     private init() {}
+    var isLocalFork: Bool { !Self.permitsReleaseUpdates(forkBuild: Bundle.main.object(forInfoDictionaryKey: "TabTypeForkBuild") as? String) }
+    nonisolated static func permitsReleaseUpdates(forkBuild: String?) -> Bool { forkBuild == nil }
 
     /// At launch and daily, when automatic checks are on.
     func checkIfDue() {
@@ -53,6 +55,10 @@ final class Updater: ObservableObject {
     }
 
     func check() async {
+        guard !isLocalFork else {
+            state = .failed("This fork uses verified local builds. Upstream updates cannot replace it.")
+            return
+        }
         state = .checking
         defaults.set(Date(), forKey: Self.lastCheckKey)
         do {
@@ -71,10 +77,10 @@ final class Updater: ObservableObject {
             let release = Release(version: version, page: page, dmg: dmg,
                                   sha256: Self.sha256(inNotes: json["body"] as? String ?? ""))
             state = Self.isNewer(version, than: currentVersion) ? .available(release) : .upToDate
-            Log.shared.info("updates: latest \(version), running \(currentVersion)")
+            Log.shared.info("updater.updates_latest")
         } catch {
             state = .failed("Couldn't check for updates")
-            Log.shared.info("updates: check failed: \(error)")
+            Log.shared.info("updater.updates_check_failed")
         }
     }
 
@@ -100,6 +106,7 @@ final class Updater: ObservableObject {
     }
 
     func install(_ release: Release) {
+        guard !isLocalFork else { state = .failed("Install a verified fork build to keep its privacy protections."); return }
         state = .installing("Downloading \(release.version)…")
         Task {
             do {
@@ -139,13 +146,13 @@ final class Updater: ObservableObject {
                     NSWorkspace.shared.open(dmg)
                     throw UpdateError("Couldn't replace the app — drag the new TabType from the opened disk image")
                 }
-                Log.shared.info("updates: installed \(release.version), relaunching")
+                Log.shared.info("updater.updates_installed")
                 let path = current.path
                 try Self.run("/bin/sh", ["-c", "(sleep 1; /usr/bin/open \"$1\") >/dev/null 2>&1 &", "TabType", path])
                 NSApp.terminate(nil)
             } catch {
                 state = .failed("\(error)")
-                Log.shared.info("updates: install failed: \(error)")
+                Log.shared.info("updater.updates_install_failed")
             }
         }
     }

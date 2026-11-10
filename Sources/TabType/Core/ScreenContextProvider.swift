@@ -81,7 +81,7 @@ final class ScreenContextProvider: ObservableObject {
         guard activePolicy.transcriptViaAX || hasPermission() else {
             if !warnedNoPermission {
                 warnedNoPermission = true
-                Log.shared.info("screen memory: Screen Recording permission is not granted")
+                Log.shared.info("screencontextprovider.screen_memory_screen_recording_permission_is_not_granted")
             }
             return
         }
@@ -171,7 +171,7 @@ final class ScreenContextProvider: ObservableObject {
             }
             await MainActor.run {
                 self.capturing = false
-                Log.shared.debug("screen memory: capture produced no usable text this round")
+                Log.shared.debug("screencontextprovider.screen_memory_capture_produced_no_usable_text_this_round")
             }
         }
     }
@@ -200,7 +200,7 @@ final class ScreenContextProvider: ObservableObject {
         if history.count > maxEntries {
             history.removeFirst(history.count - maxEntries)
         }
-        Log.shared.debug("screen memory: +\(normalized.count) chars from \(app) (bid=\(bundleId)\(host.map { ", host=\($0)" } ?? ""), \(source)) (entries=\(history.count))")
+        Log.shared.debug("screencontextprovider.screen_memory")
         onFreshContext?(bundleId)
     }
 
@@ -231,7 +231,7 @@ final class ScreenContextProvider: ObservableObject {
                 && $0.host == access.host
                 && (windowTitle == nil || $0.windowTitle == nil || $0.windowTitle == Self.stableTitle(windowTitle))
         }
-        Log.shared.debug("screen context requested for bid=\(bundleId)\(host.map { " host=\($0)" } ?? ""), found \(matching.count) fresh entries out of \(history.count) total")
+        Log.shared.debug("screencontextprovider.screen_context_requested_for_bid")
         guard var text = matching.last?.text else { return "" }
         if text.count > cap { text = String(text.suffix(cap)) }
         return text
@@ -241,16 +241,16 @@ final class ScreenContextProvider: ObservableObject {
     /// at info level so we can confirm the capture+OCR pipeline works on this machine.
     func selfTest() {
         guard ContentAccessPolicy.current() != nil, hasPermission() else {
-            Log.shared.info("screen self-test: no Screen Recording permission")
+            Log.shared.info("screencontextprovider.screen_self_test_no_screen_recording_permission")
             return
         }
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let windowFrame = AccessibilityBridge.focusedWindowFrame()
         Task.detached(priority: .utility) {
             if let (app, _, text) = await ScreenContextProvider.captureFocusedWindow(pid: pid, fieldText: "", cropMode: .caretCropped, caretRect: nil, windowFrame: windowFrame) {
-                Log.shared.info("screen self-test: OCR \(text.count) chars from \(app)")
+                Log.shared.info("screencontextprovider.screen_self_test_ocr")
             } else {
-                Log.shared.info("screen self-test: no content window captured")
+                Log.shared.info("screencontextprovider.screen_self_test_no_content_window_captured")
             }
         }
     }
@@ -357,7 +357,7 @@ final class ScreenContextProvider: ObservableObject {
             let bid = window.owningApplication?.bundleIdentifier ?? ""
             return (app, bid, text)
         } catch {
-            Log.shared.info("screen capture failed: \(error.localizedDescription)")
+            Log.shared.info("screencontextprovider.screen_capture_failed")
             return nil
         }
     }

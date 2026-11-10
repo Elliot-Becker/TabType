@@ -31,7 +31,7 @@ final class HotKeyCenter {
     func setActive(_ bindings: Set<KeyBinding>) {
         installHandlerIfNeeded()
         for (binding, entry) in registered where !bindings.contains(binding) {
-            Log.shared.debug("hotkey: released \(binding.displayString)")
+            Log.shared.debug("hotkeycenter.hotkey_released")
             UnregisterEventHotKey(entry.ref)
             registered[binding] = nil
             byID[entry.id] = nil
@@ -46,9 +46,9 @@ final class HotKeyCenter {
             if status == noErr, let ref {
                 registered[binding] = (ref, id)
                 byID[id] = binding
-                Log.shared.debug("hotkey: registered \(binding.displayString)")
+                Log.shared.debug("hotkeycenter.hotkey_registered")
             } else {
-                Log.shared.info("hotkey: could not register \(binding.displayString) (status \(status))")
+                Log.shared.info("hotkeycenter.hotkey_could_not_register")
                 if reportedConflicts.insert(binding).inserted { onConflict?(binding) }
             }
         }
@@ -74,7 +74,7 @@ final class HotKeyCenter {
             MainActor.assumeIsolated {
                 let center = HotKeyCenter.shared
                 if let binding = center.byID[hotKeyID.id] {
-                    Log.shared.debug("hotkey: pressed \(binding.displayString)")
+                    Log.shared.debug("hotkeycenter.hotkey_pressed")
                     center.onPress?(binding)
                 }
             }

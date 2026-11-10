@@ -70,10 +70,10 @@ final class FieldFitCache {
         let ms = Int(Date().timeIntervalSince(start) * 1000)
 
         guard let result else {
-            Log.shared.debug("placement: fit gave no result (\(ms)ms)")
+            Log.shared.debug("placement.fit_no_result", milliseconds: ms)
             return nil
         }
-        Log.shared.debug("placement: fit\(knownSize == nil ? "" : " (family only)") \(result.family) \(String(format: "%.2f", result.pointSize))pt conf \(String(format: "%.2f", result.confidence)) vertical \(String(format: "%.2f", result.verticalConfidence)) baseline +\(String(format: "%.1f", result.baselineFromTop / scale))pt (\(ms)ms)")
+        Log.shared.debug("placement.fit_completed", milliseconds: ms)
         let familyMatched = result.confidence >= Self.minimumConfidence
         guard familyMatched || result.verticalConfidence >= Self.minimumVerticalConfidence else { return nil }
         let font = familyMatched ? Self.font(result) : NSFont.systemFont(ofSize: CGFloat(result.pointSize))

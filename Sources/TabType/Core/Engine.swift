@@ -130,20 +130,20 @@ final class Engine {
     /// The last AX-read field text per app — the reliable source for committed
     /// messages. The keystroke fallback `buffer` is lossy (missed keystrokes,
     /// send-by-click boundaries) and used to glue messages together mid-word.
-    private var lastAXInput: (bundleId: String, text: String, windowTitle: String)?
+    private var lastAXInput: (bundleId: String, text: String, windowTitle: String, host: String?)?
 
     /// Whether to learn from writing in `bundleId`: the per-app choice, else the
     /// global "learn from my writing" setting.
-    private func learnsFromWriting(_ bundleId: String) -> Bool {
-        AppPolicyStore.userOverrides[bundleId]?.learnFromWriting ?? settings.collectTypingHistory
+    private func learnsFromWriting(_ bundleId: String, host: String? = nil) -> Bool {
+        settings.allowsLearning(bundleId: bundleId, host: host)
     }
 
     /// Keep the text written in the field being left (a draft, email, note…).
     private func recordFieldWriting() {
         defer { acceptedInCurrentText = false }
-        guard let ax = lastAXInput, learnsFromWriting(ax.bundleId) else { return }
+        guard let ax = lastAXInput, learnsFromWriting(ax.bundleId, host: ax.host) else { return }
         guard settings.recordWithoutAccepts || acceptedInCurrentText else { return }
-        WritingStore.shared.record(ax.text, bundleId: ax.bundleId, fieldKey: ax.windowTitle, kind: .field)
+        WritingStore.shared.record(ax.text, bundleId: ax.bundleId, fieldKey: ax.windowTitle, kind: .field, host: ax.host)
     }
 
     /// A suggestion was accepted in the text being written (see
@@ -154,6 +154,7 @@ final class Engine {
     /// the last AX snapshot of the field over the keystroke buffer.
     private func commitRecentInput(bundleId: String?) {
         guard let bundleId else { return }
+        let host = lastAXInput?.bundleId == bundleId ? lastAXInput?.host : nil
         var text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
         if let ax = lastAXInput, ax.bundleId == bundleId {
             let axText = ax.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -163,8 +164,8 @@ final class Engine {
         }
         lastAXInput = nil
         guard text.count >= 4 else { return }
-        if learnsFromWriting(bundleId), settings.recordWithoutAccepts || acceptedInCurrentText {
-            WritingStore.shared.record(text, bundleId: bundleId, fieldKey: nil, kind: .message)
+        if learnsFromWriting(bundleId, host: host), settings.recordWithoutAccepts || acceptedInCurrentText {
+            WritingStore.shared.record(text, bundleId: bundleId, fieldKey: nil, kind: .message, host: host)
         }
         acceptedInCurrentText = false
         var list = recentInputs[bundleId] ?? []
@@ -197,7 +198,7 @@ final class Engine {
             return true
         }
         if let bundleId, loggedChatPanelSkip.insert(bundleId).inserted {
-            Log.shared.info("chat-panels-only: suppressing in \(bundleId)'s editor surface (sidebar chat inputs stay active)")
+            Log.shared.info("engine.chat_panels_only_suppressing_in")
         }
         return false
     }
@@ -269,7 +270,7 @@ final class Engine {
             self.lastPredictedPrompt = ""   // context changed — bypass the dedup skip
             // (Not `forceNextPrediction`: that bypasses the safety gates — URL /
             // email / code-editor / mid-line — and nothing reset it here.)
-            Log.shared.debug("fresh screen context for \(bundleId) — re-kicking prediction")
+            Log.shared.debug("engine.fresh_screen_context_for")
             self.schedulePrediction()
         }
     }
@@ -282,7 +283,12 @@ final class Engine {
             // Published sends before the new value is installed. Revoke now;
             // subsequent work reads the new setting on the next main-loop turn.
             ContentAccessPolicy.invalidate()
-            DispatchQueue.main.async { self?.discardSensitiveState() }
+            PersonalIndex.shared.invalidate()
+            DispatchQueue.main.async {
+                self?.discardSensitiveState()
+                WritingStore.shared.setRetention(days: AppSettings.shared.historyRetentionDays)
+                PersonalIndex.shared.refresh()
+            }
         }
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -295,7 +301,7 @@ final class Engine {
                 "com.apple.screencaptureui", "com.apple.screenshot.launcher",
             ]
             if let bid = app?.bundleIdentifier, systemCapture.contains(bid) {
-                Log.shared.debug("app-switch observer: ignoring \(bid)")
+                Log.shared.debug("engine.app_switch_observer_ignoring")
                 return
             }
             let newPid = app?.processIdentifier
@@ -470,7 +476,7 @@ final class Engine {
                                     policy: policy)
             let start = Date()
             _ = await self.router.current.complete(req)
-            Log.shared.debug("context prewarm (\(bid ?? "?")) finished in \(Int(Date().timeIntervalSince(start) * 1000))ms")
+            Log.shared.debug("context.prewarmed", milliseconds: Int(Date().timeIntervalSince(start) * 1000))
         }
     }
 
@@ -536,10 +542,10 @@ final class Engine {
             let words = await llama.synonyms(for: word, before: before, after: after, base: base)
             guard let self, ContentAccessPolicy.isCurrent(origin) else { return }
             guard !words.isEmpty else {
-                Log.shared.debug("synonyms: none for \"\(word)\"")
+                Log.shared.debug("engine.synonyms_none_for")
                 return
             }
-            Log.shared.debug("synonyms for \"\(word)\": \(words.joined(separator: ", "))")
+            Log.shared.debug("engine.synonyms_for")
             self.alternativesReplaceSelection = true
             self.alternatives.show(candidates: words, caretRect: caretRect)
         }
@@ -594,7 +600,7 @@ final class Engine {
             guard let self else { return }
             let start = Date()
             _ = await self.router.current.complete(req)
-            Log.shared.info("model warm-up finished in \(Int(Date().timeIntervalSince(start) * 1000))ms — static prompt prefix cached")
+            Log.shared.info("model.warmed", milliseconds: Int(Date().timeIntervalSince(start) * 1000))
         }
     }
 
@@ -633,7 +639,7 @@ final class Engine {
         guard let bid = AccessibilityBridge.frontmostBundleId() else { return }
         pausedApps[bid] = Date().addingTimeInterval(TimeInterval(minutes * 60))
         discardSensitiveState()
-        Log.shared.info("suggestions paused \(minutes) min in \(bid)")
+        Log.shared.info("engine.suggestions_paused")
     }
 
     func resumeFrontmostAppPause() {
@@ -995,7 +1001,7 @@ final class Engine {
             // repeatedly masqueraded as "autocomplete is broken".
             if !loggedDisabled {
                 loggedDisabled = true
-                Log.shared.info("suggestions inactive for \(bundleId ?? "?") (global enable=\(settings.isEnabled), app policy enabled=\(policy.isEnabled)) — keystrokes ignored")
+                Log.shared.info("engine.suggestions_inactive_for")
             }
             return
         }
@@ -1146,7 +1152,7 @@ final class Engine {
                 pendingKeys.removeFirst(matched)
             } else {
                 if !pendingKeys.isEmpty {
-                    Log.shared.debug("pending edits: field differs from the local copy — re-reading it")
+                    Log.shared.debug("engine.pending_edits_field_differs_from_the_local_copy_re_reading")
                 }
                 pendingKeys.removeAll { $0.at < readAt }
             }
@@ -1179,7 +1185,7 @@ final class Engine {
             let caret = AccessibilityBridge.caretOffset(of: element)
             let before = AccessibilityBridge.split(full, caretUTF16: caret).before
             self.fieldRead = FieldRead(text: String(before.suffix(self.expectedLimit)), caret: caret, at: readAt)
-            Log.shared.debug("pending edits: read the field ahead of typing (\(before.count) chars before the caret)")
+            Log.shared.debug("engine.pending_edits_read_the_field_ahead_of_typing")
         }
         seedRead = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
@@ -1208,7 +1214,7 @@ final class Engine {
             return caret
         }
         lineHeights[key] = (usual.height, usual.strikes + 1)
-        Log.shared.debug("placement: caret height \(Int(caret.height)) → usual \(Int(usual.height)) for this field")
+        Log.shared.debug("engine.placement_caret_height")
         return CGRect(x: caret.minX, y: caret.midY - usual.height / 2, width: caret.width, height: usual.height)
     }
 
@@ -1349,7 +1355,7 @@ final class Engine {
             self.dropPendingEdits()   // text changed other than by typing
             TextInserter.backspace(count: deleteCount)
             TextInserter.insert(corrected + boundary, strategy: .keystroke)
-            Log.shared.debug("autocorrect: \(wordStr) -> \(corrected)")
+            Log.shared.debug("engine.autocorrect")
         }
     }
 
@@ -1424,7 +1430,7 @@ final class Engine {
         // Per-domain disable (browsers).
         if !settings.disabledDomains.isEmpty, let host = AccessibilityBridge.frontmostURLHost(),
            settings.disabledDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
-            Log.shared.debug("predict skipped: disabled domain \(host)")
+            Log.shared.debug("engine.predict_skipped_disabled_domain")
             return
         }
 
@@ -1468,7 +1474,7 @@ final class Engine {
                     self.lastPredictedPrompt = ""
                     self.schedulePrediction()
                 }
-                Log.shared.debug("predict: waiting for the first conversation capture")
+                Log.shared.debug("engine.predict_waiting_for_the_first_conversation_capture")
                 return
             }
             awaitingFirstContext = false
@@ -1490,7 +1496,7 @@ final class Engine {
         if policy.terminalAgentOnly {
             guard let typed = TerminalPrompt.input(before: ctx.input) else {
                 if currentSuggestion != nil { clearSuggestion() }
-                Log.shared.debug("predict skipped: no agent prompt detected in the terminal")
+                Log.shared.debug("engine.predict_skipped_no_agent_prompt_detected_in_the_terminal")
                 return
             }
             ctx.input = typed
@@ -1527,7 +1533,7 @@ final class Engine {
         // nothing is focused/selected (even if the keystroke buffer has text, e.g.
         // from typing over a non-text control or between fields).
         guard ctx.focused != nil else {
-            Log.shared.debug("predict skipped: no focused element")
+            Log.shared.debug("engine.predict_skipped_no_focused_element")
             return
         }
 
@@ -1535,7 +1541,7 @@ final class Engine {
         // Cotypist's thresholds: ≥ 6400 pt² and at least 32pt tall or 300pt wide.
         if !policy.ignoreSizeThresholds, let f = ctx.focused, let frame = AccessibilityBridge.elementFrame(of: f),
            !Engine.fieldIsLargeEnough(frame) {
-            Log.shared.debug("predict skipped: field too small (\(Int(frame.width))×\(Int(frame.height)))")
+            Log.shared.debug("engine.predict_skipped_field_too_small")
             return
         }
 
@@ -1550,26 +1556,26 @@ final class Engine {
 
         // Never autocomplete a password field.
         if policy.excludesSecureField, let f = ctx.focused, AccessibilityBridge.isSecureField(f) {
-            Log.shared.debug("predict skipped: secure field in \(bundleId ?? "?")")
+            Log.shared.debug("engine.predict_skipped_secure_field_in")
             return
         }
         // …or the plain-text half of a login/payment form (email, username, OTP,
         // card number): suggestions there are noise at best.
         if let f = ctx.focused, AccessibilityBridge.isCredentialField(f) {
-            Log.shared.debug("predict skipped: credential field in \(bundleId ?? "?")")
+            Log.shared.debug("engine.predict_skipped_credential_field_in")
             return
         }
 
         // Per-app "mid-line completions" override.
         if !forceNextPrediction, !policy.allowsMidLine, let f = ctx.focused,
            AccessibilityBridge.hasTextAfterCaret(of: f) {
-            Log.shared.debug("predict skipped: mid-line disabled for \(bundleId ?? "?")")
+            Log.shared.debug("engine.predict_skipped_mid_line_disabled_for")
             return
         }
 
         // Remember the field's AX text — commitRecentInput reads this when the
         // message is sent (the keystroke buffer alone is lossy).
-        if let bid = bundleId, !ctx.input.isEmpty { lastAXInput = (bid, ctx.input, ctx.windowTitle) }
+        if let bid = bundleId, !ctx.input.isEmpty { lastAXInput = (bid, ctx.input, ctx.windowTitle, host) }
 
         // Skip redundant work if nothing changed since the last prediction.
         if ctx.dedupKey == lastPredictedPrompt { return }
@@ -1598,10 +1604,10 @@ final class Engine {
         applyWriterContext(&req, appName: frontApp, policy: policy)
         req.windowTitle = ctx.windowTitle
         req.fieldPlaceholder = ctx.placeholder
-        req.learnsFromWriting = bundleId.map(learnsFromWriting) ?? false
+        req.learnsFromWriting = bundleId.map { learnsFromWriting($0, host: host) } ?? false
         lastReq = req   // word-alternatives regeneration basis
         lastReqOrigin = origin
-        Log.shared.debug("predict app=\(bundleId ?? "?") engine=\(engine.displayName) focused=\(ctx.focused != nil) screenCtx=\(screenContext.count) inputTail=\"\(String(ctx.input.suffix(40)))\"")
+        Log.shared.debug("engine.predict_app")
         let startedAt = DispatchTime.now()
 
         Task { [weak self] in
@@ -1616,7 +1622,7 @@ final class Engine {
                isPartial, Engine.partialMayBeTypo(token, context: ctx.input + "\n" + screenContext),
                await SpellChecker.shared.isLikelyTypo(
                    word: token, isPartial: isPartial, language: self.settings.autocorrectLanguage) {
-                Log.shared.debug("predict -> (typo before caret, skipped: \"\(token)\")")
+                Log.shared.debug("engine.predict_typo_before_caret_skipped")
                 Statistics.shared.record(.gatedTypo)
                 return
             }
@@ -1692,11 +1698,11 @@ final class Engine {
                                         policy: AppPolicy, startedAt: DispatchTime) async {
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000
         if settings.verboseLog {
-            Log.shared.debug("predict raw model output (pre-post-processing): \(raw.map { "\"\($0)\"" } ?? "nil")")
+            Log.shared.debug("engine.predict_raw_model_output_pre_post_processing")
         }
         // nil: superseded by newer input, below the confidence bar, or nothing likely.
         guard let raw, !raw.isEmpty else {
-            Log.shared.debug("predict -> (no suggestion) (\(elapsedMs)ms)")
+            Log.shared.debug("prediction.no_suggestion", milliseconds: Int(clamping: elapsedMs))
             return
         }
         var suggestion = raw
@@ -1706,7 +1712,7 @@ final class Engine {
         // is already there).
         suggestion = Engine.trimSuffixOverlap(suggestion, afterCursor: req.afterCursor)
         guard !suggestion.isEmpty else {
-            Log.shared.debug("predict -> (entirely duplicated after-cursor text) (\(elapsedMs)ms)")
+            Log.shared.debug("prediction.rejected_overlap", milliseconds: Int(clamping: elapsedMs))
             Statistics.shared.record(.rejectedSuffixOverlap)
             return
         }
@@ -1715,7 +1721,7 @@ final class Engine {
         // (happens when the speculative refetch still raced the insert into the AX
         // tree — the accepted text isn't in the prefix yet, so stripEcho misses it).
         if session.evaluate(suggestion, requestedInput: ctxInput, currentInput: ctxInput) == .repeatOfAccepted {
-            Log.shared.debug("predict -> (repeat of accepted text rejected) (\(elapsedMs)ms)")
+            Log.shared.debug("prediction.rejected_repeat", milliseconds: Int(clamping: elapsedMs))
             Statistics.shared.record(.rejectedRepeatAccepted)
             return
         }
@@ -1733,7 +1739,7 @@ final class Engine {
         // suggestion — show the rest of it for the text as it is now.
         var requestedInput = ctxInput
         if let tail = Engine.splice(suggestion, requested: ctxInput, current: fresh.input) {
-            Log.shared.debug("predict -> spliced \"\(suggestion)\" → \"\(tail)\" after typing ahead")
+            Log.shared.debug("engine.predict_spliced")
             suggestion = tail
             requestedInput = fresh.input
         }
@@ -1741,7 +1747,7 @@ final class Engine {
         case .present:
             break
         case .stale(let rekick):
-            Log.shared.debug("predict -> (input changed during generation, discarded) (\(elapsedMs)ms)")
+            Log.shared.debug("prediction.discarded_stale", milliseconds: Int(clamping: elapsedMs))
             Statistics.shared.record(.discardedStale)
             // Re-kick for the CURRENT input — without this, a burst whose requests
             // were all stale ends with the model idle and no suggestion ever shown.
@@ -1759,7 +1765,7 @@ final class Engine {
             return
         }
 
-        Log.shared.debug("predict -> \"\(suggestion)\" (\(elapsedMs)ms)")
+        Log.shared.debug("engine.predict")
         // Wrapped (multi-line) ghost is only safe when nothing follows the caret —
         // otherwise the wrapped lines paint over the user's own text below.
         let allowWrap = req.afterCursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1785,7 +1791,7 @@ final class Engine {
             let text = await engine.complete(ahead)
             guard ContentAccessPolicy.isCurrent(origin), let self, self.lookahead?.input == entry.input, self.lookahead?.after == suggestion else { return }
             self.lookahead?.text = text ?? ""
-            if let text { Log.shared.debug("lookahead: after \"\(suggestion)\" → \"\(text)\"") }
+            if let text { Log.shared.debug("engine.lookahead_after") }
         }
     }
 
@@ -1877,7 +1883,7 @@ final class Engine {
             let font = policy.fontFactor == 1 ? base
                 : NSFont(descriptor: base.fontDescriptor, size: base.pointSize * policy.fontFactor) ?? base
             let anchored = caretRect.offsetBy(dx: 0, dy: policy.verticalOffset)
-            Log.shared.debug("placement app=\(AccessibilityBridge.frontmostBundleId() ?? "?") caretRect=\(caretRect) axFont=\(style.map { "yes(\($0.font.fontName) \($0.font.pointSize)pt\($0.familyKnown ? "" : ", size only"))" } ?? "no, using \(base.pointSize)pt heuristic") axColor=\(style?.color != nil ? "yes" : "no") fontFactor=\(policy.fontFactor) verticalOffset=\(policy.verticalOffset)")
+            Log.shared.debug("engine.placement_app")
             var color = style?.color
             if color == nil, settings.useScreenshotAppearance {
                 GhostAppearanceProbe.shared.refresh(caretRect: caretRect)
@@ -1946,7 +1952,7 @@ final class Engine {
                     self.overlay.showHUD(text: suggestion, windowRect: windowRect)
                 }
                 self.lastPaintedCaret = rect
-                Log.shared.debug("ghost painted \(Int(Date().timeIntervalSince(self.lastKeystrokeAt) * 1000))ms after the last edit")
+                Log.shared.debug("placement.painted", milliseconds: Int(Date().timeIntervalSince(self.lastKeystrokeAt) * 1000))
             }
             /// AX-styled baseline: the caret-box estimate plus this field's measured
             /// correction, once known.
@@ -2011,7 +2017,7 @@ final class Engine {
                     if occupied == true {
                         // Never paint a ghost over real pixels; the HUD pill is
                         // anchored to the window, so it can't overlap the text.
-                        Log.shared.debug("placement: strip still occupied — showing HUD pill instead")
+                        Log.shared.debug("engine.placement_strip_still_occupied_showing_hud_pill_instead")
                         Statistics.shared.record(.occupiedFallback)
                         self.overlay.showHUD(text: suggestion, windowRect: windowRect)
                         return
@@ -2043,7 +2049,7 @@ final class Engine {
                             let baseline = target.minY + fit.baselineOffset
                             self.baselineAdjust[fitKey] = baseline
                                 - SuggestionOverlay.defaultBaseline(caret: target, font: matched)
-                            Log.shared.debug("placement: field family \(family) (size \(font.pointSize)pt from AX)")
+                            Log.shared.debug("engine.placement_field_family")
                             paint(target, matched, nil, baseline)
                             return
                         }
@@ -2057,7 +2063,7 @@ final class Engine {
                     let delta = band.baseline - estimate
                     guard abs(delta) <= target.height / 2 else { return }   // a different line
                     self.baselineAdjust[fitKey] = delta
-                    Log.shared.debug("placement: measured baseline correction \(String(format: "%.1f", delta))pt")
+                    Log.shared.debug("engine.placement_measured_baseline_correction")
                     if abs(delta) >= 1 { paint(target, font, nil, estimate + delta) }
                     return
                 }
@@ -2089,7 +2095,7 @@ final class Engine {
                             useFont = NSFont(descriptor: font.fontDescriptor, size: size) ?? font
                         }
                         probedBaseline = band.baseline
-                        Log.shared.debug("placement: baseline \(String(format: "%.1f", band.baseline)) band \(String(format: "%.0f-%.0f", band.top, band.bottom)) -> font \(String(format: "%.1f", useFont.pointSize))pt")
+                        Log.shared.debug("engine.placement_baseline")
                     }
                 }
 
@@ -2134,10 +2140,10 @@ final class Engine {
             includeTrailingSpace: settings.includeTrailingSpace)
         let accepted = session.text ?? ""
         guard let (toInsert, remainder) = session.accept(whole: whole, options: options) else {
-            Log.shared.debug("accept: nothing to accept")
+            Log.shared.debug("engine.accept_nothing_to_accept")
             return false
         }
-        Log.shared.debug("accept: \"\(toInsert)\" (rest \"\(remainder)\")")
+        Log.shared.debug("engine.accept")
 
         // Accepting the last word: the lookahead (when ready) is what comes next.
         var next: String?
@@ -2146,7 +2152,7 @@ final class Engine {
             next = text
             session.register(text, isNew: true)
             Statistics.shared.recordShown()
-            Log.shared.debug("predict -> \"\(text)\" [lookahead] (0ms)")
+            Log.shared.debug("engine.predict")
         }
         let shownNext = next ?? remainder
         // Slide the rest of the ghost (or the next words) to where the inserted text
@@ -2282,7 +2288,7 @@ final class Engine {
     /// `keepGeneration`: typing ahead — let a running generation finish so its
     /// result can be spliced (see `inFlight`).
     private func clearSuggestion(keepGeneration: Bool = false, caller: String = #function, line: Int = #line) {
-        if currentSuggestion != nil { Log.shared.debug("suggestion cleared (\(caller):\(line))") }
+        if currentSuggestion != nil { Log.shared.debug("engine.suggestion_cleared") }
         debounceWork?.cancel()
         scheduleToken += 1   // invalidate any in-flight host-publish poll
         if !keepGeneration { router.cancelInFlight() }

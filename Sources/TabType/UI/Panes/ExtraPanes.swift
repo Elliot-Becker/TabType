@@ -243,7 +243,7 @@ struct SyncSection: View {
                     SecureField(sync.hasPassphrase ? "Passphrase set — enter a new one to change it" : "Sync passphrase",
                                 text: $passphrase)
                     Button("Save") { sync.setPassphrase(passphrase); passphrase = "" }
-                        .disabled(passphrase.count < 8)
+                        .disabled(passphrase.count < 12)
                     Button("Sync Now") { sync.syncNow() }
                 }
                 if !sync.status.isEmpty {
@@ -270,7 +270,7 @@ struct PersonalizationPane: View {
                     Text("This app only").tag(PersonalizationScope.currentApp)
                     Text("All apps").tag(PersonalizationScope.allApps)
                 }
-                Text("This app only keeps writing styles separate between apps. Browser websites share one app, and there is no separate memory for each contact. All apps restores shared phrasing. Update TabType on every Mac to use this control consistently.")
+                Text("This app only keeps writing styles separate between apps. Excluded websites are kept out of learning and reuse. There is no separate memory for each contact. Turning learning off globally stops it in every app. Update TabType on every Mac to use these controls consistently.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Personalization strength", selection: $settings.personalizationStrength) {
                     Text("Gentle").tag("gentle")
@@ -285,6 +285,7 @@ struct PersonalizationPane: View {
                     .font(.caption).foregroundStyle(.secondary)
                 LearnedWritingRow()
             }
+            WritingPrivacyControls()
             Section {
                 HStack {
                     Text("Custom AI Instructions").font(.headline)
@@ -404,6 +405,11 @@ struct UpdatesSection: View {
             LabeledContent("Version", value: updater.currentVersion)
             Toggle("Check for updates automatically", isOn: Binding(
                 get: { updater.automatic }, set: { updater.automatic = $0 }))
+                .disabled(updater.isLocalFork)
+            if updater.isLocalFork {
+                Text("This fork uses verified local builds. Upstream updates cannot replace its privacy protections.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             switch updater.state {
             case .available(let release):
                 HStack {
@@ -462,7 +468,7 @@ struct AboutPane: View {
                       systemImage: "lock.shield")
                 Label("Suggestions run on this Mac. Optional sync shares encrypted settings and learned writing through iCloud Drive.",
                       systemImage: "hand.raised")
-                Label("Password fields are never autocompleted.",
+                Label("Detected password and credential fields are excluded.",
                       systemImage: "key.slash")
             }
             Section("Open source") {
