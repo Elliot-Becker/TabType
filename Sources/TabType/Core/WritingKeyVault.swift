@@ -22,10 +22,18 @@ enum WritingStorageError: LocalizedError {
 
 @MainActor
 final class KeychainWritingKeyVault: WritingKeyVault {
+    private let service: String
+    private let account: String
+
+    init(service: String = "app.tabtype.writing.v1", account: String = "local-history") {
+        self.service = service
+        self.account = account
+    }
+
     private var query: [String: Any] { [
         kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "app.tabtype.writing.v1",
-        kSecAttrAccount as String: "local-history",
+        kSecAttrService as String: service,
+        kSecAttrAccount as String: account,
         kSecAttrSynchronizable as String: false,
     ] }
 

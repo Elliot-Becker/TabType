@@ -144,8 +144,8 @@ final class AppSettings: ObservableObject {
     @Published var customInstructions: String { didSet { defaults.set(customInstructions, forKey: Keys.customInstructions) } }
 
     /// Local, encrypted typing-history collection for personalization (off by
-    /// default — matches Cotypist's own default). Nothing collected here ever
-    /// leaves the Mac; see `TypingHistoryStore`.
+    /// default). Stored locally by WritingStore with a Keychain-backed key;
+    /// optional encrypted iCloud sync shares writing between the owner’s Macs.
     /// Labs (Cotypist's): the alternatives picker / synonyms for a selected word
     /// appear by themselves after `labsDelay` seconds, not only on the shortcut.
     @Published var alternativesAfterDelay: Bool {

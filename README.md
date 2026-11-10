@@ -6,7 +6,7 @@
 
 ### A free, open-source, 100% on-device AI autocomplete for macOS
 
-**TabType predicts your next words as you type — in almost any app — and runs entirely on your Mac. No cloud. No account. No subscription. No telemetry.** It's an open-source [Cotypist](https://cotypist.app/) alternative that learns your voice and never sends a keystroke off your machine.
+**TabType predicts your next words as you type, using a model on your Mac.** No TabType account or telemetry is required. Optional encrypted iCloud Drive sync shares settings and learned writing between your Macs. It is an open-source [Cotypist](https://cotypist.app/) alternative.
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Platform: macOS 14+](https://img.shields.io/badge/Platform-macOS%2014%2B-black?logo=apple)
@@ -29,7 +29,7 @@
 >
 > **This is an early alpha.** It works and it's genuinely useful day-to-day, but expect rough edges. It's an open-source project that **needs your help** — [try it](#-install), [file issues](../../issues), and [send PRs](CONTRIBUTING.md). Bug reports on specific apps are the single most valuable contribution right now.
 >
-> **Built by a senior full-stack engineer (5+ years), in the open, with heavy use of AI.** Full transparency: AI was a real power tool throughout. The **code** was written with AI coding-assistant help; the **app icon/artwork and the documentation are AI-generated**; and **suggestions come from a third-party open-weights LLM** (Qwen3 base, via llama.cpp) running locally — TabType trains no models and reviews no output. This is still **not** a thin "AI generated a wrapper" app — it's a native macOS app with a hand-tuned local-inference pipeline and 150+ tests, with a human accountable for the architecture, debugging, and result. **See the complete [AI disclosure below](#-full-ai-disclosure--who-and-what-built-this).**
+> **The original upstream author describes the project as built by a senior full-stack engineer (5+ years), with heavy use of AI.** Full transparency: AI was a real power tool throughout. The **code** was written with AI coding-assistant help; the **app icon/artwork and the documentation are AI-generated**; and **suggestions come from a third-party open-weights LLM** (Qwen3 base, via llama.cpp) running locally — TabType trains no models and reviews no output. This is still **not** a thin "AI generated a wrapper" app — it's a native macOS app with a hand-tuned local-inference pipeline and 150+ tests, with a human accountable for the architecture, debugging, and result. **See the complete [AI disclosure below](#-full-ai-disclosure--who-and-what-built-this).**
 
 ## 🙌 Help wanted — let's build the best open autocomplete for Mac
 
@@ -65,10 +65,10 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - **Terminals**: suggestions inside AI agents' prompts (Claude Code, Codex, Gemini CLI) — never at the shell
 
 **Private by design**
-- 100% on-device inference; the only network requests are the model download, the public model list and the update check
-- Optional writing history is **AES-GCM encrypted** on disk and never leaves the Mac
-- Password fields and password managers are never read; small fields (search boxes) are skipped
-- The diagnostic log is capped (5 MB) and only holds typed text while *Verbose logging* is on; Settings → Advanced deletes it
+- On-device inference; network activity includes model downloads and catalog refresh, eligible release checks, and optional encrypted iCloud Drive sync
+- Opt-in writing history is **AES-GCM encrypted** on disk with a Keychain-backed key; optional sync sends an encrypted copy through iCloud Drive
+- Secure fields, recognized credential labels (including revealed Password/Passphrase fields), and known password-manager apps are excluded; small fields are skipped. App accessibility metadata varies, so use exclusions for sensitive apps/sites
+- New diagnostic logs contain static events and bounded numeric metrics, without typed text, suggestions or URLs. Settings → Advanced can delete new and legacy logs; older content-bearing logs are not automatically erased
 
 **Models**
 - Curated GGUF catalog (Qwen3 0.6B–4B base, Gemma 4) with RAM-based recommendations; resumable, SHA-256-verified downloads
@@ -81,7 +81,7 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - Inline `/macros` (`/date`, `/uuid`, `/10km->mi`, `/2+2*3`), `:emoji` (skin tone, gender preference), and local autocorrect (incl. 6 Indian languages)
 - **On battery power**: on-demand only, shorter suggestions, or a smaller model
 - **Sync between Macs** via iCloud Drive, end-to-end encrypted with your passphrase
-- **In-app updates** from GitHub Releases, verified (checksum + signature) before installing
+- Eligible official builds verify release checksums and signing identity before installing updates. Fork-labelled builds disable release checks and installation; use a verified local build
 
 ## 🔬 What changed in v2.1 — and why
 
@@ -137,7 +137,7 @@ v2.0 worked, but next to Cotypist it felt worse: the ghost sat in the wrong plac
 ### Reliability
 - **Suggestions stopped after a while** — the model was unloaded when idle or under memory pressure and never reloaded. It's now parked and reloaded on the next keystroke.
 - The public model list on `main` could override this build's tuning — only a strictly newer list is used now.
-- Interrupted model downloads resume at launch. The diagnostic log is capped at 5 MB and holds typed text only while *Verbose logging* is on.
+- Interrupted model downloads resume at launch. Current diagnostics use static events and bounded numeric metrics; each active event file rotates after 5 MiB. Legacy verbose logs may contain text until explicitly deleted.
 
 ### What we tried and didn't ship
 | Tried | Result |
@@ -194,15 +194,14 @@ There are a few other open-source macOS autocomplete projects — each great in 
 2. Open the DMG and **drag TabType to Applications**.
 3. Launch it. macOS says *"TabType cannot be opened because Apple cannot check it for malicious software."* Click **Done** (not Move to Trash).
 4. Open **System Settings ▸ Privacy & Security**, scroll down, and click **"Open Anyway"** next to TabType. Confirm.
-   - *Power users, instead of steps 3–4:* `xattr -dr com.apple.quarantine /Applications/TabType.app`
 5. Grant **Accessibility** when prompted (required — it's how TabType reads the text field and inserts completions). **Screen Recording** is strongly recommended: it's how TabType reads the conversation or document you're writing in, and measures fonts apps don't report.
-6. **First launch downloads the model** (~1.1–2.5 GB from Hugging Face, depending on your Mac's RAM tier). The menu-bar icon shows progress; suggestions start once it's ready.
+6. Choose and download a model in Settings → Model. Already installed models load at launch, and interrupted downloads resume. Suggestions require a ready model and Accessibility permission.
 
 **Requirements:** Apple Silicon Mac (M1 or later), macOS 14+.
 
 ## 🔒 Privacy
 
-Nothing you type leaves your machine. Inference is 100% local. The only network requests TabType makes are downloading the model from Hugging Face, refreshing the public model list (`models.json`) from this repository, and checking this repository's GitHub Releases for updates (daily; can be turned off in Settings ▸ About) — none carries any of your text. Learning from your writing is opt-in; that history is AES-GCM encrypted on disk and never leaves the Mac.
+Inference runs on this Mac. Model downloads, catalog refreshes and eligible update checks do not include writing context. Optional iCloud Drive sync sends authenticated, encrypted settings and learned writing; the shared passphrase is kept in this Mac’s Keychain. Learned writing is opt-in, encrypted locally with a Keychain-backed key, and can be excluded or erased by app/site. Retention controls and deletion generations prevent updated peers from restoring expired or erased writing. Update all syncing Macs before relying on these controls. Recognizable-secret filtering is best effort and cannot detect every sensitive detail. Existing installs retain their prior retention choice until the owner changes it. New diagnostics contain events and numeric metrics only; delete legacy logs explicitly if desired.
 
 ## 🛠 Build from source
 

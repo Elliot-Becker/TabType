@@ -4,7 +4,7 @@ import Darwin
 /// Lightweight file logger for diagnosing behavior in specific apps without a
 /// debugger. Writes static events and bounded numeric metrics only. Detailed entries are
 /// gated by `verbose` so normal runs stay quiet. The file is capped: past
-/// `maxBytes` its newest `keptBytes` move to tabtype.1.log and it starts over,
+/// `maxBytes` its newest `keptBytes` move to events-v2.1.log and it starts over,
 /// so the event log never piles up. Runtime strings are rejected by the API.
 final class Log: @unchecked Sendable {
     static let shared = Log()

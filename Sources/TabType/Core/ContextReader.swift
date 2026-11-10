@@ -37,12 +37,16 @@ enum ContextReader {
     /// - afterChars: cap on how much text after the caret to send, for fill-in-the-middle.
     /// - wantsDocumentHead: long-form apps — also grab the document's first lines
     ///   when the caret window is a mid-document slice (topic anchoring).
-    static func gather(fallbackBuffer: String,
+    @MainActor
+    static func gather(origin: ContentAccessPolicy.Snapshot,
+                       fallbackBuffer: String,
                        screenContext: String,
                        inputChars: Int,
                        afterChars: Int = 300,
                        wantsDocumentHead: Bool = false) -> Result {
-        let focused = AccessibilityBridge.focusedElement()
+        guard ContentAccessPolicy.isCurrent(origin) else { return empty() }
+        // Read the element that was authorized, not a newly focused field.
+        let focused: AXUIElement? = origin.element
         let window = focused.flatMap { windowOf($0) }
 
         // One read of the field's value + caret per keystroke; everything else is
@@ -74,10 +78,15 @@ enum ContextReader {
 
         let dedupKey = screenContext.isEmpty ? input : "\(screenContext.hashValue)|\(input)"
 
+        guard ContentAccessPolicy.isCurrent(origin) else { return empty() }
         return Result(dedupKey: dedupKey, input: input, afterCursor: afterCursor,
                       focused: focused, window: window,
                       hasInput: !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       documentStart: documentStart, windowTitle: windowTitle, placeholder: placeholder)
+    }
+
+    private static func empty() -> Result {
+        Result(dedupKey: "", input: "", afterCursor: "", focused: nil, window: nil, hasInput: false)
     }
 
     /// Frame of the window enclosing `element`, if resolvable.

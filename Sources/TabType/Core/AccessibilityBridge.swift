@@ -134,6 +134,9 @@ enum AccessibilityBridge {
         "login", "log in", "sign in", "signin", "account number", "iban",
         "phone", "mobile number", "otp", "one-time", "one time code",
         "verification code", "security code", "2fa", "passcode", "pin",
+        // Revealed credentials can have an ordinary text-field role.
+        "password", "passphrase", "pass phrase", "mot de passe", "contrasena",
+        "senha", "passwort", "kennwort", "wachtwoord", "密码", "密碼",
         "card number", "cvv", "cvc", "ssn", "social security", "passport",
     ]
 
@@ -157,8 +160,14 @@ enum AccessibilityBridge {
            let s = stringValue(of: titleRef as! AXUIElement), !s.isEmpty {
             labels.append(s)
         }
+        return isCredentialMetadata(labels)
+    }
+
+    /// Metadata only: never pass a field's value into the credential classifier.
+    static func isCredentialMetadata(_ labels: [String]) -> Bool {
         guard !labels.isEmpty else { return false }
-        let haystack = labels.joined(separator: " ").lowercased()
+        let haystack = labels.joined(separator: " ").folding(
+            options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
         return credentialFieldKeywords.contains { haystack.contains($0) }
     }
 

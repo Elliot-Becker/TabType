@@ -1400,10 +1400,11 @@ final class Engine {
     private func runPrediction() {
         guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return }
         let front = NSWorkspace.shared.frontmostApplication
-        let frontApp = front?.localizedName
-        let bundleId = front?.bundleIdentifier
+        let frontApp = front?.processIdentifier == origin.pid ? front?.localizedName : nil
+        let bundleId: String? = origin.bundleId
         // Domain-specific overrides (browsers): most specific policy wins.
-        let host = AccessibilityBridge.frontmostURLHost()
+        // Privacy provenance must come from the same fresh authorization.
+        let host = origin.host
         let policy = AppPolicyStore.policy(forBundleId: bundleId, host: host)
         guard policy.isEnabled else { return }
 
@@ -1428,7 +1429,7 @@ final class Engine {
         if PowerMonitor.shared.onBattery, settings.batteryOnDemandOnly, !forceNextPrediction { return }
 
         // Per-domain disable (browsers).
-        if !settings.disabledDomains.isEmpty, let host = AccessibilityBridge.frontmostURLHost(),
+        if !settings.disabledDomains.isEmpty, let host,
            settings.disabledDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
             Log.shared.debug("engine.predict_skipped_disabled_domain")
             return
@@ -1482,10 +1483,12 @@ final class Engine {
         expectedLimit = policy.inputContextChars ?? AppSettings.inputContextChars
         let readAt = Engine.uptimeNow()
         var ctx = ContextReader.gather(
+            origin: origin,
             fallbackBuffer: buffer,
             screenContext: screenContext,
             inputChars: expectedLimit,
             wantsDocumentHead: policy.documentProfile)
+        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
         let current = reconcile(axInput: ctx.input, readAt: readAt)
         if current != ctx.input {
             ctx.input = current
@@ -1508,7 +1511,7 @@ final class Engine {
         // Google Docs renders to canvas — AX text is unavailable until the user
         // enables its accessibility mode. Tell them ONCE how to fix it.
         if !settings.didShowGoogleDocsHint,
-           let host = AccessibilityBridge.frontmostURLHost(), host.hasSuffix("docs.google.com"),
+           let host, WebsiteRule.matches(host: host, rule: "docs.google.com"),
            let focused = ctx.focused, AccessibilityBridge.stringValue(of: focused) == nil {
             settings.didShowGoogleDocsHint = true
             overlay.showHUD(text: "Google Docs: turn on View ▸ Show accessibility (⌘⌥Z) to get suggestions",
@@ -1575,6 +1578,7 @@ final class Engine {
 
         // Remember the field's AX text — commitRecentInput reads this when the
         // message is sent (the keystroke buffer alone is lossy).
+        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
         if let bid = bundleId, !ctx.input.isEmpty { lastAXInput = (bid, ctx.input, ctx.windowTitle, host) }
 
         // Skip redundant work if nothing changed since the last prediction.
@@ -1637,7 +1641,7 @@ final class Engine {
             guard ContentAccessPolicy.isCurrent(origin) else { return }
             if self.inFlight?.id == id { self.inFlight = nil }
             await self.handlePredictionResult(
-                raw: raw, req: req, ctxInput: ctx.input, policy: policy, startedAt: startedAt)
+                raw: raw, req: req, ctxInput: ctx.input, policy: policy, origin: origin, startedAt: startedAt)
             // Typing that waited on this generation: if the splice didn't produce
             // a ghost, predict for what's in the field now.
             if self.deferredWhileInFlight, self.inFlight == nil {
@@ -1695,7 +1699,8 @@ final class Engine {
     /// after-cursor duplicate trim, staleness/remainder/repeat checks via the
     /// session, then presentation.
     private func handlePredictionResult(raw: String?, req: CompletionRequest, ctxInput: String,
-                                        policy: AppPolicy, startedAt: DispatchTime) async {
+                                        policy: AppPolicy, origin: ContentAccessPolicy.Snapshot, startedAt: DispatchTime) async {
+        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000
         if settings.verboseLog {
             Log.shared.debug("engine.predict_raw_model_output_pre_post_processing")
@@ -1731,8 +1736,9 @@ final class Engine {
         // deletions, Cmd+A wipe) — a result for stale input must never be shown.
         // Same guard the late-coalesced path has always had.
         let readAt = Engine.uptimeNow()
-        var fresh = ContextReader.gather(fallbackBuffer: buffer, screenContext: req.screenContext,
+        var fresh = ContextReader.gather(origin: origin, fallbackBuffer: buffer, screenContext: req.screenContext,
                                          inputChars: expectedLimit)
+        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
         fresh.input = reconcile(axInput: fresh.input, readAt: readAt)
         if policy.terminalAgentOnly { fresh.input = TerminalPrompt.input(before: fresh.input) ?? "" }
         // Splice: the user typed ahead, and what they typed is the start of this

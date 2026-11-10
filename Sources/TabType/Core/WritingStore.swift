@@ -323,6 +323,7 @@ final class WritingStore: ObservableObject {
 
     func retrySecureStorage() {
         load()
+        enforceRetention()
         onErase?()
         onChange?()
     }

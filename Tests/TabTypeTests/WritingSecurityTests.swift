@@ -1,4 +1,5 @@
 import CryptoKit
+import Security
 import XCTest
 @testable import TabType
 
@@ -75,6 +76,47 @@ final class WritingSecurityTests: XCTestCase {
         XCTAssertNotNil(store.storageIssue)
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("writing.enc")), corrupt)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("history.key").path))
+    }
+
+    func testRecoveryEnforcesRetentionBeforeReusingWriting() throws {
+        let dir = try root(), vault = TestWritingKeyVault()
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let original = WritingStore(directory: dir, keyVault: vault, now: { clock })
+        original.record("An old harmless sample must expire before it is reused.", bundleId: "test", fieldKey: nil, kind: .message)
+        vault.fails = true
+        let recovered = WritingStore(directory: dir, keyVault: vault, now: { clock })
+        recovered.setRetention(days: 7)
+        XCTAssertNotNil(recovered.storageIssue)
+        clock = clock.addingTimeInterval(8 * 86400)
+        vault.fails = false
+        recovered.retrySecureStorage()
+        XCTAssertNil(recovered.storageIssue)
+        XCTAssertEqual(recovered.documentCount, 0)
+        XCTAssertTrue(recovered.allDocuments.isEmpty)
+    }
+
+    /// Explicit local integration check. Uses a unique disposable item and never
+    /// opens, replaces, or deletes the app's real learned-writing key.
+    func testNativeKeychainInsertReadbackAndConflict() throws {
+        guard ProcessInfo.processInfo.environment["TABTYPE_TEST_KEYCHAIN"] == "1" else {
+            throw XCTSkip("Set TABTYPE_TEST_KEYCHAIN=1 for an isolated native Keychain check")
+        }
+        let service = "app.tabtype.tests.writing." + UUID().uuidString
+        let account = "synthetic-only"
+        defer {
+            let cleanup: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service, kSecAttrAccount as String: account,
+                kSecAttrSynchronizable as String: false]
+            XCTAssertEqual(SecItemDelete(cleanup as CFDictionary), errSecSuccess)
+        }
+        let vault = KeychainWritingKeyVault(service: service, account: account)
+        XCTAssertNil(try vault.read())
+        let key = Data(repeating: 17, count: 32)
+        try vault.insert(key)
+        XCTAssertEqual(try vault.read(), key)
+        try vault.insert(key)
+        XCTAssertThrowsError(try vault.insert(Data(repeating: 18, count: 32)))
+        XCTAssertEqual(try vault.read(), key)
     }
 
     func testAppDeletionBlocksUnknownStalePeerDocumentsAndAllowsNewWriting() throws {
