@@ -20,7 +20,7 @@ enum SuggestionDisplayStyle: String, CaseIterable, Codable {
         case .automatic:
             return "Uses inline text in supported apps and a separate preview in apps with less reliable caret positions."
         case .inlinePreferred:
-            return "Prefers inline text at the end of your writing, including in ChatGPT. Uses a separate preview when existing text follows the caret or its position is uncertain."
+            return "Shows inline text when nothing but blank space follows the caret, including in ChatGPT. Switches to a preview above the text when existing writing follows or the position is uncertain."
         case .separatePreview:
             return "Shows suggestions in a separate preview near the caret, keeping them off the typing line."
         }

@@ -1821,7 +1821,7 @@ final class Engine {
         let element = origin.element
         let mode = SuggestionOverlay.presentationMode(
             hasCaret: inlineCaret != nil,
-            caretConfirmedAtEnd: AccessibilityBridge.caretConfirmedAtEnd(of: element),
+            noTextAhead: AccessibilityBridge.caretHasNoTextAhead(of: element),
             hasSelection: (AccessibilityBridge.selectedRange(of: element)?.length ?? 0) > 0,
             laggyCaret: policy.laggyCaret, style: displayStyle)
         if mode == .hidden {
@@ -1917,7 +1917,7 @@ final class Engine {
                 let freshCaret = AccessibilityBridge.caretRect(of: origin.element)
                 let freshMode = SuggestionOverlay.presentationMode(
                     hasCaret: freshCaret != nil,
-                    caretConfirmedAtEnd: AccessibilityBridge.caretConfirmedAtEnd(of: origin.element),
+                    noTextAhead: AccessibilityBridge.caretHasNoTextAhead(of: origin.element),
                     hasSelection: (AccessibilityBridge.selectedRange(of: origin.element)?.length ?? 0) > 0,
                     laggyCaret: policy.laggyCaret, style: displayStyle)
                 if freshMode == .hidden {

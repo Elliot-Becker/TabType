@@ -61,7 +61,7 @@ final class SuggestionOverlay {
     enum PresentationMode: Equatable { case inline, bubble, hud, hidden }
 
     /// Shared display decision, kept separate from window drawing for regressions.
-    nonisolated static func presentationMode(hasCaret: Bool, caretConfirmedAtEnd: Bool,
+    nonisolated static func presentationMode(hasCaret: Bool, noTextAhead: Bool,
                                              hasSelection: Bool, laggyCaret: Bool,
                                              style: SuggestionDisplayStyle = .automatic) -> PresentationMode {
         if hasSelection { return .hidden }
@@ -70,7 +70,7 @@ final class SuggestionOverlay {
         // Inline preference relaxes the app-wide fallback, not the live proof
         // that the insertion point is clear. Settling and final geometry checks
         // in Engine still apply, including in apps with delayed AX updates.
-        return caretConfirmedAtEnd && (style == .inlinePreferred || !laggyCaret) ? .inline : .bubble
+        return noTextAhead && (style == .inlinePreferred || !laggyCaret) ? .inline : .bubble
     }
 
     private var panel: NSPanel?
