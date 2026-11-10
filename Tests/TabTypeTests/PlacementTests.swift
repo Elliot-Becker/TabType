@@ -18,6 +18,28 @@ final class PlacementTests: XCTestCase {
             hasSelection: true, laggyCaret: false), .hidden)
     }
 
+    func testDisplayChoiceAllowsInlineInLaggyAppsOrKeepsPreviewSeparate() {
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, caretConfirmedAtEnd: true,
+            hasSelection: false, laggyCaret: true, style: .inlinePreferred), .inline)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, caretConfirmedAtEnd: true,
+            hasSelection: false, laggyCaret: false, style: .separatePreview), .bubble)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, caretConfirmedAtEnd: true,
+            hasSelection: false, laggyCaret: true, style: .automatic), .bubble)
+    }
+
+    func testEveryDisplayChoiceProtectsExistingTextSelectionAndMissingCaret() {
+        for style in SuggestionDisplayStyle.allCases {
+            for laggy in [false, true] {
+                XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, caretConfirmedAtEnd: false,
+                    hasSelection: false, laggyCaret: laggy, style: style), .bubble, style.rawValue)
+                XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, caretConfirmedAtEnd: true,
+                    hasSelection: true, laggyCaret: laggy, style: style), .hidden, style.rawValue)
+                XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: false, caretConfirmedAtEnd: true,
+                    hasSelection: false, laggyCaret: laggy, style: style), .hud, style.rawValue)
+            }
+        }
+    }
+
     func testEndProofRejectsInvalidAndSelectedRanges() {
         XCTAssertTrue(AccessibilityBridge.caretIsAtEnd(textUTF16Length: 8, selectionLocation: 8, selectionLength: 0))
         XCTAssertFalse(AccessibilityBridge.caretIsAtEnd(textUTF16Length: 8, selectionLocation: 3, selectionLength: 0))
