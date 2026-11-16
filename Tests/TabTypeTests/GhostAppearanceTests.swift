@@ -1,6 +1,8 @@
 import AppKit
+import ApplicationServices
 import XCTest
 @testable import TabType
+@testable import TabTypeKit
 
 @MainActor
 final class GhostAppearanceTests: XCTestCase {
@@ -34,8 +36,8 @@ final class GhostAppearanceTests: XCTestCase {
         window.appearance = NSAppearance(named: .darkAqua)
         paint(ghost)
         try assertContrast(ghost, over: 0.10, named: "initial dark without sampling")
-        paint(ghost, color: .black, sample: failed)
-        try assertContrast(ghost, over: 0.10, named: "dark with failed sample and dark AX color")
+        paint(ghost, sample: failed)
+        try assertContrast(ghost, over: 0.10, named: "dark with failed sample")
         window.appearance = NSAppearance(named: .aqua)
         try assertContrast(ghost, over: 1, named: "visible fallback after dark to light")
         paint(ghost, sample: failed)
@@ -48,6 +50,28 @@ final class GhostAppearanceTests: XCTestCase {
         let dark = try sampledAppearance(background: 26, foreground: 255)
         paint(ghost, sample: dark)
         try assertContrast(ghost, over: 26.0 / 255, named: "dark field in light appearance")
+    }
+
+    func testOverlayKeepsAXForegroundForOppositeThemesWithoutBackgroundSample() throws {
+        _ = NSApplication.shared
+        let panel = OffscreenPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: true)
+        let overlay = SuggestionOverlay(panel: panel)
+        defer { overlay.hide() }
+        let ghost = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? GhostTextView }.first)
+        let caret = CGRect(x: 120, y: 120, width: 1, height: 25)
+        let unavailable = GhostAppearanceProbe.analyze(try strip(background: 26, foreground: 26))
+        XCTAssertNil(unavailable)
+
+        for (theme, foreground, background, name) in [
+            (NSAppearance.Name.aqua, NSColor.white, CGFloat(0.10), "AX white in a dark field under Aqua"),
+            (.darkAqua, .black, 1, "AX black in a light field under Dark Aqua"),
+        ] {
+            panel.appearance = NSAppearance(named: theme)
+            XCTAssertTrue(overlay.showInline(text: " plan the fictional draft", at: caret, font: .systemFont(ofSize: 22),
+                                             opacity: 0.75, color: foreground, background: unavailable?.backgroundColor))
+            try assertContrast(ghost, over: background, named: name)
+        }
     }
 
     func testOverlayRejectsOldSampleAndKeepsRemainderReadable() throws {
@@ -77,6 +101,70 @@ final class GhostAppearanceTests: XCTestCase {
         try assertContrast(label, over: 1, named: "visible separate preview after dark to light")
     }
 
+    func testInvalidatingAppearanceWhileAwaitingCaptureDiscardsTheResult() async throws {
+        let interruption = CaptureInterruption()
+        let old = try sampledAppearance(background: 255, foreground: 0)
+        let new = try sampledAppearance(background: 26, foreground: 255)
+        let origin = captureOrigin()
+        let caret = CGRect(x: 302, y: 120, width: 1, height: 30)
+        let probe = GhostAppearanceProbe(canCapture: { true }, isCurrent: { _ in true }) { _, _ in
+            await interruption.run() ? old : new
+        }
+        interruption.once = { [weak probe] in probe?.invalidate() }
+
+        let stale = await probe.refresh(caretRect: caret, origin: origin, revision: 1)
+        XCTAssertNil(stale)
+        XCTAssertNil(probe.current(origin: origin, revision: 1))
+        let fresh = await probe.refresh(caretRect: caret, origin: origin, revision: 2)
+        XCTAssertEqual(fresh?.backgroundColor, new.backgroundColor)
+        XCTAssertNil(probe.current(origin: origin, revision: 1))
+        XCTAssertEqual(probe.current(origin: origin, revision: 2)?.backgroundColor, new.backgroundColor)
+    }
+
+    func testInvalidatingFieldFitWhileAwaitingCaptureDiscardsTheResult() async throws {
+        let interruption = CaptureInterruption()
+        let origin = captureOrigin()
+        let caret = CGRect(x: 302, y: 120, width: 1, height: 30)
+        let text = "We'll take a look at the fictional draft"
+        let image = try fontStrip(text)
+        let cache = FieldFitCache(canCapture: { true }, isCurrent: { _ in true }) { _, _ in
+            _ = await interruption.run()
+            return (image, 2)
+        }
+        interruption.once = { [weak cache] in cache?.invalidate() }
+
+        let stale = await cache.fit(caret: caret, fieldFrame: nil, key: "fixture", lineText: text,
+                                    verbose: false, origin: origin, knownSize: 15)
+        XCTAssertNil(stale)
+        XCTAssertNil(cache.cached(key: "fixture"))
+        let fresh = await cache.fit(caret: caret, fieldFrame: nil, key: "fixture", lineText: text,
+                                    verbose: false, origin: origin, knownSize: 15)
+        XCTAssertNotNil(fresh)
+        XCTAssertNotNil(cache.cached(key: "fixture"))
+    }
+
+    /// Interleave one invalidation with an in-flight synthetic capture.
+    @MainActor
+    private final class CaptureInterruption {
+        var once: (() -> Void)?
+
+        func run() async -> Bool {
+            await Task.yield()
+            let action = once
+            once = nil
+            action?()
+            return action != nil
+        }
+    }
+
+    private func captureOrigin() -> ContentAccessPolicy.Snapshot {
+        let pid = getpid()
+        return .init(generation: 1, pid: pid, bundleId: "com.example.fixture", host: nil,
+                     element: AXUIElementCreateApplication(pid),
+                     windowFrame: CGRect(x: 0, y: 0, width: 640, height: 480),
+                     windowTitle: "Fictional draft")
+    }
+
     /// Exercise the real overlay layout and drawing without ordering any window
     /// on screen or taking focus from the desktop.
     private final class OffscreenPanel: NSPanel {
@@ -94,11 +182,11 @@ final class GhostAppearanceTests: XCTestCase {
         return (window, ghost)
     }
 
-    private func paint(_ ghost: GhostTextView, color: NSColor? = nil,
-                       sample: GhostAppearanceProbe.Appearance? = nil, text: String = " the fictional draft") {
-        ghost.configure(text: text, font: .systemFont(ofSize: 22), color: color ?? sample?.textColor,
-                        background: sample?.backgroundColor, opacity: 0.45, width: 280,
-                        firstLineIndent: 0, maxLines: 1)
+    private func paint(_ ghost: GhostTextView, sample: GhostAppearanceProbe.Appearance? = nil,
+                       text: String = " the fictional draft") {
+        _ = ghost.configure(text: text, font: .systemFont(ofSize: 22), color: sample?.textColor,
+                            background: sample?.backgroundColor, opacity: 0.45, width: 280,
+                            firstLineIndent: 0, maxLines: 1)
     }
 
     private func sampledAppearance(background: UInt8, foreground: UInt8) throws -> GhostAppearanceProbe.Appearance {
@@ -114,6 +202,22 @@ final class GhostAppearanceTests: XCTestCase {
                 pixels.append(contentsOf: [value, value, value, 255])
             }
         }
+        return try stripImage(pixels, width: width, height: height)
+    }
+
+    private func fontStrip(_ text: String) throws -> CGImage {
+        let width = 608, height = 84
+        let font = FontFitter.makeFont(FontFitter.systemFamily, pixelSize: 30)
+        let coverage = try XCTUnwrap(FontFitter.render(text, font: font, width: width, height: height,
+                                                      rightX: 600, baselineFromTop: 52))
+        let pixels = coverage.flatMap { alpha -> [UInt8] in
+            let channel = UInt8((255 * (1 - alpha)).rounded())
+            return [channel, channel, channel, 255]
+        }
+        return try stripImage(pixels, width: width, height: height)
+    }
+
+    private func stripImage(_ pixels: [UInt8], width: Int, height: Int) throws -> CGImage {
         let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
         return try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                                      bytesPerRow: 4 * width, space: CGColorSpace(name: CGColorSpace.sRGB)!,

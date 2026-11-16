@@ -75,8 +75,16 @@ final class GhostTextView: NSView {
     private func updateForeground() {
         guard storage.length > 0 else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let background = fieldBackground ?? .textBackgroundColor
-            let color = Self.readableInk(fieldColor ?? .textColor, over: background, opacity: opacity)
+            let color: NSColor
+            if let fieldBackground {
+                color = Self.readableInk(fieldColor ?? .textColor, over: fieldBackground, opacity: opacity)
+            } else if let fieldColor {
+                // A host can use its own theme. Preserve its reported ink when
+                // the actual field background is unknown.
+                color = fieldColor.withAlphaComponent(min(max(opacity, 0), 1))
+            } else {
+                color = Self.readableInk(.textColor, over: .textBackgroundColor, opacity: opacity)
+            }
             storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: storage.length))
         }
         needsDisplay = true

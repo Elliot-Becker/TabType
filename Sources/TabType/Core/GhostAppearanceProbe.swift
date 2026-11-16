@@ -32,7 +32,27 @@ final class GhostAppearanceProbe: ObservableObject {
     private var probing = false
     private var invalidation: UInt64 = 0
 
-    private init() {}
+    private let canCapture: @MainActor () -> Bool
+    private let isCurrent: @MainActor (ContentAccessPolicy.Snapshot) -> Bool
+    private let measure: @MainActor (CGRect, ContentAccessPolicy.Snapshot) async -> Appearance?
+
+    init(
+        canCapture: @escaping @MainActor () -> Bool = {
+            AppSettings.shared.useScreenshotAppearance && CGPreflightScreenCaptureAccess()
+        },
+        isCurrent: @escaping @MainActor (ContentAccessPolicy.Snapshot) -> Bool = {
+            AppSettings.shared.useScreenshotAppearance && ContentAccessPolicy.isCurrent($0)
+        },
+        measure: @escaping @MainActor (CGRect, ContentAccessPolicy.Snapshot) async -> Appearance? = { rect, origin in
+            await GhostAppearanceProbe.captureScaled(rect: rect, origin: origin).flatMap {
+                GhostAppearanceProbe.analyze($0.image)
+            }
+        }
+    ) {
+        self.canCapture = canCapture
+        self.isCurrent = isCurrent
+        self.measure = measure
+    }
 
     private func recent(origin: ContentAccessPolicy.Snapshot, revision: UInt64) -> Sample? {
         guard let cached, cached.matches(origin, revision: revision),
@@ -41,7 +61,7 @@ final class GhostAppearanceProbe: ObservableObject {
     }
 
     func current(origin: ContentAccessPolicy.Snapshot, revision: UInt64) -> Appearance? {
-        guard AppSettings.shared.useScreenshotAppearance, CGPreflightScreenCaptureAccess() else { return nil }
+        guard canCapture() else { return nil }
         return recent(origin: origin, revision: revision)?.appearance
     }
 
@@ -51,8 +71,7 @@ final class GhostAppearanceProbe: ObservableObject {
     }
 
     func refresh(caretRect: CGRect, origin: ContentAccessPolicy.Snapshot, revision: UInt64) async -> Appearance? {
-        guard AppSettings.shared.useScreenshotAppearance, CGPreflightScreenCaptureAccess(),
-              ContentAccessPolicy.isCurrent(origin) else { return nil }
+        guard canCapture(), isCurrent(origin) else { return nil }
         if let recent = recent(origin: origin, revision: revision) { return recent.appearance }
         guard !probing, let window = origin.windowFrame,
               caretRect.width.isFinite, caretRect.height.isFinite, caretRect.height > 1 else { return nil }
@@ -64,9 +83,8 @@ final class GhostAppearanceProbe: ObservableObject {
         let startedIn = invalidation
         probing = true
         defer { probing = false }
-        let appearance = await Self.captureScaled(rect: strip, origin: origin).flatMap { Self.analyze($0.image) }
-        guard startedIn == invalidation, AppSettings.shared.useScreenshotAppearance,
-              ContentAccessPolicy.isCurrent(origin) else { return nil }
+        let appearance = await measure(strip, origin)
+        guard startedIn == invalidation, isCurrent(origin) else { return nil }
         cached = Sample(origin: origin, revision: revision, at: .now, appearance: appearance)
         return appearance
     }

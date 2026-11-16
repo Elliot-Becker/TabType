@@ -29,6 +29,22 @@ final class FieldFitCache {
     private var inFlight: Set<String> = []
     private var generation: UInt64 = 0
 
+    private let canCapture: @MainActor () -> Bool
+    private let isCurrent: @MainActor (ContentAccessPolicy.Snapshot) -> Bool
+    private let capture: @MainActor (CGRect, ContentAccessPolicy.Snapshot) async -> (image: CGImage, scale: Double)?
+
+    init(
+        canCapture: @escaping @MainActor () -> Bool = { CGPreflightScreenCaptureAccess() },
+        isCurrent: @escaping @MainActor (ContentAccessPolicy.Snapshot) -> Bool = { ContentAccessPolicy.isCurrent($0) },
+        capture: @escaping @MainActor (CGRect, ContentAccessPolicy.Snapshot) async -> (image: CGImage, scale: Double)? = {
+            await GhostAppearanceProbe.captureScaled(rect: $0, origin: $1)
+        }
+    ) {
+        self.canCapture = canCapture
+        self.isCurrent = isCurrent
+        self.capture = capture
+    }
+
     /// Cached or freshly measured fit for the field at `caret`. nil when the text
     /// can't be measured (no screen permission, too little text, low confidence).
     /// `knownSize`: the size the app reported over AX — only the family is fitted.
@@ -36,7 +52,7 @@ final class FieldFitCache {
              origin: ContentAccessPolicy.Snapshot,
              knownSize: CGFloat? = nil) async -> Fit? {
         if let cached = fits[key], Date().timeIntervalSince(cached.created) < 600 { return cached }
-        guard !inFlight.contains(key), CGPreflightScreenCaptureAccess() else { return nil }
+        guard !inFlight.contains(key), canCapture() else { return nil }
         let line = String(lineText.split(separator: "\n", omittingEmptySubsequences: false).last ?? "")
         guard line.trimmingCharacters(in: .whitespaces).count >= 6 else { return nil }
         inFlight.insert(key)
@@ -55,7 +71,7 @@ final class FieldFitCache {
         let pad = caret.height * 0.2
         let stripRect = CGRect(x: caret.minX - width, y: caret.minY - pad,
                                width: width + 4, height: caret.height + 2 * pad)
-        guard width >= 40, let shot = await GhostAppearanceProbe.captureScaled(rect: stripRect, origin: origin),
+        guard width >= 40, let shot = await capture(stripRect, origin),
               startedIn == generation else { return nil }
 
         _ = BundledFonts.families   // make bundled fonts resolvable
@@ -71,7 +87,7 @@ final class FieldFitCache {
         }.value
         let ms = Int(Date().timeIntervalSince(start) * 1000)
 
-        guard startedIn == generation, ContentAccessPolicy.isCurrent(origin) else { return nil }
+        guard startedIn == generation, isCurrent(origin) else { return nil }
         guard let result else {
             Log.shared.debug("placement.fit_no_result", milliseconds: ms)
             return nil
