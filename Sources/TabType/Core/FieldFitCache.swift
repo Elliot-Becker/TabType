@@ -1,7 +1,7 @@
 import AppKit
 import TabTypeKit
 
-/// Measured appearance of the text in a field: which font, size and colours it
+/// Measured appearance of the text in a field: which font and size it
 /// renders with, and where its baseline sits relative to the caret rect. Fitted
 /// once per field from a screenshot (see `FontFitter`) and reused for every ghost.
 @MainActor
@@ -12,8 +12,6 @@ final class FieldFitCache {
         let font: NSFont
         /// Text baseline minus caret-rect top, in points — reusable on any line.
         let baselineOffset: CGFloat
-        let textColor: NSColor
-        let backgroundColor: NSColor
         let confidence: Double
         /// False when no available font matched the field's (custom app fonts):
         /// size, baseline and colours are measured, the family is the system font.
@@ -29,11 +27,13 @@ final class FieldFitCache {
 
     private var fits: [String: Fit] = [:]
     private var inFlight: Set<String> = []
+    private var generation: UInt64 = 0
 
     /// Cached or freshly measured fit for the field at `caret`. nil when the text
     /// can't be measured (no screen permission, too little text, low confidence).
     /// `knownSize`: the size the app reported over AX — only the family is fitted.
     func fit(caret: CGRect, fieldFrame: CGRect?, key: String, lineText: String, verbose _: Bool,
+             origin: ContentAccessPolicy.Snapshot,
              knownSize: CGFloat? = nil) async -> Fit? {
         if let cached = fits[key], Date().timeIntervalSince(cached.created) < 600 { return cached }
         guard !inFlight.contains(key), CGPreflightScreenCaptureAccess() else { return nil }
@@ -41,6 +41,7 @@ final class FieldFitCache {
         guard line.trimmingCharacters(in: .whitespaces).count >= 6 else { return nil }
         inFlight.insert(key)
         defer { inFlight.remove(key) }
+        let startedIn = generation
 
         // The strip: up to 360pt of the line left of the caret, never past the
         // input box's left edge (its border and whatever is beside it — sidebars,
@@ -54,7 +55,8 @@ final class FieldFitCache {
         let pad = caret.height * 0.2
         let stripRect = CGRect(x: caret.minX - width, y: caret.minY - pad,
                                width: width + 4, height: caret.height + 2 * pad)
-        guard width >= 40, let shot = await GhostAppearanceProbe.captureScaled(rect: stripRect) else { return nil }
+        guard width >= 40, let shot = await GhostAppearanceProbe.captureScaled(rect: stripRect, origin: origin),
+              startedIn == generation else { return nil }
 
         _ = BundledFonts.families   // make bundled fonts resolvable
         let caretX = (caret.minX - stripRect.minX) * shot.scale
@@ -69,6 +71,7 @@ final class FieldFitCache {
         }.value
         let ms = Int(Date().timeIntervalSince(start) * 1000)
 
+        guard startedIn == generation, ContentAccessPolicy.isCurrent(origin) else { return nil }
         guard let result else {
             Log.shared.debug("placement.fit_no_result", milliseconds: ms)
             return nil
@@ -80,7 +83,6 @@ final class FieldFitCache {
         guard let font else { return nil }
         let baselineGlobal = stripRect.minY + CGFloat(result.baselineFromTop / scale)
         let fit = Fit(font: font, baselineOffset: baselineGlobal - caret.minY,
-                      textColor: Self.color(result.inkColor), backgroundColor: Self.color(result.background),
                       confidence: result.confidence, familyMatched: familyMatched, created: Date())
         fits[key] = fit
         return fit
@@ -92,16 +94,15 @@ final class FieldFitCache {
         return fit
     }
 
-    func invalidate() { fits.removeAll() }
+    func invalidate() {
+        generation &+= 1
+        fits.removeAll()
+    }
 
     private static func font(_ fit: FontFit) -> NSFont? {
         let size = CGFloat(fit.pointSize)
         if fit.family == FontFitter.systemFamily { return NSFont.systemFont(ofSize: size) }
         return NSFontManager.shared.font(withFamily: fit.family, traits: [], weight: 5, size: size)
-    }
-
-    private static func color(_ c: RGB) -> NSColor {
-        NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1)
     }
 
 }

@@ -3,49 +3,72 @@ import ScreenCaptureKit
 
 /// Samples the pixels around the caret to match ghost text to the field's real
 /// appearance (like Cotypist's "use screenshots to improve suggestion appearance").
-/// Determines the text (foreground) colour and background, and derives a dimmed
-/// ghost colour that blends. Throttled + cached so it never blocks typing.
+/// Estimates the field foreground and background. Samples are short-lived and
+/// bound to the authorized field and the overlay appearance that requested them.
 @MainActor
 final class GhostAppearanceProbe: ObservableObject {
     static let shared = GhostAppearanceProbe()
 
     struct Appearance {
-        var ghostColor: NSColor
         var textColor: NSColor
         var backgroundColor: NSColor
-        var isDark: Bool
     }
 
-    private var cached: Appearance?
-    private var lastProbe = Date.distantPast
+    private struct Sample {
+        let origin: ContentAccessPolicy.Snapshot
+        let revision: UInt64
+        let at: ContinuousClock.Instant
+        let appearance: Appearance?
+
+        func matches(_ origin: ContentAccessPolicy.Snapshot, revision: UInt64) -> Bool {
+            self.revision == revision && self.origin.generation == origin.generation
+                && self.origin.pid == origin.pid && self.origin.host == origin.host
+                && self.origin.windowFrame == origin.windowFrame && self.origin.windowTitle == origin.windowTitle
+                && CFEqual(self.origin.element, origin.element)
+        }
+    }
+
+    private var cached: Sample?
     private var probing = false
-    private let minInterval: TimeInterval = 1.0
+    private var invalidation: UInt64 = 0
 
     private init() {}
 
-    /// The most recent probed appearance (may be nil until the first probe lands).
-    var current: Appearance? { cached }
+    private func recent(origin: ContentAccessPolicy.Snapshot, revision: UInt64) -> Sample? {
+        guard let cached, cached.matches(origin, revision: revision),
+              cached.at.duration(to: .now) < .seconds(1) else { return nil }
+        return cached
+    }
 
-    /// Kick a probe of the caret line if stale. Non-blocking; updates `cached`.
-    func refresh(caretRect: CGRect) {
-        guard CGPreflightScreenCaptureAccess(), !probing,
-              Date().timeIntervalSince(lastProbe) > minInterval,
-              caretRect.width.isFinite, caretRect.height > 1 else { return }
-        probing = true
-        lastProbe = Date()
+    func current(origin: ContentAccessPolicy.Snapshot, revision: UInt64) -> Appearance? {
+        guard AppSettings.shared.useScreenshotAppearance, CGPreflightScreenCaptureAccess() else { return nil }
+        return recent(origin: origin, revision: revision)?.appearance
+    }
+
+    func invalidate() {
+        invalidation &+= 1
+        cached = nil
+    }
+
+    func refresh(caretRect: CGRect, origin: ContentAccessPolicy.Snapshot, revision: UInt64) async -> Appearance? {
+        guard AppSettings.shared.useScreenshotAppearance, CGPreflightScreenCaptureAccess(),
+              ContentAccessPolicy.isCurrent(origin) else { return nil }
+        if let recent = recent(origin: origin, revision: revision) { return recent.appearance }
+        guard !probing, let window = origin.windowFrame,
+              caretRect.width.isFinite, caretRect.height.isFinite, caretRect.height > 1 else { return nil }
 
         // Sample a strip to the LEFT of the caret (where existing text sits).
         let h = min(max(caretRect.height, 10), 60)
-        let sample = CGRect(x: max(0, caretRect.minX - 220), y: caretRect.minY,
-                            width: 220, height: h)
-
-        Task.detached(priority: .utility) {
-            let appearance = await GhostAppearanceProbe.sample(rect: sample)
-            await MainActor.run {
-                self.probing = false
-                if let appearance { self.cached = appearance }
-            }
-        }
+        let strip = CGRect(x: caretRect.minX - 220, y: caretRect.minY, width: 220, height: h).intersection(window)
+        guard !strip.isNull, strip.width >= 8, strip.height >= 6 else { return nil }
+        let startedIn = invalidation
+        probing = true
+        defer { probing = false }
+        let appearance = await Self.captureScaled(rect: strip, origin: origin).flatMap { Self.analyze($0.image) }
+        guard startedIn == invalidation, AppSettings.shared.useScreenshotAppearance,
+              ContentAccessPolicy.isCurrent(origin) else { return nil }
+        cached = Sample(origin: origin, revision: revision, at: .now, appearance: appearance)
+        return appearance
     }
 
     /// Whether the given screen strip (Quartz top-left global) contains text-like
@@ -146,20 +169,20 @@ final class GhostAppearanceProbe: ObservableObject {
 
     // MARK: - Sampling
 
-    nonisolated private static func sample(rect: CGRect) async -> Appearance? {
-        guard let image = await capture(rect: rect) else { return nil }
-        return analyze(image)
-    }
-
     nonisolated private static func capture(rect: CGRect) async -> CGImage? {
         await captureScaled(rect: rect)?.image
     }
 
     /// Screenshot of `rect` (top-left global points) at the display's real pixel
     /// scale, with TabType's own windows excluded so the ghost never sees itself.
-    nonisolated static func captureScaled(rect: CGRect) async -> (image: CGImage, scale: Double)? {
-        guard await AppSettings.shared.useScreenshotAppearance,
-              let origin = await ContentAccessPolicy.current(),
+    nonisolated static func captureScaled(rect: CGRect, origin requestedOrigin: ContentAccessPolicy.Snapshot? = nil) async -> (image: CGImage, scale: Double)? {
+        let origin = await MainActor.run {
+            if let requestedOrigin {
+                return ContentAccessPolicy.isCurrent(requestedOrigin) ? requestedOrigin : nil
+            }
+            return ContentAccessPolicy.current()
+        }
+        guard await AppSettings.shared.useScreenshotAppearance, let origin,
               let window = origin.windowFrame, window.contains(rect) else { return nil }
         guard let content = await ShareableContentCache.shared.content() else { return nil }
         guard await AppSettings.shared.useScreenshotAppearance,
@@ -246,7 +269,7 @@ final class GhostAppearanceProbe: ObservableObject {
 
     /// Estimate background (modal colour) and foreground (most-contrasting) from the
     /// image, then blend a dimmed ghost colour.
-    nonisolated private static func analyze(_ image: CGImage) -> Appearance? {
+    nonisolated static func analyze(_ image: CGImage) -> Appearance? {
         guard let data = image.dataProvider?.data,
               let ptr = CFDataGetBytePtr(data) else { return nil }
         let bpr = image.bytesPerRow
@@ -296,19 +319,12 @@ final class GhostAppearanceProbe: ObservableObject {
             let d = abs(lum(s) - bgLum)
             if d > maxDist { maxDist = d; fg = s }
         }
-        // If there's basically no text in the strip, bail (keep previous/ default).
+        // With no text in the strip, the renderer uses its native fallback.
         guard maxDist > 0.12 else { return nil }
 
-        let isDark = bgLum < 0.5
-        // Ghost = the real foreground color at reduced alpha (applied by the caller
-        // via `settings.ghostOpacity`), NOT blended toward the background in RGB
-        // space — that crushes saturation/chroma and reads as flat gray instead of a
-        // dimmed version of the actual ink color.
         return Appearance(
-            ghostColor: NSColor(srgbRed: fg.0, green: fg.1, blue: fg.2, alpha: 1),
             textColor: NSColor(srgbRed: fg.0, green: fg.1, blue: fg.2, alpha: 1),
-            backgroundColor: NSColor(srgbRed: bg.0, green: bg.1, blue: bg.2, alpha: 1),
-            isDark: isDark)
+            backgroundColor: NSColor(srgbRed: bg.0, green: bg.1, blue: bg.2, alpha: 1))
     }
 }
 

@@ -226,6 +226,13 @@ final class Engine {
         self.settings = settings
         self.router = EngineRouter()
         self.inlineCommand = InlineCommandController(settings: settings)
+        overlay.onAppearanceChange = { [weak self] in
+            GhostAppearanceProbe.shared.invalidate()
+            FieldFitCache.shared.invalidate()
+            self?.baselineAdjust.removeAll()
+            self?.fieldFamily.removeAll()
+            self?.familyTried.removeAll()
+        }
         ContentAccessPolicy.engineAllowsContent = { [weak self] in
             guard let self, !self.isPaused else { return false }
             return self.frontmostAppPause() == nil
@@ -1821,10 +1828,12 @@ final class Engine {
         guard let presentation = session.ghost else { return }
         let editAt = lastKeystrokeAt
         let displayStyle = settings.suggestionDisplayStyle
+        let appearanceRevision = overlay.appearanceRevision
         let canPaint: () -> Bool = { [weak self] in
             guard let self else { return false }
             guard self.session.ghost == presentation, self.lastKeystrokeAt == editAt,
-                  self.settings.suggestionDisplayStyle == displayStyle else {
+                  self.settings.suggestionDisplayStyle == displayStyle,
+                  self.overlay.appearanceRevision == appearanceRevision else {
                 Statistics.shared.record(.discardedStalePaint)
                 return false
             }
@@ -1890,11 +1899,7 @@ final class Engine {
                 : NSFont(descriptor: base.fontDescriptor, size: base.pointSize * policy.fontFactor) ?? base
             let anchored = caretRect.offsetBy(dx: 0, dy: policy.verticalOffset)
             Log.shared.debug("engine.placement_app")
-            var color = style?.color
-            if color == nil, settings.useScreenshotAppearance {
-                GhostAppearanceProbe.shared.refresh(caretRect: caretRect)
-                color = GhostAppearanceProbe.shared.current?.ghostColor
-            }
+            let fieldColor = policy.greySuggestion ? nil : style?.color
             // Wrapped (multi-line) ghost only with positive evidence the caret is at
             // the end of the text — otherwise wrapped lines would cover the user's.
             let caretAtEnd = element.map(AccessibilityBridge.caretConfirmedAtEnd) == true
@@ -1922,7 +1927,7 @@ final class Engine {
 
             // Paint at a specific caret rect, font and baseline (nil: derived from
             // the caret box) — the occupancy retry must render where it verified.
-            let paint: (CGRect, NSFont, NSColor?, CGFloat?) -> Void = { [weak self] rect, useFont, useColor, baseline in
+            let paint: (CGRect, NSFont, CGFloat?) -> Void = { [weak self] rect, useFont, baseline in
                 guard let self, canPaint() else { return }
                 // A capture/font fit may finish after the host has moved its
                 // caret. Recheck the live insertion point at the final draw.
@@ -1947,15 +1952,27 @@ final class Engine {
                     else { self.overlay.showHUD(text: suggestion, windowRect: windowRect) }
                     return
                 }
+                let probe = GhostAppearanceProbe.shared
+                let sample = style?.color == nil ? probe.current(origin: origin, revision: appearanceRevision) : nil
                 let shown = self.overlay.showInline(
                     text: suggestion, at: rect, font: useFont,
                     opacity: self.settings.ghostOpacity,
-                    color: policy.greySuggestion ? nil : (useColor ?? color),
+                    color: fieldColor ?? (policy.greySuggestion ? nil : sample?.textColor),
+                    background: sample?.backgroundColor,
                     maxRightX: boxRight, fieldRect: fieldRect, leftX: leftX,
                     baseline: baseline)
                 if !shown {
                     // No room for even a couple of characters inline — HUD pill.
                     self.overlay.showHUD(text: suggestion, windowRect: windowRect)
+                } else if style?.color == nil, sample == nil, self.settings.useScreenshotAppearance {
+                    Task { [weak self] in
+                        guard canPaint(), let sample = await probe.refresh(
+                            caretRect: freshCaret ?? rect, origin: origin, revision: appearanceRevision),
+                              let self, canPaint(), self.settings.useScreenshotAppearance else { return }
+                        self.overlay.updateInlineColors(
+                            color: fieldColor ?? (policy.greySuggestion ? nil : sample.textColor),
+                            background: sample.backgroundColor, revision: appearanceRevision)
+                    }
                 }
                 self.lastPaintedCaret = rect
                 Log.shared.debug("placement.painted", milliseconds: Int(Date().timeIntervalSince(self.lastKeystrokeAt) * 1000))
@@ -1971,11 +1988,11 @@ final class Engine {
                 // Re-paint (type-through, Tab remainder): same font and baseline as
                 // the field's first paint, so nothing flips between words.
                 if style != nil {
-                    paint(anchored, font, nil, styledBaseline(anchored))
+                    paint(anchored, font, styledBaseline(anchored))
                 } else if let fit = FieldFitCache.shared.cached(key: fitKey) {
-                    paint(anchored, fittedFont(fit), fit.textColor, anchored.minY + fit.baselineOffset)
+                    paint(anchored, fittedFont(fit), anchored.minY + fit.baselineOffset)
                 } else {
-                    paint(anchored, font, nil, nil)
+                    paint(anchored, font, nil)
                 }
                 return
             }
@@ -2037,7 +2054,7 @@ final class Engine {
                 // Best: the app told us its font and colour. Paint now; measure this
                 // field's baseline once from the real glyphs and correct if needed.
                 if let style {
-                    paint(target, font, nil, styledBaseline(target))
+                    paint(target, font, styledBaseline(target))
                     guard self.settings.useScreenshotAppearance else { return }
                     // Size-only report: measure the family once (size fixed), which
                     // also gives the exact baseline.
@@ -2046,7 +2063,7 @@ final class Engine {
                         let lineText = element.flatMap { AccessibilityBridge.textBeforeCaret(of: $0, maxChars: 120) } ?? ""
                         if let fit = await FieldFitCache.shared.fit(
                             caret: target, fieldFrame: elementFrame, key: fitKey + "|family", lineText: lineText,
-                            verbose: self.settings.verboseLog, knownSize: style.font.pointSize),
+                            verbose: self.settings.verboseLog, origin: origin, knownSize: style.font.pointSize),
                            fit.familyMatched, let family = fit.font.familyName {
                             guard canPaint() else { return }
                             self.fieldFamily[fitKey] = family
@@ -2056,7 +2073,7 @@ final class Engine {
                             self.baselineAdjust[fitKey] = baseline
                                 - SuggestionOverlay.defaultBaseline(caret: target, font: matched)
                             Log.shared.debug("engine.placement_field_family")
-                            paint(target, matched, nil, baseline)
+                            paint(target, matched, baseline)
                             return
                         }
                     }
@@ -2070,17 +2087,18 @@ final class Engine {
                     guard abs(delta) <= target.height / 2 else { return }   // a different line
                     self.baselineAdjust[fitKey] = delta
                     Log.shared.debug("engine.placement_measured_baseline_correction")
-                    if abs(delta) >= 1 { paint(target, font, nil, estimate + delta) }
+                    if abs(delta) >= 1 { paint(target, font, estimate + delta) }
                     return
                 }
 
-                // No style over AX: the field's measured font/size/baseline/colour.
+                // No style over AX: the field's measured font, size and baseline.
                 if self.settings.useScreenshotAppearance {
                     let lineText = element.flatMap { AccessibilityBridge.textBeforeCaret(of: $0, maxChars: 120) } ?? ""
                     if let fit = await FieldFitCache.shared.fit(caret: target, fieldFrame: elementFrame, key: fitKey,
-                                                                lineText: lineText, verbose: self.settings.verboseLog) {
+                                                                lineText: lineText, verbose: self.settings.verboseLog,
+                                                                origin: origin) {
                         guard canPaint() else { return }
-                        paint(target, fittedFont(fit), fit.textColor, target.minY + fit.baselineOffset)
+                        paint(target, fittedFont(fit), target.minY + fit.baselineOffset)
                         return
                     }
                 }
@@ -2105,7 +2123,7 @@ final class Engine {
                     }
                 }
 
-                paint(target, useFont, nil, probedBaseline)
+                paint(target, useFont, probedBaseline)
             }
         } else {
             overlay.showHUD(text: suggestion, windowRect: windowRect)

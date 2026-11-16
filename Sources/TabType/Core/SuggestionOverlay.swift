@@ -7,6 +7,12 @@ final class GhostTextView: NSView {
     private let storage = NSTextStorage()
     private let layout = NSLayoutManager()
     private let container = NSTextContainer()
+    private var fieldColor: NSColor?
+    private var fieldBackground: NSColor?
+    private var opacity = 0.45
+    private var appearanceName: NSAppearance.Name?
+    private(set) var appearanceRevision: UInt64 = 0
+    var onAppearanceChange: (() -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -21,15 +27,18 @@ final class GhostTextView: NSView {
 
     /// Lays out `text` in `width`; returns the used height and line 1's baseline
     /// (from the top).
-    func configure(text: String, font: NSFont, color: NSColor, width: CGFloat,
+    func configure(text: String, font: NSFont, color: NSColor?, background: NSColor? = nil,
+                   opacity: Double = 1, width: CGFloat,
                    firstLineIndent: CGFloat, maxLines: Int) -> (height: CGFloat, firstBaseline: CGFloat) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byWordWrapping
         paragraph.firstLineHeadIndent = firstLineIndent
         paragraph.headIndent = 0
         storage.setAttributedString(NSAttributedString(string: text, attributes: [
-            .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
+            .font: font, .paragraphStyle: paragraph,
         ]))
+        self.opacity = opacity
+        updateColors(color: color, background: background)
         container.size = NSSize(width: width, height: .greatestFiniteMagnitude)
         container.maximumNumberOfLines = maxLines
         container.lineBreakMode = .byTruncatingTail
@@ -42,6 +51,70 @@ final class GhostTextView: NSView {
         }
         needsDisplay = true
         return (ceil(used.maxY), baseline)
+    }
+
+    func updateColors(color: NSColor?, background: NSColor?) {
+        appearanceName = effectiveAppearance.name
+        fieldColor = color
+        fieldBackground = background
+        updateForeground()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        guard appearanceName != effectiveAppearance.name else { return }
+        appearanceName = effectiveAppearance.name
+        appearanceRevision &+= 1
+        // AX and screenshot colors describe the field before the theme change.
+        fieldColor = nil
+        fieldBackground = nil
+        updateForeground()
+        onAppearanceChange?()
+    }
+
+    private func updateForeground() {
+        guard storage.length > 0 else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let background = fieldBackground ?? .textBackgroundColor
+            let color = Self.readableInk(fieldColor ?? .textColor, over: background, opacity: opacity)
+            storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: storage.length))
+        }
+        needsDisplay = true
+    }
+
+    /// Keep the requested dimming when it remains readable against the measured
+    /// field background, or the native text background when no sample exists.
+    private static func readableInk(_ preferred: NSColor, over background: NSColor, opacity: Double) -> NSColor {
+        let bg = background.usingColorSpace(.sRGB) ?? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        let backdrop = [bg.redComponent, bg.greenComponent, bg.blueComponent]
+        func luminance(_ rgb: [CGFloat]) -> CGFloat {
+            let linear = rgb.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        }
+        let bgLum = luminance(backdrop)
+        let blackContrast = (bgLum + 0.05) / 0.05
+        let whiteContrast = 1.05 / (bgLum + 0.05)
+        let level: CGFloat = blackContrast > whiteContrast ? 0 : 1
+        let fallback = NSColor(srgbRed: level, green: level, blue: level, alpha: 1)
+        let maximum = max(blackContrast, whiteContrast)
+        // Leave a little room for pixel rounding on typical light/dark fields.
+        let target = min(4.65, maximum)
+        func contrast(_ ink: NSColor, alpha: CGFloat) -> CGFloat {
+            let fg = [ink.redComponent, ink.greenComponent, ink.blueComponent]
+            let lum = luminance(zip(fg, backdrop).map { alpha * $0 + (1 - alpha) * $1 })
+            return (max(lum, bgLum) + 0.05) / (min(lum, bgLum) + 0.05)
+        }
+        var ink = preferred.usingColorSpace(.sRGB) ?? fallback
+        if contrast(ink, alpha: 1) < target { ink = fallback }
+        var low = min(max(opacity, 0), 1)
+        if contrast(ink, alpha: low) >= target { return ink.withAlphaComponent(low) }
+        var high = 1.0
+        for _ in 0..<12 {
+            let alpha = (low + high) / 2
+            if contrast(ink, alpha: alpha) >= target { high = alpha }
+            else { low = alpha }
+        }
+        return ink.withAlphaComponent(high)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -82,8 +155,11 @@ final class SuggestionOverlay {
     private let mirrorCaret = NSView()
     private var caretBlink: Timer?
 
-    init() {
-        let panel = NSPanel(
+    var appearanceRevision: UInt64 { ghost.appearanceRevision }
+    var onAppearanceChange: (() -> Void)?
+
+    init(panel providedPanel: NSPanel? = nil) {
+        let panel = providedPanel ?? NSPanel(
             contentRect: .zero,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -127,6 +203,12 @@ final class SuggestionOverlay {
         container.addSubview(mirrorCaret)
         panel.contentView = container
         self.panel = panel
+        ghost.onAppearanceChange = { [weak self] in
+            guard let self else { return }
+            self.lastInline?.color = nil
+            self.lastInline?.background = nil
+            self.onAppearanceChange?()
+        }
     }
 
     // MARK: Inline ghost text (native apps with caret bounds)
@@ -142,7 +224,8 @@ final class SuggestionOverlay {
     /// Show `text` as ghost text continuing from the caret. `caretRect` is AX
     /// top-left global; `baseline` (same space) pins the text's baseline, else it's
     /// derived from the caret box. `color` is the field's text colour when known —
-    /// the ghost is that colour at `opacity`.
+    /// `background` is the field background when sampled. Contrast takes
+    /// precedence over dimming when the requested opacity would hide the text.
     ///
     /// With a sane `fieldRect` the ghost WRAPS like real text: line 1 from the
     /// caret, wrapped lines from `leftX` (the paragraph's left edge), never below
@@ -150,11 +233,13 @@ final class SuggestionOverlay {
     /// the caller falls back to the HUD pill.
     @discardableResult
     func showInline(text: String, at caretRect: CGRect, font: NSFont, opacity: Double,
-                    color: NSColor? = nil, maxRightX: CGFloat? = nil,
+                    color: NSColor? = nil, background fieldBackground: NSColor? = nil,
+                    maxRightX: CGFloat? = nil,
                     fieldRect: CGRect? = nil, leftX: CGFloat? = nil,
                     baseline: CGFloat? = nil) -> Bool {
         guard let panel, !text.isEmpty else { hide(); return true }
         lastInline = InlinePlacement(caretRect: caretRect, font: font, opacity: opacity, color: color,
+                                     background: fieldBackground,
                                      maxRightX: maxRightX, fieldRect: fieldRect, leftX: leftX,
                                      baseline: baseline)
         background.isHidden = true
@@ -162,7 +247,6 @@ final class SuggestionOverlay {
         caretBlink?.invalidate()
         mirrorCaret.isHidden = true
 
-        let ghostColor = (color ?? NSColor.secondaryLabelColor).withAlphaComponent(opacity)
         let baselineY = baseline ?? Self.defaultBaseline(caret: caretRect, font: font)
         let caretX = caretRect.maxX + 1   // tight against the typed word, like real text
 
@@ -206,7 +290,8 @@ final class SuggestionOverlay {
             originX = caretX
         }
 
-        let laid = ghost.configure(text: text, font: font, color: ghostColor, width: width,
+        let laid = ghost.configure(text: text, font: font, color: color, background: fieldBackground,
+                                   opacity: opacity, width: width,
                                    firstLineIndent: indent, maxLines: maxLines)
         ghost.frame = CGRect(x: 0, y: 0, width: width, height: laid.height)
         ghost.isHidden = false
@@ -224,12 +309,20 @@ final class SuggestionOverlay {
         var font: NSFont
         var opacity: Double
         var color: NSColor?
+        var background: NSColor?
         var maxRightX: CGFloat?
         var fieldRect: CGRect?
         var leftX: CGFloat?
         var baseline: CGFloat?
     }
     private var lastInline: InlinePlacement?
+
+    func updateInlineColors(color: NSColor?, background: NSColor?, revision: UInt64) {
+        guard appearanceRevision == revision, isVisible, !ghost.isHidden, lastInline != nil else { return }
+        lastInline?.color = color
+        lastInline?.background = background
+        ghost.updateColors(color: color, background: background)
+    }
 
     /// The user typed (or we inserted) `typed`, the head of the ghost: show
     /// `remainder` where real text now ends — the caret moved by `typed`'s width in
@@ -245,7 +338,8 @@ final class SuggestionOverlay {
             return false   // the typed text wrapped — let the settled caret decide
         }
         return showInline(text: remainder, at: placed.caretRect, font: placed.font, opacity: placed.opacity,
-                          color: placed.color, maxRightX: placed.maxRightX, fieldRect: placed.fieldRect,
+                          color: placed.color, background: placed.background,
+                          maxRightX: placed.maxRightX, fieldRect: placed.fieldRect,
                           leftX: placed.leftX, baseline: placed.baseline)
     }
 
