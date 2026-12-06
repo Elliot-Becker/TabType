@@ -27,12 +27,30 @@ final class SettingsLayoutTests: XCTestCase {
                 let content = window.contentLayoutRect
                 let root = try XCTUnwrap(window.contentView)
                 let field = try XCTUnwrap(findSearch(in: root), "Native settings search field")
+                XCTAssertTrue(field is NSSearchField)
                 let frame = field.convert(field.bounds, to: nil)
                 XCTAssertGreaterThan(frame.width, 0)
                 XCTAssertGreaterThan(frame.height, 0)
                 XCTAssertTrue(content.insetBy(dx: -1, dy: -1).contains(frame),
                     "Search \(frame) exceeds \(content) at \(size) / \(appearance)")
             }
+        }
+    }
+
+    func testWelcomeAndSettingsUseIndependentNativeWindows() {
+        _ = NSApplication.shared
+        let welcome = WelcomeWindow.make(rootView: Text("Welcome"))
+        let settings = SettingsWindow.make(rootView: Text("Settings"))
+        defer { welcome.close(); settings.close() }
+
+        XCTAssertFalse(welcome === settings)
+        XCTAssertEqual(welcome.title, "TabType")
+        XCTAssertEqual(settings.title, "TabType Settings")
+        XCTAssertEqual(welcome.frameAutosaveName, "TabType.Welcome")
+        XCTAssertEqual(settings.frameAutosaveName, "TabType.Settings")
+        XCTAssertGreaterThan(settings.contentMinSize.width, welcome.contentMinSize.width)
+        for window in [welcome, settings] {
+            XCTAssertTrue(window.styleMask.contains([.titled, .closable, .resizable]))
         }
     }
 

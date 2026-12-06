@@ -73,6 +73,11 @@ struct SettingsView: View {
     @State private var search = ""
     @AppStorage("settings.lastPane") private var lastPane = Section.setup.rawValue
     @ObservedObject private var navigator = SettingsNavigator.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var currentSection: Section { selection ?? .setup }
+    private var searchText: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private let groups: [(String, [Section])] = [
         ("Get started", [.setup, .general]),
@@ -82,17 +87,18 @@ struct SettingsView: View {
     ]
 
     private func matches(_ section: Section) -> Bool {
-        search.isEmpty || (section.rawValue + " " + section.summary + " " + section.keywords).localizedCaseInsensitiveContains(search)
+        searchText.isEmpty
+            || (section.rawValue + " " + section.summary + " " + section.keywords).localizedCaseInsensitiveContains(searchText)
     }
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                TextField("Find a setting", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Find a setting")
-                    .padding(12)
-                    .accessibilityIdentifier("settings.search")
+                SettingsSearchField(text: $search)
+                    .frame(height: 28)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 13)
+                    .padding(.bottom, 7)
                 List(selection: $selection) {
                     ForEach(groups, id: \.0) { group in
                         let visible = group.1.filter(matches)
@@ -107,22 +113,26 @@ struct SettingsView: View {
                         }
                     }
                     if !Section.allCases.contains(where: matches) {
-                        Text("No matching settings").foregroundStyle(.secondary)
+                        Label("No matching settings", systemImage: "magnifyingglass")
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .listStyle(.sidebar)
-                    .frame(minHeight: 0, maxHeight: .infinity)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 0, maxHeight: .infinity)
             }
             .frame(width: 224)
             .frame(minHeight: 0, maxHeight: .infinity)
+            .background {
+                if reduceTransparency {
+                    Color(nsColor: .underPageBackgroundColor)
+                } else {
+                    Rectangle().fill(.regularMaterial)
+                }
+            }
             Divider()
             VStack(alignment: .leading, spacing: 0) {
-                Text((selection ?? .setup).summary)
-                    .accessibilityIdentifier("settings.summary")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24).padding(.vertical, 14)
+                paneHeader
                 Divider()
                 detail.frame(minWidth: 530, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             }
@@ -138,13 +148,46 @@ struct SettingsView: View {
         }
         .onChange(of: navigator.pendingSection) { _, pending in
             guard let pending else { return }
+            search = ""
             selection = pending
             navigator.pendingSection = nil
+        }
+        .onChange(of: search) { _, _ in
+            if !searchText.isEmpty, !matches(currentSection),
+               let first = groups.lazy.flatMap({ $0.1 }).first(where: matches) {
+                selection = first
+            }
         }
         .onChange(of: selection) { _, newValue in
             lastPane = (newValue ?? .setup).rawValue
             navigator.title = lastPane
         }
+    }
+
+    private var paneHeader: some View {
+        HStack(alignment: .center, spacing: 13) {
+            Image(systemName: currentSection.icon)
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 42, height: 42)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(currentSection.rawValue)
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(currentSection.summary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.summary")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 15)
+        .contentTransition(.opacity)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: currentSection)
     }
 
     @ViewBuilder private var detail: some View {
@@ -161,6 +204,37 @@ struct SettingsView: View {
         case .advanced: AdvancedSettingsView()
         case .statistics: StatisticsPane()
         case .about: AboutPane()
+        }
+    }
+}
+
+private struct SettingsSearchField: NSViewRepresentable {
+    @Binding var text: String
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let searchField = NSSearchField()
+        searchField.placeholderString = "Find a setting"
+        searchField.sendsSearchStringImmediately = true
+        searchField.delegate = context.coordinator
+        searchField.setAccessibilityLabel("Find a setting")
+        searchField.setAccessibilityIdentifier("settings.search")
+        return searchField
+    }
+
+    func updateNSView(_ searchField: NSSearchField, context: Context) {
+        if searchField.stringValue != text { searchField.stringValue = text }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        private let text: Binding<String>
+
+        init(text: Binding<String>) { self.text = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let searchField = notification.object as? NSSearchField else { return }
+            text.wrappedValue = searchField.stringValue
         }
     }
 }

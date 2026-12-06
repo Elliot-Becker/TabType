@@ -25,7 +25,10 @@ enum SettingsWindow {
         window.contentMinSize = minimumContentSize
         window.isReleasedWhenClosed = false
         window.title = "TabType Settings"
-        window.center()
+        window.titleVisibility = .hidden
+        window.animationBehavior = .documentWindow
+        if !window.setFrameUsingName("TabType.Settings") { window.center() }
+        window.setFrameAutosaveName("TabType.Settings")
         return window
     }
 }

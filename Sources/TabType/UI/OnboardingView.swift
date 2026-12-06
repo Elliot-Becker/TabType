@@ -1,76 +1,202 @@
+import AppKit
+import Combine
 import SwiftUI
 
+/// The same entry window serves first-time setup and a quick refresher later.
 struct OnboardingView: View {
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var models: LlamaModelManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSize = 38.0
+
     let onGrant: () -> Void
-    let onGrantScreen: () -> Void
+    let onOpenSettings: (SettingsView.Section?) -> Void
     let onDone: () -> Void
 
     @State private var trusted = AccessibilityBridge.isTrusted()
-    @State private var screenOK = ScreenContextProvider.shared.hasPermission()
+    @State private var acceptedSample = false
     private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "text.cursor")
-                .font(.system(size: 40))
-                .foregroundStyle(.tint)
-                .padding(.top, 4)
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 26) {
+                    hero
+                    practice
+                    actions
+                }
+                .frame(maxWidth: 460)
+                .padding(.horizontal, 32)
+                .padding(.vertical, 30)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .background {
+            Color(nsColor: .windowBackgroundColor)
+            if !reduceTransparency {
+                RadialGradient(colors: [.accentColor.opacity(0.10), .clear],
+                               center: .top, startRadius: 4, endRadius: 390)
+            }
+        }
+        .onReceive(poll) { _ in trusted = AccessibilityBridge.isTrusted() }
+    }
 
-            Text("Welcome to TabType").font(.title).bold()
-
-            Text("On-device autocomplete for macOS. TabType suggests your next words — press Tab to accept. Optional encrypted iCloud sync can share saved writing between your Macs.")
-                .multilineTextAlignment(.center)
+    private var hero: some View {
+        VStack(spacing: 9) {
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 90, height: 90)
+                .accessibilityHidden(true)
+                .padding(.bottom, 2)
+            Text("Finish your thought.")
+                .font(.system(size: titleSize, weight: .semibold))
+                .tracking(-0.9)
+                .accessibilityAddTraits(.isHeader)
+            Text("TabType suggests your next words as you type, right on your Mac.")
+                .font(.title3)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal)
-
-            Divider().padding(.horizontal)
-
-            permissionRow(
-                ok: trusted,
-                title: "Accessibility (required)",
-                detail: "Lets TabType read the field you're typing in and insert accepted suggestions.",
-                buttonTitle: "Grant Accessibility",
-                action: onGrant)
-
-            permissionRow(
-                ok: screenOK,
-                title: "Screen Recording (recommended)",
-                detail: "Optional screenshot context reads the focused window on this Mac. Chat conversation reading uses Accessibility instead.",
-                buttonTitle: "Grant Screen Recording",
-                action: onGrantScreen)
-
-            Button("Get Started") { onDone() }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!trusted)
-                .padding(.top, 4)
-                .padding(.bottom, 8)
         }
-        .frame(width: 460)
-        .padding()
-        .onReceive(poll) { _ in
-            trusted = AccessibilityBridge.isTrusted()
-            screenOK = ScreenContextProvider.shared.hasPermission()
+        .multilineTextAlignment(.center)
+    }
+
+    private var practice: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("Try a suggestion")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                        acceptedSample.toggle()
+                    }
+                } label: {
+                    Label(acceptedSample ? "Reset" : "Accept",
+                          systemImage: acceptedSample ? "arrow.counterclockwise" : "arrow.right.to.line")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("welcome.practice.accept")
+            }
+
+            (
+                Text("I’ll send the draft ")
+                    .foregroundColor(.primary)
+                + Text("after lunch.")
+                    .foregroundColor(acceptedSample ? .primary : .secondary)
+            )
+            .font(.title3)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(acceptedSample
+                ? "Accepted sample. I’ll send the draft after lunch."
+                : "Sample. I’ll send the draft. Suggested continuation, after lunch.")
+            .accessibilityIdentifier("welcome.practice.sample")
+
+            HStack(spacing: 6) {
+                Text(settings.acceptWordKey.displayString)
+                    .font(.caption.monospaced().weight(.medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                    .accessibilityHidden(true)
+                Text("accepts a word while you write")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(settings.acceptWordKey.displayString) accepts a word while you write")
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 15))
+        .overlay {
+            RoundedRectangle(cornerRadius: 15)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.75)
         }
     }
 
-    @ViewBuilder
-    private func permissionRow(ok: Bool, title: String, detail: String,
-                               buttonTitle: String, action: @escaping () -> Void) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle")
-                .foregroundStyle(ok ? .green : .orange)
-                .font(.title3)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).fontWeight(.medium)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !ok {
-                    Button(buttonTitle, action: action).padding(.top, 2)
+    private var actions: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 12) {
+                    readiness
+                    Spacer(minLength: 4)
+                    actionButtons
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    readiness
+                    actionButtons.frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
-            Spacer()
         }
-        .padding(.horizontal)
+    }
+
+    private var readiness: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(status.title, systemImage: status.symbol)
+                .font(.subheadline.weight(.semibold))
+                .labelStyle(.titleAndIcon)
+                .accessibilityIdentifier("welcome.status")
+            if trusted, case .downloading(_, let fraction) = models.status {
+                ProgressView(value: min(1, max(0, fraction)))
+                    .controlSize(.small)
+                    .frame(maxWidth: 110)
+                    .accessibilityLabel("Model download")
+            } else {
+                Text(status.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: 8) {
+            Button("Settings…") { onOpenSettings(nil) }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("welcome.settings")
+            Button(status.action) {
+                if !trusted {
+                    onGrant()
+                } else if case .noModel = models.status {
+                    onOpenSettings(.engine)
+                } else if case .failed = models.status {
+                    onOpenSettings(.engine)
+                } else {
+                    onDone()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .accessibilityIdentifier("welcome.primary")
+        }
+        .controlSize(.large)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var status: (title: String, detail: String, symbol: String, action: String) {
+        guard trusted else {
+            return ("Accessibility needed", "Lets TabType read the active field and insert suggestions.",
+                    "hand.raised", "Allow Access")
+        }
+        switch models.status {
+        case .noModel:
+            return ("Set up a local model", "Choose a model to start getting suggestions.", "arrow.down.circle", "Choose Model")
+        case .downloading:
+            return ("Downloading model", "", "arrow.down.circle", "Done")
+        case .loading:
+            return ("Loading model", "TabType can finish setup in the background.", "circle.dotted", "Done")
+        case .failed:
+            return ("Model needs attention", "Open Model settings for details.", "exclamationmark.circle", "Model Settings")
+        case .ready:
+            return settings.isEnabled
+                ? ("Local model ready", "Open a writing app to begin.", "checkmark.circle", "Start Writing")
+                : ("Suggestions paused", "You can enable them in Settings or the menu bar.", "pause.circle", "Done")
+        }
     }
 }

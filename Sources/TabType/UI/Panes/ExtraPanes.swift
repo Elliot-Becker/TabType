@@ -7,6 +7,7 @@ import TabTypeKit
 /// Personalization.
 struct ContextPane: View {
     @EnvironmentObject var settings: AppSettings
+    @State private var screenPermission = ScreenContextProvider.shared.hasPermission()
 
     var body: some View {
         Form {
@@ -19,6 +20,12 @@ struct ContextPane: View {
                 Toggle("Use screenshots to improve suggestion appearance", isOn: $settings.useScreenshotAppearance)
                 Text("Samples the color around the caret so ghost text blends with the field's real text. May occasionally show a Screen Recording indicator in the menu bar.")
                     .font(.caption).foregroundStyle(.secondary)
+                if !screenPermission && (settings.useScreenContext || settings.useScreenshotAppearance) {
+                    Button("Allow Screen Recording…") {
+                        _ = ScreenContextProvider.shared.requestPermission()
+                        screenPermission = ScreenContextProvider.shared.hasPermission()
+                    }
+                }
             }
             Section("Clipboard Settings") {
                 Toggle("Use clipboard for context", isOn: $settings.useClipboardContext)
@@ -27,6 +34,9 @@ struct ContextPane: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            screenPermission = ScreenContextProvider.shared.hasPermission()
+        }
     }
 }
 
