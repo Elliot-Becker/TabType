@@ -159,10 +159,10 @@ final class GhostAppearanceTests: XCTestCase {
 
     private func captureOrigin() -> ContentAccessPolicy.Snapshot {
         let pid = getpid()
-        return .init(generation: 1, pid: pid, bundleId: "com.example.fixture", host: nil,
-                     element: AXUIElementCreateApplication(pid),
+        return .init(generation: 1, pid: pid, bundleId: "com.example.fixture", host: nil, pageURL: nil,
+                     element: AXUIElementCreateApplication(pid), window: nil,
                      windowFrame: CGRect(x: 0, y: 0, width: 640, height: 480),
-                     windowTitle: "Fictional draft")
+                     windowTitle: "Fictional draft", isConversation: false, conversation: nil)
     }
 
     /// Exercise the real overlay layout and drawing without ordering any window
