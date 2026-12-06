@@ -87,7 +87,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showOnboarding() }
+        let windows = [onboardingWindow, settingsWindow].compactMap { $0 }
+        if !windows.contains(where: { $0.isVisible && !$0.isMiniaturized }),
+           let minimized = windows.first(where: \.isMiniaturized) {
+            presentWindow(minimized)
+        } else if !flag {
+            showOnboarding()
+        }
         return true
     }
 
@@ -210,6 +216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         menu.addItem(item("Settings…", icon: "gearshape", action: #selector(openSettings), key: ","))
         menu.addItem(item("Statistics", icon: "chart.bar", action: #selector(openStatistics)))
+        if !AccessibilityBridge.isTrusted() {
+            menu.addItem(item("Grant Accessibility Permission…", icon: "hand.raised", action: #selector(showOnboarding)))
+        }
 
         menu.addItem(.separator())
         menu.addItem(item("Open Log", icon: "doc.text.magnifyingglass", action: #selector(openLog)))
@@ -336,7 +345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     if let section { SettingsNavigator.shared.pendingSection = section }
                     self?.openSettings()
                 },
-                onDone: { [weak self] in self?.onboardingWindow?.close() }
+                onDone: { [weak self] in self?.onboardingWindow?.close() },
+                isTemporarilyPaused: { [weak self] in self?.engine.isPaused ?? false }
             )
             .environmentObject(settings)
             .environmentObject(llamaModels)

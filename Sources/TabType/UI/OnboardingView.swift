@@ -13,9 +13,11 @@ struct OnboardingView: View {
     let onGrant: () -> Void
     let onOpenSettings: (SettingsView.Section?) -> Void
     let onDone: () -> Void
+    let isTemporarilyPaused: () -> Bool
 
     @State private var trusted = AccessibilityBridge.isTrusted()
     @State private var acceptedSample = false
+    @State private var temporarilyPaused = false
     private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -40,7 +42,13 @@ struct OnboardingView: View {
                                center: .top, startRadius: 4, endRadius: 390)
             }
         }
-        .onReceive(poll) { _ in trusted = AccessibilityBridge.isTrusted() }
+        .onAppear(perform: refreshReadiness)
+        .onReceive(poll) { _ in refreshReadiness() }
+    }
+
+    private func refreshReadiness() {
+        trusted = AccessibilityBridge.isTrusted()
+        temporarilyPaused = isTemporarilyPaused()
     }
 
     private var hero: some View {
@@ -96,19 +104,25 @@ struct OnboardingView: View {
                 : "Sample. I’ll send the draft. Suggested continuation, after lunch.")
             .accessibilityIdentifier("welcome.practice.sample")
 
-            HStack(spacing: 6) {
-                Text(settings.acceptWordKey.displayString)
-                    .font(.caption.monospaced().weight(.medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                    .accessibilityHidden(true)
-                Text("accepts a word while you write")
+            if settings.acceptAllKey.isSet {
+                HStack(spacing: 6) {
+                    Text(settings.acceptAllKey.displayString)
+                        .font(.caption.monospaced().weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                        .accessibilityHidden(true)
+                    Text("accepts the full suggestion while you write")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(settings.acceptAllKey.displayString) accepts the full suggestion while you write")
+            } else {
+                Text("Choose an accept shortcut in Settings → Shortcuts.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(settings.acceptWordKey.displayString) accepts a word while you write")
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -194,7 +208,7 @@ struct OnboardingView: View {
         case .failed:
             return ("Model needs attention", "Open Model settings for details.", "exclamationmark.circle", "Model Settings")
         case .ready:
-            return settings.isEnabled
+            return settings.isEnabled && !temporarilyPaused
                 ? ("Local model ready", "Open a writing app to begin.", "checkmark.circle", "Start Writing")
                 : ("Suggestions paused", "You can enable them in Settings or the menu bar.", "pause.circle", "Done")
         }
