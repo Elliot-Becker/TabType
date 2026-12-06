@@ -171,6 +171,8 @@ struct SettingsView: View {
                 .foregroundStyle(.tint)
                 .frame(width: 42, height: 42)
                 .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: currentSection)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(currentSection.rawValue)
@@ -186,8 +188,7 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 24)
         .padding(.vertical, 15)
-        .contentTransition(.opacity)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: currentSection)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     @ViewBuilder private var detail: some View {
