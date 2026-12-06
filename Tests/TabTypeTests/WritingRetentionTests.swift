@@ -81,16 +81,17 @@ final class WritingRetentionTests: XCTestCase {
 
     func testScopedWritingReloadsAndDoesNotAppearInTheLegacyPartition() throws {
         let root = try directory()
-        let store = WritingStore(directory: root)
+        let vault = TestWritingKeyVault()
+        let store = WritingStore(directory: root, keyVault: vault)
         let chat = WritingScope(bundleId: "com.apple.MobileSMS", conversationID: "contact:Alex Example")
         store.record("I can call after my appointment.", scope: chat, fieldKey: nil, kind: .message)
         let doc = try XCTUnwrap(store.allDocuments.first)
         XCTAssertEqual(doc.scope, WritingStore.storedScope(chat))
         XCTAssertNotEqual(doc.scope?.conversationID, chat.conversationID)
 
-        let reloaded = WritingStore(directory: root)
+        let reloaded = WritingStore(directory: root, keyVault: vault)
         XCTAssertEqual(reloaded.allDocuments, [doc])
-        let key = SymmetricKey(data: try Data(contentsOf: root.appendingPathComponent("history.key")))
+        let key = SymmetricKey(data: try XCTUnwrap(vault.data))
         let box = try AES.GCM.SealedBox(combined: Data(contentsOf: root.appendingPathComponent("writing.enc")))
         let data = try AES.GCM.open(box, using: key)
         struct LegacyState: Decodable { let documents: [WritingStore.Document] }
@@ -146,11 +147,28 @@ final class WritingRetentionTests: XCTestCase {
         XCTAssertTrue(try JSONDecoder().decode(LegacyPayload.self, from: encoded).writing.isEmpty)
 
         let payload = try JSONDecoder().decode(SyncManager.Payload.self, from: encoded)
-        b.merge(payload.allWriting, erasedBefore: payload.erasedBefore)
+        b.merge(payload.allWriting, erasedBefore: payload.erasedBefore, deletions: payload.deletions)
         XCTAssertEqual(b.allDocuments, a.allDocuments)
         try b.eraseAll()
         b.merge(payload.allWriting, erasedBefore: payload.erasedBefore)
         XCTAssertTrue(b.allDocuments.isEmpty)
+    }
+
+    func testWebsiteDeletionAlsoRevokesScopedWritingOnAnOfflinePeer() throws {
+        let a = WritingStore(directory: try directory())
+        let b = WritingStore(directory: try directory())
+        let chat = WritingScope(bundleId: "browser", host: "chat.example.com", conversationID: "alex")
+        a.record("This conversation phrase belongs on one website.", scope: chat, fieldKey: nil, kind: .message)
+        b.merge(a.allDocuments)
+        XCTAssertEqual(b.allDocuments.first?.host, "chat.example.com")
+        try a.erase(bundleId: "browser", host: "example.com")
+        a.merge(b.allDocuments)
+        XCTAssertTrue(a.allDocuments.isEmpty)
+        b.merge([], deletions: a.deletions)
+        XCTAssertTrue(b.allDocuments.isEmpty)
+        b.record("This new message was sent after the website deletion.", scope: chat, fieldKey: nil, kind: .message)
+        a.merge(b.allDocuments, deletions: b.deletions)
+        XCTAssertEqual(a.documentCount, 1)
     }
 
 }

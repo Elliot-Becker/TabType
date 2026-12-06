@@ -213,8 +213,11 @@ final class ScreenContextProvider: ObservableObject {
             let windows = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true).windows
             guard await screenshotAllowed(for: authorization) else { return nil }
             let candidates = windows.filter { window in
-                window.isOnScreen && window.frame.width > 120 && window.frame.height > 80
-                    && window.owningApplication?.bundleIdentifier.map { !systemBundleIDs.contains($0) } != false
+                guard window.isOnScreen, window.frame.width > 120, window.frame.height > 80 else { return false }
+                if let bundleId = window.owningApplication?.bundleIdentifier, systemBundleIDs.contains(bundleId) {
+                    return false
+                }
+                return true
             }
             guard let index = ContentAccessPolicy.windowIndex(pid: authorization.pid, frame: frame,
                     windows: candidates.map { ($0.owningApplication?.processID, $0.frame) }) else { return nil }

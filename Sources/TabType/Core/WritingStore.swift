@@ -395,7 +395,7 @@ final class WritingStore: ObservableObject {
                     erasedBefore = state.erasedBefore
                     deletions = state.deletions ?? Deletions()
                     documents = (state.documents + (state.scopedDocuments ?? []))
-                        .compactMap(Self.validatedDocument).filter(survives)
+                        .compactMap(Self.validatedDocument).filter { survives($0) }
                 } else {
                     documents = try JSONDecoder().decode([Document].self, from: plain).compactMap(Self.validatedDocument)
                 }

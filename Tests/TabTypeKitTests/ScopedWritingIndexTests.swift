@@ -93,12 +93,30 @@ final class ScopedWritingIndexTests: XCTestCase {
         let oldApp = try XCTUnwrap(index.continuation(after: "Remember to schedule the ", in: notes))
         XCTAssertTrue(oldApp.text.hasPrefix("next review"))
         XCTAssertEqual(oldApp.origin, .legacy)
-        let anonymous = try XCTUnwrap(index.continuation(after: "My regular weekly planning habit is ", in: notes))
+        XCTAssertNil(index.continuation(after: "My regular weekly planning habit is ", in: notes))
+        let anonymous = try XCTUnwrap(index.continuation(after: "My regular weekly planning habit is ", in: notes, reuse: .allApps))
         XCTAssertEqual(anonymous.text, "tracking")
         XCTAssertEqual(anonymous.origin, .legacy)
         let scoped = WritingScope(bundleId: messages, conversationID: "alex")
         XCTAssertNil(index.continuation(after: "Remember to schedule the ", in: scoped))
-        XCTAssertNil(index.continuation(after: "My regular weekly planning habit is ", in: scoped))
+        XCTAssertNil(index.continuation(after: "My regular weekly planning habit is ", in: scoped, reuse: .allApps))
+    }
+
+    func testAllAppsSharesOnlyEligibleSourcesAndKeepsChatsBound() throws {
+        let notes = WritingScope(bundleId: "com.apple.Notes")
+        let chat = WritingScope(bundleId: messages, conversationID: "alex")
+        let other = WritingScope(bundleId: "other")
+        let index = ScopedWritingIndex(documents: [
+            .init(text: "My planning notes usually begin on Friday.", scope: notes, allowsCrossAppReuse: true),
+            .init(text: "Our private conversation is about the test appointment.", scope: chat, allowsCrossAppReuse: true),
+            .init(text: "This private website has its own wording.", scope: WritingScope(bundleId: "browser", host: "example.com")),
+        ])
+        XCTAssertNotNil(index.continuation(after: "My planning notes usually ", in: other, reuse: .allApps))
+        XCTAssertNil(index.continuation(after: "My planning notes usually ", in: other))
+        XCTAssertNil(index.continuation(after: "My planning notes usually ", in: chat, reuse: .allApps))
+        XCTAssertNil(index.continuation(after: "Our private conversation is about ", in: other, reuse: .allApps))
+        XCTAssertNil(index.continuation(after: "This private website has ", in: other, reuse: .allApps))
+        XCTAssertEqual(index.continuation(after: "Our private conversation is about ", in: chat)?.origin, .conversation)
     }
 
     func testDirectFallbackRequiresLongUnanimousScopedEvidenceAndRespectsLength() {
