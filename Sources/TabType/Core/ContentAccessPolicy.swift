@@ -11,9 +11,25 @@ enum ContentAccessPolicy {
         let pid: pid_t
         let bundleId: String
         let host: String?
+        let pageURL: URL?
         let element: AXUIElement
+        let window: AXUIElement?
         let windowFrame: CGRect?
         let windowTitle: String?
+        let isConversation: Bool
+        let conversation: ConversationIdentity?
+
+        func matchesSurface(_ other: Snapshot) -> Bool {
+            guard pid == other.pid, bundleId == other.bundleId, host == other.host,
+                  pageURL == other.pageURL, CFEqual(element, other.element),
+                  windowTitle == other.windowTitle, conversation?.key == other.conversation?.key,
+                  isConversation == other.isConversation else { return false }
+            switch (window, other.window) {
+            case (nil, nil): return true
+            case let (lhs?, rhs?): return CFEqual(lhs, rhs)
+            default: return false
+            }
+        }
     }
 
     private static var generation: UInt64 = 0
@@ -65,7 +81,8 @@ enum ContentAccessPolicy {
               let element = AccessibilityBridge.focusedElement() else { return nil }
         // Authorization must not use the one-second URL cache: a browser can
         // reuse the same accessibility element while navigating to another site.
-        let host = AccessibilityBridge.pageURL(of: element)?.host.map(canonicalHost)
+        let pageURL = AccessibilityBridge.pageURL(of: element)
+        let host = pageURL?.host.map(canonicalHost)
         let policy = AppPolicyStore.policy(forBundleId: bundleId, host: host)
         let deniedOverrides = AppPolicyStore.userOverrides.compactMap { key, value -> String? in
             guard key.hasPrefix("domain:"), value.enabled == false else { return nil }
@@ -76,21 +93,27 @@ enum ContentAccessPolicy {
         let exclusions = settings.disabledDomains.union(host == nil ? deniedOverrides : invalidOverrides)
         guard allows(enabled: settings.isEnabled, appEnabled: true, domainEnabled: policy.isEnabled,
                      host: host, disabledDomains: exclusions,
-                     isBrowser: browsers.contains(bundleId),
+                     isBrowser: isBrowser(bundleId),
                      secure: AccessibilityBridge.isSecureField(element),
                      credential: AccessibilityBridge.isCredentialField(element)) else { return nil }
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else { return nil }
+        let window = ContextReader.windowOf(element)
+        let title = ScreenContextProvider.stableTitle(window.flatMap {
+            AccessibilityBridge.stringAttribute(kAXTitleAttribute as String, of: $0)
+        })
+        let conversation = ContextReader.conversationIdentity(bundleId: bundleId, pageURL: pageURL,
+            focused: element, windowTitle: title, windowElement: window, appName: app.localizedName)
         authorized = true
         return Snapshot(generation: generation, pid: pid, bundleId: bundleId, host: host,
-                        element: element, windowFrame: ContextReader.windowRect(of: element),
-                        windowTitle: ScreenContextProvider.stableTitle(AccessibilityBridge.focusedWindowTitle()))
+                        pageURL: pageURL, element: element, window: window,
+                        windowFrame: window.flatMap { AccessibilityBridge.elementFrame(of: $0) },
+                        windowTitle: title, isConversation: policy.isConversationApp || conversation != nil,
+                        conversation: conversation)
     }
 
     static func isCurrent(_ snapshot: Snapshot) -> Bool {
         guard snapshot.generation == generation, let now = current() else { return false }
-        return snapshot.pid == now.pid && snapshot.host == now.host
-            && CFEqual(snapshot.element, now.element) && snapshot.windowFrame == now.windowFrame
-            && snapshot.windowTitle == now.windowTitle
+        return snapshot.matchesSurface(now) && snapshot.windowFrame == now.windowFrame
     }
 }

@@ -5,7 +5,7 @@ import Foundation
 public enum PredictionEligibility {
     public static func shouldPredict(_ input: String) -> Bool {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return false }
+        guard trimmed.contains(where: { $0.isLetter || $0.isNumber }) else { return false }
         
         // Wait for at least 1 word on the current line before predicting (or a very long first word).
         let currentLine = input.split(separator: "\n", omittingEmptySubsequences: false).last ?? ""

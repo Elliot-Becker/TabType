@@ -63,7 +63,8 @@ final class EvalScorerTests: XCTestCase {
 final class CaseGeneratorTests: XCTestCase {
     private let corpus = [
         CorpusEntry(category: "chat", app: "Slack", context: "Priya: ready?",
-                    text: "Sure, I'll take a look right after lunch and leave comments on the document."),
+                    text: "Sure, I'll take a look right after lunch and leave comments on the document.",
+                    conversationID: "priya"),
         CorpusEntry(category: "email", text: "Thank you for sending the proposed terms for the renewal."),
     ]
 
@@ -98,5 +99,62 @@ final class CaseGeneratorTests: XCTestCase {
         let c = CaseGenerator().cases(from: corpus).first { $0.category == "chat" }!
         XCTAssertEqual(c.context, "Priya: ready?")
         XCTAssertEqual(c.app, "Slack")
+        XCTAssertEqual(c.conversationID, "priya")
+    }
+
+    func testScreenContextCanBeComparedWithoutChangingTheCase() throws {
+        let data = Data(#"{"id":"focused","category":"chat","kind":"boundary","context":"Right conversation","prefix":"I'll meet you ","truth":"outside"}"#.utf8)
+        var evalCase = try JSONDecoder().decode(EvalCase.self, from: data)
+        XCTAssertNil(evalCase.conversationID)
+        XCTAssertEqual(evalCase.usingScreenContext(.unfiltered), evalCase)
+
+        evalCase.unfilteredContext = "Search\nRight conversation\nOther conversation"
+        XCTAssertEqual(evalCase.usingScreenContext(.focused), evalCase)
+        XCTAssertEqual(evalCase.usingScreenContext(.unfiltered).context, evalCase.unfilteredContext)
+        let withoutContext = evalCase.usingScreenContext(.none)
+        XCTAssertTrue(withoutContext.context.isEmpty)
+        XCTAssertEqual(withoutContext.id, evalCase.id)
+        XCTAssertEqual(withoutContext.prefix, evalCase.prefix)
+        XCTAssertEqual(withoutContext.truth, evalCase.truth)
+    }
+}
+
+@MainActor
+final class EvalHistoryTests: XCTestCase, @unchecked Sendable {
+    func testHistoryModesUseDifferentScopesForAHeldOutCase() async throws {
+        let prefix = "I'll send the details "
+        func document(_ app: String, _ conversation: String, _ suffix: String) -> CorpusEntry {
+            CorpusEntry(category: "chat", app: app, text: prefix + suffix, conversationID: conversation)
+        }
+        let training = [
+            document("Messages", "sam", "after dinner if I can."),
+            document("Messages", "riley", "when I get home."),
+            document("Messages", "riley", "when I get back."),
+            document("Slack", "sam", "in the release thread tonight."),
+            document("Slack", "sam", "in the release thread tomorrow."),
+            document("Slack", "sam", "in the release thread this morning."),
+        ]
+        let sam = EvalCase(id: "held-out-sam", category: "chat", app: "Messages", kind: .boundary,
+                           context: "", prefix: prefix, truth: "after dinner at your place.", conversationID: "sam")
+        let global = EvalHistory(documents: training, scope: .global)
+        let perApp = EvalHistory(documents: training, scope: .app)
+        let perConversation = EvalHistory(documents: training, scope: .conversation)
+
+        XCTAssertEqual(global.hint(for: sam)?.text, "in the release thread")
+        XCTAssertEqual(perApp.hint(for: sam, maxWords: 3)?.text, "when I get")
+        XCTAssertEqual(perConversation.hint(for: sam, maxWords: 2)?.text, "after dinner")
+        var unidentified = sam
+        unidentified.conversationID = nil
+        XCTAssertNil(perConversation.hint(for: unidentified))
+        let run = try await EvalRunner.run([sam], backend: HistoryEvalBackend(history: perConversation, maxWords: 2))
+        XCTAssertEqual(run.summary.acceptedChars, "after dinner".count)
+    }
+
+    func testGeneratedCaseLeavesItsSourceOutOfHistory() async {
+        let training = [CorpusEntry(category: "note", app: "Notes", text: "My durable draft phrase is this one.")]
+        let evalCase = EvalCase(id: "0-boundary-27", category: "note", app: "Notes", kind: .boundary,
+                                context: "", prefix: "My durable draft phrase is ", truth: "this one.")
+        let history = EvalHistory(documents: training, scope: .conversation)
+        XCTAssertNil(history.hint(for: evalCase))
     }
 }

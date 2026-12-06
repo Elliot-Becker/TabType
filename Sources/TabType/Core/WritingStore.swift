@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Foundation
 import TabTypeKit
@@ -23,6 +24,9 @@ final class WritingStore: ObservableObject {
         var fieldID: String? = nil
         var appEpoch: Date? = nil
         var siteEpoch: Date? = nil
+        /// New writing carries verified provenance. Conversation IDs are stored
+        /// as digests so names and participant IDs aren't written as metadata.
+        var scope: WritingScope? = nil
     }
 
     struct Deletions: Codable, Equatable {
@@ -37,13 +41,13 @@ final class WritingStore: ObservableObject {
         var id: String { bundleId + "|" + (host ?? "") }
     }
 
-    enum Kind { case message, field }
+    enum Kind { case message, field, excerpt }
 
     @Published private(set) var documentCount = 0
     @Published private(set) var characterCount = 0
     @Published private(set) var storageIssue: String?
-    /// Fires (debounced by the caller) when the stored writing changed.
-    var onChange: (() -> Void)?
+    /// Replacements and removals invalidate the previous index immediately.
+    var onChange: ((_ invalidatesIndex: Bool) -> Void)?
     /// Sync between Macs wants to hear about new writing.
     var onSyncNeeded: (() -> Void)?
     var onErase: (() -> Void)?
@@ -54,11 +58,12 @@ final class WritingStore: ObservableObject {
         var documents: [Document]
         var erasedBefore: Date?
         var deletions: Deletions? = nil
+        /// Older builds only read `documents` and can reuse those across people.
+        var scopedDocuments: [Document]? = nil
     }
 
     private var documents: [Document] = []
     private let maxCharacters = 1_000_000
-    private let minimumLength = 20
     private let directory: URL
     private let keyVault: WritingKeyVault
     private var key: SymmetricKey?
@@ -89,29 +94,74 @@ final class WritingStore: ObservableObject {
     var texts: [String] { allDocuments.map(\.text) }
 
     func record(_ text: String, bundleId: String, fieldKey: String?, kind: Kind, host: String? = nil) {
+        record(text, scope: WritingScope(bundleId: bundleId, host: host), fieldKey: fieldKey, kind: kind)
+    }
+
+    func record(_ text: String, scope: WritingScope, fieldKey: String?, kind: Kind) {
+        guard !scope.isConversation || scope.conversationID?.isEmpty == false,
+              scope.host == nil || scope.host.flatMap(WebsiteRule.host(from:)) != nil else { return }
+        record(text, bundleId: scope.bundleId, storedScope: Self.storedScope(scope), fieldKey: fieldKey, kind: kind)
+    }
+
+    private func record(_ text: String, bundleId: String, storedScope: WritingScope?, fieldKey: String?, kind: Kind) {
         guard storageIssue == nil, key != nil else { return }
-        let host = host.flatMap(WebsiteRule.host(from:))
         let clean = SecretSanitizer.sanitize(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count >= minimumLength else { return }
+        guard clean.count >= (kind == .message ? 8 : 20) else { return }
+
+        let host = storedScope?.host
+        let date = now()
+        let appEpoch = deletions.apps[bundleId]
+        let siteEpoch = self.siteEpoch(bundleId: bundleId, host: host)
+        var invalidatesIndex = false
+        func document(key: String, fieldID: String? = nil) -> Document {
+            Document(key: key, bundleId: bundleId, text: clean, updated: date, epoch: erasedBefore,
+                     host: host, fieldID: fieldID, appEpoch: appEpoch, siteEpoch: siteEpoch, scope: storedScope)
+        }
         switch kind {
         case .message:
-            guard documents.last?.text != clean || documents.last?.bundleId != bundleId || documents.last?.host != host else { return }
-            documents.append(Document(key: "msg:\(UUID().uuidString)", bundleId: bundleId, text: clean, updated: now(), epoch: erasedBefore,
-                host: host, appEpoch: deletions.apps[bundleId], siteEpoch: siteEpoch(bundleId: bundleId, host: host)))
+            let previous = documents.last { $0.bundleId == bundleId && $0.scope == storedScope }
+            // Collapse a duplicate observation of one send. Later messages can
+            // contribute independent evidence even when they use the same words.
+            if let previous, previous.text == clean, abs(date.timeIntervalSince(previous.updated)) < 2 { return }
+            let prefix = storedScope == nil ? "msg" : "scoped-msg"
+            documents.append(document(key: "\(prefix):\(UUID().uuidString)"))
         case .field:
-            let identity = "field:\(bundleId)|\(fieldKey ?? "")" + (host.map { "|site:\($0)" } ?? "")
+            let identity = Self.fieldIdentity(bundleId: bundleId, scope: storedScope, fieldKey: fieldKey)
             if let i = documents.firstIndex(where: { ($0.fieldID ?? $0.key) == identity }) {
-                guard documents[i].text != clean else { return }
-                documents[i].text = clean
-                documents[i].updated = now()
-                documents[i].epoch = erasedBefore
+                guard documents[i].text != clean || documents[i].scope != storedScope else { return }
+                documents[i] = document(key: documents[i].key, fieldID: identity)
+                invalidatesIndex = true
             } else {
-                documents.append(Document(key: "field:\(UUID().uuidString)", bundleId: bundleId, text: clean, updated: now(), epoch: erasedBefore,
-                    host: host, fieldID: identity, appEpoch: deletions.apps[bundleId], siteEpoch: siteEpoch(bundleId: bundleId, host: host)))
+                documents.append(document(key: "scoped-field:\(UUID().uuidString)", fieldID: identity))
             }
+        case .excerpt:
+            let field = Self.fieldIdentity(bundleId: bundleId, scope: storedScope, fieldKey: fieldKey)
+            let identity = "scoped-excerpt:\(Self.digest("\(field.utf8.count):\(field)\(clean)"))"
+            guard !documents.contains(where: { ($0.fieldID ?? $0.key) == identity }) else { return }
+            // A fresh observation after deletion must have a fresh key. A peer
+            // cannot revive an old excerpt by changing only its timestamp.
+            documents.append(document(key: "scoped-excerpt:\(UUID().uuidString)", fieldID: identity))
         }
-        trim()
-        persist()
+        let removed = trim()
+        if removed { onErase?() }
+        persist(invalidatesIndex: removed || invalidatesIndex)
+    }
+
+    nonisolated static func storedScope(_ scope: WritingScope) -> WritingScope {
+        WritingScope(bundleId: scope.bundleId, host: scope.host.flatMap(WebsiteRule.host(from:)),
+                     conversationID: scope.conversationID.map(digest), isConversation: scope.isConversation)
+    }
+
+    private static func fieldIdentity(bundleId: String, scope: WritingScope?, fieldKey: String?) -> String {
+        let host = scope?.host.map { "|site:\($0)" } ?? ""
+        guard let conversation = scope?.conversationID else { return "field:\(bundleId)|\(fieldKey ?? "")\(host)" }
+        let parts = [bundleId, scope?.host ?? "", conversation, fieldKey ?? ""]
+        let identity = parts.map { "\($0.utf8.count):\($0)" }.joined()
+        return "scoped-field:\(digest(identity))"
+    }
+
+    private nonisolated static func digest(_ text: String) -> String {
+        Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
     }
 
     /// Everything stored (for sync between Macs).
@@ -121,12 +171,14 @@ final class WritingStore: ObservableObject {
     func merge(_ incoming: [Document], erasedBefore remoteErase: Date? = nil, deletions remote: Deletions? = nil) {
         guard storageIssue == nil, key != nil else { return }
         var changed = false
+        var invalidatesIndex = false
         if let remoteErase, remoteErase > (erasedBefore ?? .distantPast) {
             erasedBefore = remoteErase
             deletions = Deletions()
             documents.removeAll { $0.epoch != remoteErase }
             onErase?()
             changed = true
+            invalidatesIndex = true
         }
         // Older clients/peers must first adopt the deletion before sharing writing.
         // Otherwise their next sync could reintroduce a retained pre-erasure copy.
@@ -136,13 +188,21 @@ final class WritingStore: ObservableObject {
             deletions.ids.merge(remote.ids, uniquingKeysWith: max)
             deletions.apps.merge(remote.apps, uniquingKeysWith: max)
             deletions.sites.merge(remote.sites, uniquingKeysWith: max)
-            if previous != deletions { changed = true; documents.removeAll { !survives($0) }; onErase?() }
+            if previous != deletions {
+                changed = true
+                invalidatesIndex = true
+                documents.removeAll { !survives($0) }
+                onErase?()
+            }
         }
-        for doc in incoming where acceptsWriting && survives(doc) {
+        for doc in incoming.compactMap(Self.validatedDocument) where acceptsWriting && survives(doc) {
             if let i = documents.firstIndex(where: { $0.key == doc.key }) {
-                if doc.updated > documents[i].updated, doc.text != documents[i].text {
+                let previous = documents[i]
+                if doc.updated > previous.updated, doc.bundleId == previous.bundleId, doc.host == previous.host,
+                   previous.scope == nil || doc.scope == previous.scope {
                     documents[i] = doc
                     changed = true
+                    invalidatesIndex = true
                 }
             } else {
                 documents.append(doc)
@@ -150,8 +210,24 @@ final class WritingStore: ObservableObject {
             }
         }
         guard changed else { return }
-        trim()
-        persist()
+        let removed = trim()
+        if removed { onErase?() }
+        persist(invalidatesIndex: removed || invalidatesIndex)
+    }
+
+    private nonisolated static func validatedDocument(_ document: Document) -> Document? {
+        guard let scope = document.scope else { return document.key.hasPrefix("scoped-") ? nil : document }
+        let host = scope.host.flatMap(WebsiteRule.host(from:))
+        guard scope.bundleId == document.bundleId, scope.host == host,
+              document.host == nil || document.host == host,
+              !scope.isConversation || scope.conversationID?.isEmpty == false else { return nil }
+        var validated = document
+        // The first scoped schema carried the website inside the scope alone.
+        // Restore its top-level provenance before checking site deletion epochs.
+        validated.host = host
+        validated.scope = WritingScope(bundleId: scope.bundleId, host: host, conversationID: scope.conversationID,
+                                       isConversation: scope.isConversation)
+        return validated
     }
 
     func eraseAll() throws {
@@ -168,7 +244,7 @@ final class WritingStore: ObservableObject {
         }
         refreshCounts()
         onErase?()
-        onChange?()
+        onChange?(true)
         // Keep an encrypted deletion record, including when sync is currently off.
         onSyncNeeded?()
         for name in ["typing-history.enc", "import-writing.jsonl"] {
@@ -222,7 +298,10 @@ final class WritingStore: ObservableObject {
         documents.removeAll { !survives($0) }
         do { try writeState() }
         catch { documents = old; deletions = oldDeletions; throw error }
-        refreshCounts(); onErase?(); onChange?(); onSyncNeeded?()
+        refreshCounts()
+        onErase?()
+        onChange?(true)
+        onSyncNeeded?()
     }
 
     func setRetention(days: Int) {
@@ -244,23 +323,39 @@ final class WritingStore: ObservableObject {
         for doc in expired { deletions.ids[doc.key] = now() }
         documents.removeAll { deletions.ids[$0.key] != nil }
         do { try writeState() }
-        catch { documents = old; deletions = oldDeletions; storageIssue = "Could not apply writing retention. Learning is paused."; onErase?(); return }
-        refreshCounts(); onErase?(); onChange?(); onSyncNeeded?()
+        catch {
+            documents = old
+            deletions = oldDeletions
+            storageIssue = "Could not apply writing retention. Learning is paused."
+            onErase?()
+            onChange?(true)
+            return
+        }
+        refreshCounts()
+        onErase?()
+        onChange?(true)
+        onSyncNeeded?()
     }
 
-    private func trim() {
+    private func trim() -> Bool {
         documents.sort { $0.updated < $1.updated }
+        let count = documents.count
         var total = documents.reduce(0) { $0 + $1.text.count }
-        while total > maxCharacters, !documents.isEmpty {
-            deletions.ids[documents[0].key] = now()
-            total -= documents.removeFirst().text.count
+        var removed = 0
+        while total > maxCharacters, removed < documents.count {
+            let doc = documents[removed]
+            deletions.ids[doc.key] = now()
+            total -= doc.text.count
+            removed += 1
         }
+        documents.removeFirst(removed)
         if retentionDays > 0 {
             let cutoff = now().addingTimeInterval(-Double(retentionDays) * 86400)
             for doc in documents where doc.updated < cutoff { deletions.ids[doc.key] = now() }
             documents.removeAll { deletions.ids[$0.key] != nil }
         }
         refreshCounts()
+        return documents.count != count
     }
 
     private func refreshCounts() {
@@ -270,20 +365,22 @@ final class WritingStore: ObservableObject {
 
     private func writeState() throws {
         guard storageIssue == nil, let key else { throw WritingStorageError.keyUnavailable }
-        let data = try JSONEncoder().encode(State(documents: documents, erasedBefore: erasedBefore, deletions: deletions))
+        let state = State(documents: documents.filter { $0.scope == nil }, erasedBefore: erasedBefore,
+                          deletions: deletions, scopedDocuments: documents.filter { $0.scope != nil })
+        let data = try JSONEncoder().encode(state)
         let sealed = try AES.GCM.seal(data, using: key).combined!
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try sealed.write(to: fileURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
     }
 
-    private func persist() {
+    private func persist(invalidatesIndex: Bool) {
         do { try writeState() }
         catch {
             storageIssue = "Could not save learned writing. Learning is paused; retry secure storage before continuing."
             onErase?()
         }
-        onChange?()
+        onChange?(invalidatesIndex || storageIssue != nil)
         onSyncNeeded?()
     }
 
@@ -297,9 +394,10 @@ final class WritingStore: ObservableObject {
                 if let state = try? JSONDecoder().decode(State.self, from: plain) {
                     erasedBefore = state.erasedBefore
                     deletions = state.deletions ?? Deletions()
-                    documents = state.documents.filter(survives)
+                    documents = (state.documents + (state.scopedDocuments ?? []))
+                        .compactMap(Self.validatedDocument).filter(survives)
                 } else {
-                    documents = try JSONDecoder().decode([Document].self, from: plain)
+                    documents = try JSONDecoder().decode([Document].self, from: plain).compactMap(Self.validatedDocument)
                 }
             }
             // Prove the key can decrypt an existing legacy store before cleanup.
@@ -325,7 +423,7 @@ final class WritingStore: ObservableObject {
         load()
         enforceRetention()
         onErase?()
-        onChange?()
+        onChange?(true)
     }
 
     /// One-time import of the old snippet history (entries only).
@@ -340,7 +438,7 @@ final class WritingStore: ObservableObject {
         struct Legacy: Decodable { var entries: [String] }
         let entries = (try? JSONDecoder().decode(Legacy.self, from: data).entries)
             ?? (try? JSONDecoder().decode([String].self, from: data)) ?? []
-        for entry in entries { record(entry, bundleId: "imported", fieldKey: nil, kind: .message) }
+        for entry in entries { record(entry, bundleId: "imported", storedScope: nil, fieldKey: nil, kind: .message) }
         if storageIssue == nil { UserDefaults.standard.set(true, forKey: marker) }
         Log.shared.info("writingstore.writing_store_imported")
     }
@@ -372,46 +470,71 @@ final class WritingStore: ObservableObject {
 /// Suffix index over the writing store, rebuilt in the background after changes.
 @MainActor
 final class PersonalIndex {
-    static let shared = PersonalIndex(privacyFilter: {
-        AppSettings.shared.allowsLearning(bundleId: $0.bundleId, host: $0.host)
-    })
-    private(set) var index: ScopedSuffixIndex?
+    static let shared = PersonalIndex(
+        privacyFilter: { permitsLearning(bundleId: $0.bundleId, host: $0.host) },
+        requestFilter: { permitsLearning(bundleId: $0.bundleId, host: $0.host) },
+        crossAppFilter: { !AppPolicyStore.policy(forBundleId: $0.bundleId, host: $0.host).isConversationApp }
+    )
+    private(set) var index: ScopedWritingIndex?
     private var rebuild: Task<Void, Never>?
     private let store: WritingStore
     private let rebuildDelay: TimeInterval
     private let privacyFilter: (WritingStore.Document) -> Bool
+    private let requestFilter: (WritingScope) -> Bool
+    private let crossAppFilter: (WritingStore.Document) -> Bool
 
-    init(store: WritingStore = .shared, rebuildDelay: TimeInterval = 5,
-         privacyFilter: @escaping (WritingStore.Document) -> Bool = { _ in true }) {
+    init(store: WritingStore = .shared, rebuildDelay: TimeInterval = 0.5,
+         privacyFilter: @escaping (WritingStore.Document) -> Bool = { _ in true },
+         requestFilter: @escaping (WritingScope) -> Bool = { _ in true },
+         crossAppFilter: @escaping (WritingStore.Document) -> Bool = { _ in true }) {
         self.store = store
         self.rebuildDelay = rebuildDelay
         self.privacyFilter = privacyFilter
+        self.requestFilter = requestFilter
+        self.crossAppFilter = crossAppFilter
     }
 
-    func invalidate() { rebuild?.cancel(); index = nil }
-    func refresh() { scheduleRebuild(delay: 0) }
+    private static func permitsLearning(bundleId: String, host: String?) -> Bool {
+        (host != nil || !ContentAccessPolicy.isBrowser(bundleId))
+            && AppSettings.shared.allowsLearning(bundleId: bundleId, host: host)
+    }
+
+    func invalidate() {
+        rebuild?.cancel()
+        index = nil
+    }
+
+    func refresh() { scheduleRebuild(delay: 0, invalidate: true) }
 
     func start() {
-        store.onChange = { [weak self] in self?.scheduleRebuild() }
-        scheduleRebuild(delay: 0)
+        store.onChange = { [weak self] invalidate in self?.scheduleRebuild(invalidate: invalidate) }
+        refresh()
     }
 
     func hint(after typed: String, bundleId: String, scope: PersonalizationScope, enabled: Bool) -> RetrievalHint? {
-        guard enabled else { return nil }
-        return index?.continuation(after: typed, bundleId: bundleId, scope: scope)
+        hint(after: typed, scope: WritingScope(bundleId: bundleId), reuse: scope, enabled: enabled)
     }
 
-    private func scheduleRebuild(delay: TimeInterval? = nil) {
+    func hint(after typed: String, scope: WritingScope, reuse: PersonalizationScope, enabled: Bool) -> RetrievalHint? {
+        guard enabled, store.storageIssue == nil, requestFilter(scope) else { return nil }
+        return index?.continuation(after: typed, in: WritingStore.storedScope(scope), reuse: reuse)
+    }
+
+    private func scheduleRebuild(delay: TimeInterval? = nil, invalidate: Bool) {
         rebuild?.cancel()
-        index = nil
-        let documents = store.allDocuments.filter(privacyFilter).map { ScopedSuffixIndex.Document(bundleId: $0.bundleId, text: $0.text) }
+        if invalidate { index = nil }
         let delay = delay ?? rebuildDelay
         rebuild = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            guard !Task.isCancelled, let self else { return }
+            let documents = self.store.allDocuments.filter(self.privacyFilter).map { doc in
+                let scope = doc.scope ?? WritingScope(bundleId: doc.bundleId, host: doc.host)
+                return ScopedWritingIndex.Document(text: doc.text, scope: scope, updated: doc.updated, isLegacy: doc.scope == nil,
+                                                   allowsCrossAppReuse: self.crossAppFilter(doc))
+            }
+            let built = await Task.detached(priority: .utility) { ScopedWritingIndex(documents: documents) }.value
             guard !Task.isCancelled else { return }
-            let built = await Task.detached(priority: .utility) { ScopedSuffixIndex(documents: documents) }.value
-            guard !Task.isCancelled else { return }
-            self?.index = built.isEmpty ? nil : built
+            self.index = built.isEmpty ? nil : built
             Log.shared.debug("writingstore.personal_index")
         }
     }

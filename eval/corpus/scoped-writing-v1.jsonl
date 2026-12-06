@@ -1,0 +1,13 @@
+{"app":"Messages","category":"chat","context":"","conversationID":"sam","text":"I'll send the details after dinner if we stay home tonight."}
+{"app":"Messages","category":"chat","context":"","conversationID":"sam","text":"I'll send the details after dinner if I'm back by seven."}
+{"app":"Messages","category":"chat","context":"","conversationID":"riley","text":"I'll send the details when I get back from the lake."}
+{"app":"Messages","category":"chat","context":"","conversationID":"riley","text":"I'll send the details when I get home from work."}
+{"app":"Messages","category":"chat","context":"","conversationID":"riley","text":"I'll send the details when I get a chance this weekend."}
+{"app":"Slack","category":"chat","context":"","conversationID":"sam","text":"I'll send the details in the release thread after standup."}
+{"app":"Slack","category":"chat","context":"","conversationID":"sam","text":"I'll send the details in the release thread once QA finishes."}
+{"app":"Slack","category":"chat","context":"","conversationID":"sam","text":"I'll send the details in the release thread with the build number."}
+{"app":"Slack","category":"chat","context":"","conversationID":"sam","text":"I'll send the details in the release thread tomorrow morning."}
+{"app":"Mail","category":"email","context":"","text":"I'll send the details with the signed agreement once procurement reviews it."}
+{"app":"Mail","category":"email","context":"","text":"I'll send the details with the signed agreement before our next call."}
+{"app":"Notes","category":"note","context":"","text":"I'll send the details to the printer by noon."}
+{"app":"Notes","category":"note","context":"","text":"I'll send the details to the printer before the weekend."}

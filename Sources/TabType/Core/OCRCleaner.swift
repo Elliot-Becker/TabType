@@ -1,68 +1,93 @@
 import Foundation
 
-/// Pure text-filtering half of the screen-context pipeline, kept free of
-/// ScreenCaptureKit/Vision dependencies so it's independently testable.
+/// Text filters shared by the OCR layout and its text-only diagnostics.
 enum OCRCleaner {
-    /// Lowercased letters+digits only — robust against OCR punctuation/spacing noise.
-    static func normalized(_ s: String) -> String {
-        String(s.unicodeScalars.filter {
-            CharacterSet.alphanumerics.contains($0)
-        }).lowercased()
+    static func normalized(_ text: String) -> String {
+        let canonical = text.precomposedStringWithCanonicalMapping.lowercased()
+        return String(canonical.unicodeScalars.filter(CharacterSet.alphanumerics.contains))
     }
 
-    private static let timeLike = try! NSRegularExpression(
-        pattern: #"^\d{1,2}:\d{2}(\s?[AP]M)?$"#, options: [.caseInsensitive])
+    private static let chrome: NSRegularExpression = {
+        let patterns = [
+            #"\d{1,2}:\d{2}(\s?[AP]M)?"#,
+            #"(?:today|yesterday)( at \d{1,2}:\d{2}(\s?[AP]M)?)?"#,
+            #"(?:a few seconds|a minute|\d+\s*(?:second|minute|hour|day|week)s?) ago"#,
+            #"active now|last seen .{0,30}|\d+ new messages?"#,
+            #".{1,30} is typing(?:…|\.{3})|(?:seen|read|delivered) by .{1,40}"#,
+        ]
+        return try! NSRegularExpression(pattern: "^(?:" + patterns.joined(separator: "|") + ")$",
+                                        options: [.caseInsensitive])
+    }()
+    private static let unspacedScript = try! NSRegularExpression(
+        pattern: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}]"#)
 
-    /// Reduce UI-chrome noise: drop short fragments, whitespace-free tokens (menu
-    /// items, button labels), timestamps, and symbol-heavy lines; dedupe globally.
-    /// Returns "" unless enough prose survives to be worth sending to the model.
+    static func readableLine(_ line: String) -> String? {
+        let text = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let range = NSRange(text.startIndex..., in: text)
+        guard chrome.firstMatch(in: text, range: range) == nil else { return nil }
+        let letters = text.filter(\.isLetter).count
+        let digits = text.filter(\.isNumber).count
+        let characters = text.filter { !$0.isWhitespace }.count
+        guard letters >= 2, (letters + digits) * 2 >= characters else { return nil }
+
+        let hasUnspacedScript = unspacedScript.firstMatch(in: text, range: range) != nil
+        let ending = text.reversed().drop(while: { "\"'’”)]»".contains($0) }).first
+        let hasPunctuation = ending.map { ".!?,;:…。！？，；：｡؟".contains($0) } == true
+        let hasProse = text.split(separator: " ").count >= 3
+        return hasUnspacedScript || hasPunctuation || hasProse ? text : nil
+    }
+
     static func clean(_ lines: [String]) -> String {
-        var kept: [String] = []
-        var seen = Set<String>()
-        for line in lines {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            guard t.count >= 4 else { continue }
-            // Single tokens under 12 chars are almost always chrome (File, Edit,
-            // Send, tab titles); real prose lines contain spaces.
-            if !t.contains(" ") && t.count < 12 { continue }
-            let range = NSRange(t.startIndex..., in: t)
-            if timeLike.firstMatch(in: t, range: range) != nil { continue }
-            let letters = t.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
-            guard letters >= 3, Double(letters) / Double(t.count) >= 0.6 else { continue }
-            // 1-2 word lines are almost always chrome (buttons, tab titles, branch
-            // names: "Commit changes", "TabType main") — unless punctuated like a
-            // real sentence fragment ("Sounds good.").
-            let lineWords = t.split(separator: " ").count
-            if lineWords < 3, let last = t.last, !".;!?,:…".contains(last) { continue }
-            if !seen.insert(t.lowercased()).inserted { continue }
-            kept.append(t)
-        }
-        kept = suppressNearDuplicates(kept)
-        let joined = kept.joined(separator: "\n")
-        // A handful of surviving words is chrome residue, not context. (Floor of 5:
-        // chat snippets are short — a higher bar discarded whole captures.)
-        let wordCount = joined.split(whereSeparator: { $0 == " " || $0 == "\n" }).count
-        return wordCount >= 5 ? joined : ""
+        suppressNearDuplicates(lines.compactMap(readableLine)).joined(separator: "\n")
     }
 
-    /// Overlapping OCR boxes yield cascades of near-identical fragments
-    /// ("Sync-up meeti", "Sync-up meeting (Sprint statu", …). Keep only the longest
-    /// of any group whose normalized forms contain one another or share a long prefix.
+    /// Distinct lines can have a common beginning. Remove true overlapping
+    /// fragments without joining unrelated sentences that start with the same words.
+    static func isFragment(_ short: String, of long: String) -> Bool {
+        guard short.count >= 4 else { return false }
+        if short == long { return true }
+        guard short.count >= 10 else { return false }
+        return long.hasPrefix(short) || long.hasSuffix(short) || (short.count * 2 >= long.count && long.contains(short))
+    }
+
     static func suppressNearDuplicates(_ lines: [String]) -> [String] {
-        // Longest first, so the fullest variant of a group is kept.
-        let ordered = lines.sorted { $0.count > $1.count }
-        var keptNorms: [String] = []
-        var kept = Set<String>()
-        for line in ordered {
-            let n = normalized(line)
-            guard n.count >= 4 else { continue }
-            let isDup = keptNorms.contains { prev in
-                prev.contains(n) || (n.count >= 12 && prev.hasPrefix(String(n.prefix(12))))
+        let keys = lines.map(normalized)
+        return lines.indices.compactMap { index in
+            let repeated = keys.indices.contains { other in
+                (keys[other].count > keys[index].count || (keys[other] == keys[index] && other < index))
+                    && isFragment(keys[index], of: keys[other])
             }
-            if isDup { continue }
-            keptNorms.append(n)
-            kept.insert(line)
+            return repeated ? nil : lines[index]
         }
-        return lines.filter { kept.contains($0) }   // restore original reading order
+    }
+
+    /// Preserve complete lines when the budget shrinks, including transcript speaker labels.
+    static func recentLines(_ text: String, cap: Int) -> String {
+        guard cap > 0 else { return "" }
+        guard text.count > cap else { return text }
+        var selected: [Substring] = []
+        var remaining = cap
+        for line in text.split(separator: "\n").reversed() {
+            guard line.count <= remaining else { break }
+            selected.append(line)
+            remaining -= line.count + 1
+        }
+        if !selected.isEmpty { return selected.reversed().joined(separator: "\n") }
+        let last = text.split(separator: "\n").last.map(String.init) ?? ""
+        return clipped(last, cap: cap, takingTail: false)
+    }
+
+    static func clipped(_ text: String, cap: Int, takingTail: Bool) -> String {
+        guard text.count > cap else { return text }
+        if takingTail {
+            let part = text.suffix(cap)
+            guard !text[text.index(before: part.startIndex)].isWhitespace,
+                  let space = part.firstIndex(where: \.isWhitespace) else { return String(part) }
+            return String(part[part.index(after: space)...])
+        }
+        let part = text.prefix(cap)
+        guard !text[part.endIndex].isWhitespace,
+              let space = part.lastIndex(where: \.isWhitespace) else { return String(part) }
+        return String(part[..<space])
     }
 }

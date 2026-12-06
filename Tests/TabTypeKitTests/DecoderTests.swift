@@ -94,10 +94,56 @@ final class CompletionDecoderTests: XCTestCase {
         XCTAssertTrue(short.predictedTrailingSpace)
     }
 
+    func testClippedPhraseKeepsSpaceBeforeTheHiddenWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " look", " there", " here"], rules: [
+            "Hi": [" look": 8], "look": [" there": 4, " here": 3],
+        ])
+        var options = DecoderOptions()
+        options.extensionThreshold = 0.8
+        let result = try XCTUnwrap(CompletionDecoder.complete("Hi ", model: m, options: options))
+        XCTAssertEqual(result.text, "look")
+        XCTAssertTrue(result.predictedTrailingSpace)
+    }
+
     func testNeverOpensWithALineBreak() throws {
         let m = model(["Hey\n": ["\n": 5, "Hi": 2]])
         let r = try XCTUnwrap(CompletionDecoder.complete("Hey\n", model: m))
         XCTAssertEqual(r.text, "Hi")
+    }
+
+    func testLineBreakTokensCannotCrowdOutAValidFirstWord() throws {
+        let m = FakeModel(pieces: ["<eos>", "\n", "\r\n", "\n\n", " \n", "Hello"],
+                          rules: ["Hey\n": ["\n": 5, "\r\n": 5, "\n\n": 5, " \n": 5, "Hello": 4]])
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hey\n", model: m))
+        XCTAssertEqual(r.text, "Hello")
+        XCTAssertLessThan(r.confidence, 0.1, "excluded line breaks still count against confidence")
+    }
+
+    func testMalformedUTF8CannotWin() throws {
+        let m = FakeModel(pieces: ["<eos>", "<broken>", " café"],
+                          rules: ["Hi": ["<broken>": 5, " café": 4]],
+                          rawPieces: ["<broken>": [0x20, 0xC3]])
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hi ", model: m))
+        XCTAssertEqual(r.text, "café")
+    }
+
+    func testMultibyteWordCanSpanTokens() throws {
+        let m = FakeModel(pieces: ["<eos>", "<lead>", "<tail>"],
+                          rules: ["Hi": ["<lead>": 5], "Hi �": ["<tail>": 5]],
+                          rawPieces: ["<lead>": [0x20, 0xC3], "<tail>": [0xA9] + Array("lan".utf8)])
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hi ", model: m))
+        XCTAssertEqual(r.text, "élan")
+    }
+
+    func testAbandonsFirstWordThatRunsPastTokenLimit() throws {
+        let m = FakeModel(pieces: ["<eos>", " abc", "123", "456", "789", " okay"], rules: [
+            "Hi": [" abc": 7, " okay": 3], "abc": ["123": 8], "123": ["456": 8], "456": ["789": 8],
+        ])
+        var options = DecoderOptions()
+        options.maxTokensPerWord = 1
+        options.minFirstTokenProbability = 0.01
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hi ", model: m, options: options))
+        XCTAssertEqual(r.text, "okay")
     }
 
     func testStopsAtLineBreakAndEndOfText() throws {
@@ -178,6 +224,61 @@ final class RetrievalHintTests: XCTestCase {
         XCTAssertTrue(r.followsHint)
         XCTAssertEqual(m.liveCandidateSequences, [])
     }
+
+    func testHintDoesNotReplaceTheNormalPathWithTheSameOpeningToken() throws {
+        let m = FakeModel(pieces: ["<eos>", " d", "esign", "og"],
+                          rules: ["the": [" d": 8], "the d": ["esign": 6, "og": 1]])
+        var options = DecoderOptions()
+        options.hint = Array("dog".utf8)
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hi the ", model: m, options: options))
+        XCTAssertEqual(r.text, "design")
+        XCTAssertFalse(r.followsHint)
+    }
+
+    func testIdenticalHintAndNormalPathsDoNotDoubleConfidence() throws {
+        let m = FakeModel(pieces: ["<eos>", " d", "og", " cat"],
+                          rules: ["the": [" d": 4, " cat": 4], "the d": ["og": 8]])
+        var options = DecoderOptions()
+        options.hint = Array("dog".utf8)
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hi the ", model: m, options: options))
+        XCTAssertEqual(r.text, "dog")
+        XCTAssertEqual(r.confidence, 0.5, accuracy: 0.01)
+        XCTAssertTrue(r.followsHint)
+    }
+
+    func testHintDoesNotBoostADifferentWordThatSharesItsSpelling() throws {
+        let m = FakeModel(pieces: ["<eos>", " catch", " clean"],
+                          rules: ["we": [" catch": 3, " clean": 3.2]])
+        var options = DecoderOptions()
+        options.hint = Array("cat".utf8)
+        let r = try XCTUnwrap(CompletionDecoder.complete("we ", model: m, options: options))
+        XCTAssertEqual(r.text, "clean")
+        XCTAssertFalse(r.followsHint)
+    }
+
+    func testForcingABoundaryChargesForTheModelUnlikelyStop() throws {
+        let m = FakeModel(pieces: ["<eos>", " go", "ing", " home"],
+                          rules: ["the": [" go": 6], "the go": ["ing": 6, " home": 1]])
+        var options = DecoderOptions()
+        options.hint = Array("go home".utf8)
+        let r = try XCTUnwrap(CompletionDecoder.complete("the ", model: m, options: options))
+        XCTAssertEqual(r.text, "going")
+        XCTAssertFalse(r.followsHint)
+    }
+
+    func testPhraseHintFavorsTheMatchingSecondWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " cat", " sat", " ran"],
+                          rules: ["the": [" cat": 6], "the cat": [" sat": 3, " ran": 3.3]])
+        var options = DecoderOptions()
+        options.maxWords = 2
+        let plain = try XCTUnwrap(CompletionDecoder.complete("the ", model: m, options: options))
+        XCTAssertEqual(plain.text, "cat ran")
+
+        options.hint = Array("cat sat".utf8)
+        let personalized = try XCTUnwrap(CompletionDecoder.complete("the ", model: m, options: options))
+        XCTAssertEqual(personalized.text, "cat sat")
+        XCTAssertEqual(personalized.confidence, plain.confidence, accuracy: 0.0001)
+    }
 }
 
 final class WordsThatFitTests: XCTestCase {
@@ -204,6 +305,24 @@ final class GenerationGateTests: XCTestCase {
 }
 
 final class BeamSearchTests: XCTestCase {
+    func testTokenLimitKeepsOnlyFinishedWords() throws {
+        let m = FakeModel(pieces: ["<eos>", " valid", " cap", "123"],
+                          rules: ["Hi": [" valid": 8], "valid": [" cap": 8], "cap": ["123": 8]])
+        var options = DecoderOptions()
+        options.maxTokensPerWord = 1
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hi ", model: m, options: options))
+        XCTAssertEqual(r.text, "valid")
+    }
+
+    func testWhitespaceTokensDoNotCountAsWords() throws {
+        let m = FakeModel(pieces: ["<eos>", " talk", " ", " next"],
+                          rules: ["Hi": [" talk": 8], "talk": [" ": 8], "talk ": [" next": 8]])
+        var options = DecoderOptions()
+        options.maxWords = 2
+        let r = try XCTUnwrap(CompletionDecoder.complete("Hi ", model: m, options: options))
+        XCTAssertEqual(r.words.map(\.text), ["talk", "  next"])
+    }
+
     /// Searching from every first word, the beam ranks whole phrases: "look into"
     /// (≈0.45 × 1) beats "take a" (≈0.55 × 1/3) though "take" alone is likelier.
     func testBeamPrefersTheMoreProbablePhrase() throws {

@@ -28,6 +28,69 @@ Keep `seed-v1.jsonl` frozen so numbers stay comparable; add new case sets under 
 name instead of regenerating it. Add your own writing as extra corpus files (keep
 private text out of git).
 
+## App, conversation, and screen context
+
+`scoped-writing-v1.jsonl` gives several conversations and apps the same typed
+prefix with different continuations. Its separate training corpus contains
+similar past writing. Two cases have no relevant scoped history, so a hint
+from another chat counts as a wrong suggestion.
+
+```bash
+for scope in global app conversation; do
+    .build/release/tabtype-eval run --backend history \
+        --cases eval/cases/scoped-writing-v1.jsonl \
+        --history eval/corpus/scoped-writing-v1.jsonl --history-scope "$scope" \
+        --out "/tmp/tabtype-history-$scope.json"
+done
+```
+
+The history backend scores retrieved hints without loading a GGUF model. To
+measure user-facing suggestions, run the decoder with the same `--history` and
+`--history-scope` flags and compare with a run without `--history`. The current
+app behavior uses `conversation`, which retains app-level fallback. The CLI
+defaults to `global` for existing evaluation commands. Use numeric case IDs
+from `make-cases` with their original corpus for leave-one-out evaluation, and
+named IDs like these fixtures use with a separate training corpus.
+
+On these eight synthetic cases, global, app, and conversation lookup produced
+two, five, and six correct hints respectively. Conversation lookup also skipped
+both cases without relevant history.
+
+With Qwen3-0.6B Q4_K_M Instruct, a fixed `--threshold 0.45`, and a four-word cap,
+the decoder without history got one first chunk right. Scoped history with the
+repeated-phrase fallback got six right. Both runs showed zero incorrect first
+chunks. Accepted characters per case rose from 0.25 to 9.38, with two suggestions
+containing an incorrect trailing word in the scoped run. The case set contains
+deliberately repeated phrasing and measures behavior on that pattern.
+
+```bash
+.build/release/tabtype-eval run --model <file.gguf> --template chatml-nothink \
+    --threshold 0.45 --max-words 4 --cases eval/cases/scoped-writing-v1.jsonl \
+    --history eval/corpus/scoped-writing-v1.jsonl --history-scope conversation \
+    --out /tmp/tabtype-scoped.json
+```
+
+Run the same command without `--history` and `--history-scope` for the baseline.
+
+`focused-screen-v1.jsonl` pairs identical prefixes with different replies and
+includes both relevant text and synthetic whole-window captures. Vary only
+the screen input to see how the model responds to competing context. Live OCR
+and Accessibility extraction are exercised separately on macOS.
+
+```bash
+for screen in none unfiltered focused; do
+    .build/release/tabtype-eval run --model <file.gguf> --template chatml-nothink \
+        --threshold 0 --max-words 4 \
+        --cases eval/cases/focused-screen-v1.jsonl --screen-context "$screen" \
+        --out "/tmp/tabtype-screen-$screen.json"
+done
+```
+
+An ungated CPU run of the eight screen cases with Qwen3-0.6B Q4_K_M Instruct,
+`--template chatml-nothink`, and a four-word cap produced zero, five, and seven
+correct first chunks for `none`, `unfiltered`, and `focused`. Accepted characters
+per case rose from 0.00 to 7.62 to 10.00. [Model weights](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q4_K_M.gguf)
+
 ## Metrics
 
 Each suggestion is scored by simulating Tab presses word by word against what the

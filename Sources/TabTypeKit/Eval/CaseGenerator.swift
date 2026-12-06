@@ -51,7 +51,8 @@ public struct CaseGenerator: Sendable {
                     out.append(EvalCase(
                         id: "\(entryIndex)-\(kind.rawValue)-\(pos)",
                         category: entry.category, app: entry.app, kind: kind,
-                        context: entry.context, prefix: String(text[..<pos]), truth: truth))
+                        context: entry.context, prefix: String(text[..<pos]), truth: truth,
+                        conversationID: entry.conversationID))
                 }
             }
             emit(boundaries, boundaryPerEntry, .boundary)

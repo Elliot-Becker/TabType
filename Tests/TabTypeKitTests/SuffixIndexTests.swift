@@ -75,6 +75,24 @@ final class SuffixIndexTests: XCTestCase {
         XCTAssertFalse(hint.text.contains("\u{FFFD}"))
     }
 
+    func testLongQueryMatchesTheTextRightBeforeTheCaret() throws {
+        let prefix = String(repeating: "x", count: 80) + " and now I will review "
+        let index = SuffixIndex(documents: [prefix + "the release notes."])
+        let hint = try XCTUnwrap(index.continuation(after: prefix))
+        XCTAssertEqual(hint.text, "the release notes.")
+    }
+
+    func testMatchesRequireABoundaryInTheSource() {
+        let index = SuffixIndex(documents: ["We need to contact design about the layout."])
+        XCTAssertNil(index.continuation(after: "tact design "))
+    }
+
+    func testNonBreakingSpacesAndTabsMatchTypedWhitespace() throws {
+        let index = SuffixIndex(documents: ["I'll\u{00a0}take\ta look in the morning."])
+        let hint = try XCTUnwrap(index.continuation(after: "I'll take a look\t"))
+        XCTAssertEqual(hint.text, "in the morning.")
+    }
+
     func testBuildsLargeIndexQuickly() {
         let docs = (0..<4000).map { "Message number \($0) about the quarterly planning and the budget review \($0 % 17)." }
         let start = Date()

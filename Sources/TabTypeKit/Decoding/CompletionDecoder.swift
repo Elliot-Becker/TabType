@@ -61,7 +61,7 @@ public struct CompletionResult: Sendable, Equatable {
     public var predictedTrailingSpace: Bool
     public var promptTokens: Int
     public var generatedTokens: Int
-    /// The winner agrees with the author's past writing (`DecoderOptions.hint`).
+    /// The first suggested word agrees with the author's past writing (`DecoderOptions.hint`).
     public var followsHint: Bool = false
 }
 
@@ -196,9 +196,11 @@ private struct Candidate {
     var forced: ArraySlice<UInt8> = []
     var logProbability: Double = 0
     var finished = false
+    var hitTokenLimit = false
     /// The token chosen but not fed when the word ended — the next word's start.
     var stopToken: TokenID?
-    var stopLogProbability: Double = 0
+    /// A forced stop can end a word the model would otherwise keep spelling.
+    var forcedBoundaryLogProbability: Double = 0
     var logits: Logits?
     /// Next-word starts the beam may take, read when the word ended.
     var nextChoices: [Choice] = []
@@ -232,6 +234,7 @@ private struct Session {
     let heal: [UInt8]
     let promptLength: Int
     let isCancelled: () -> Bool
+    let hintWords: [String]
     var usedSequences: [Int] = []
     var scratch: [Float] = []
     var generated = 0
@@ -243,6 +246,8 @@ private struct Session {
         self.heal = heal
         self.promptLength = promptLength
         self.isCancelled = isCancelled
+        self.hintWords = String(decoding: options.hint, as: UTF8.self)
+            .split(whereSeparator: \.isWhitespace).map(Self.hintWord)
     }
 
     var vocab: VocabIndex { model.vocab }
@@ -259,37 +264,39 @@ private struct Session {
         let allowed = heal.isEmpty ? nil : vocab.tokens(consistentWith: healSlice)
         let norm = normalizer(promptLogits, allowed: allowed)
         let fanOut = min(options.candidates, model.maxSequences - 1)
+        guard fanOut > 0 else { return nil }
         // Suggestions continue the current line; never open with a line break.
-        var firsts = LogitMath.topK(promptLogits, k: fanOut, candidates: allowed, blocked: vocab.blocked)
-            .filter { !vocab.containsNewline($0) }
+        let firstTokens = LogitMath.topK(promptLogits, k: fanOut, candidates: allowed, blocked: vocab.blocked) {
+            !vocab.containsNewline($0)
+        }
+        var firsts = firstTokens
             .filter { exp(Double(promptLogits.values[Int($0)] - norm)) >= options.minFirstTokenProbability }
-        if firsts.isEmpty, let best = LogitMath.topK(promptLogits, k: 1, candidates: allowed, blocked: vocab.blocked).first {
+        if firsts.isEmpty, let best = firstTokens.first {
             firsts = [best]
         }
-        // The author's own continuation joins the candidates (if the model gives it
-        // any chance at all), replacing the weakest when the fan-out is full.
-        var hintToken: TokenID?
-        if !options.hint.isEmpty {
+        var starts = firsts.map { (token: $0, followHint: false) }
+        // Keep the ordinary path when it shares an opening token with the hint.
+        // Two continuations can begin with the same tokenizer fragment.
+        if !options.hint.isEmpty, starts.count < model.maxSequences - 1 {
             let required = (heal + options.hint)[...]
-            let consistent = vocab.tokens(consistentWith: required).filter { !vocab.containsNewline($0) }
-            if let token = LogitMath.topK(promptLogits, k: 1, candidates: consistent, blocked: vocab.blocked).first {
-                hintToken = token
-                if !firsts.contains(token) {
-                    if firsts.count >= fanOut, !firsts.isEmpty { firsts.removeLast() }
-                    firsts.append(token)
-                }
+            let matching = LogitMath.topK(promptLogits, k: 1, candidates: vocab.tokens(consistentWith: required),
+                                          blocked: vocab.blocked) { !vocab.containsNewline($0) }
+            if let token = matching.first,
+               !firsts.contains(token) || vocab.pieces[Int(token)].count < required.count {
+                starts.append((token, true))
             }
         }
-        guard !firsts.isEmpty else { return nil }
+        guard !starts.isEmpty else { return nil }
 
         var candidates: [Candidate] = []
         var entries: [BatchEntry] = []
-        for (i, token) in firsts.enumerated() {
+        for (i, start) in starts.enumerated() {
+            let token = start.token
             let seq = i + 1
             model.fork(to: seq)
             usedSequences.append(seq)
             var c = Candidate(sequence: seq, pendingHeal: healSlice)
-            if token == hintToken { c.forced = options.hint[...] }
+            if start.followHint { c.forced = options.hint[...] }
             // The first token's probability is conditional on reproducing the typed
             // partial word (renormalized over consistent tokens) — or, with nothing
             // to heal, its plain probability.
@@ -313,12 +320,22 @@ private struct Session {
                     continue
                 }
                 if shouldEndWord(candidates[i], before: next.token) {
+                    let c = candidates[i]
+                    let logits = c.logits!
                     candidates[i].finished = true
-                    candidates[i].nextChoices = wordStarts(candidates[i].logits!, forced: candidates[i].forced)
+                    candidates[i].nextChoices = wordStarts(logits, forced: remainingHint(after: visibleBytes(c)))
                     // Only a whitespace-led token starts a next word worth extending into.
                     let startsWord = vocab.startsWithWhitespace(next.token) && !vocab.containsNewline(next.token)
                     candidates[i].stopToken = startsWord ? next.token : nil
-                    candidates[i].stopLogProbability = next.logProbability
+                    if startsWord, !c.forced.isEmpty, let natural = greedyToken(logits),
+                       !shouldEndWord(c, before: natural) {
+                        candidates[i].forcedBoundaryLogProbability = next.logProbability
+                    }
+                    continue
+                }
+                if candidates[i].pendingHeal.isEmpty, candidates[i].tokens.count >= options.maxTokensPerWord + 2 {
+                    candidates[i].finished = true
+                    candidates[i].hitTokenLimit = true
                     continue
                 }
                 append(next.token, logProbability: next.logProbability, to: &candidates[i])
@@ -331,19 +348,19 @@ private struct Session {
         }
 
         // Merge candidates that render the same visible text (different
-        // tokenizations of one word), summing their probability mass.
+        // tokenizations of one word). A shared path only contributes once.
         var merged: [(text: String, logP: Double, index: Int, followsHint: Bool)] = []
-        for (i, c) in candidates.enumerated() {
-            let text = visibleText(c)
-            guard text.contains(where: { !$0.isWhitespace }) else { continue }
-            let visible = Array(visibleBytes(c))
-            let agrees = !options.hint.isEmpty
-                && (options.hint.starts(with: visible) || visible.starts(with: options.hint))
+        var paths = Set<[TokenID]>()
+        for (i, c) in candidates.enumerated() where !c.hitTokenLimit {
+            guard let text = wordText(visibleBytes(c)), paths.insert(c.tokens).inserted else { continue }
+            let probability = c.logProbability + c.forcedBoundaryLogProbability
+            let agrees = text.split(whereSeparator: \.isWhitespace).first.map(Self.hintWord) == hintWords.first
             if let j = merged.firstIndex(where: { $0.text == text }) {
-                merged[j].logP = logAddExp(merged[j].logP, c.logProbability)
-                merged[j].followsHint = merged[j].followsHint || agrees
+                let previous = candidates[merged[j].index]
+                if probability > previous.logProbability + previous.forcedBoundaryLogProbability { merged[j].index = i }
+                merged[j].logP = logAddExp(merged[j].logP, probability)
             } else {
-                merged.append((text, c.logProbability, i, agrees))
+                merged.append((text, probability, i, agrees))
             }
         }
         // Rank with the hint bonus; report the model's true probability.
@@ -365,7 +382,8 @@ private struct Session {
                 WordScore(text: String(decoding: $0.0, as: UTF8.self), probability: exp($0.1))
             }
             words = ScoredPhrase.prefix(words, extensionThreshold: options.extensionThreshold)
-            trailingSpace = phrase.trailingSpace
+            trailingSpace = words.count < phrase.words.count
+                ? phrase.words[words.count].first == 0x20 : phrase.trailingSpace
         }
         let chosen = merged[root]
 
@@ -388,10 +406,10 @@ private struct Session {
     /// author's own next token when following a hint.
     mutating func wordStarts(_ logits: Logits, forced: ArraySlice<UInt8>) -> [Choice] {
         let norm = LogitMath.logSumExp(logits, blocked: nil, scratch: &scratch)
-        var choices = LogitMath.topK(logits, k: options.beamBranching * 2, candidates: nil, blocked: vocab.blocked)
-            .filter { vocab.startsWithWhitespace($0) || vocab.containsNewline($0) }
-            .prefix(options.beamBranching)
-            .map { Choice(token: $0, logProbability: Double(logits.values[Int($0)] - norm)) }
+        let tokens = LogitMath.topK(logits, k: options.beamBranching, candidates: nil, blocked: vocab.blocked) {
+            vocab.startsWithWhitespace($0) || vocab.containsNewline($0)
+        }
+        var choices = tokens.map { Choice(token: $0, logProbability: Double(logits.values[Int($0)] - norm)) }
         if !forced.isEmpty, let f = forcedChoice(forced, logits), !choices.contains(where: { $0.token == f.token }) {
             choices.append(f)
         }
@@ -412,7 +430,7 @@ private struct Session {
             let phrase = Phrase(sequence: c.sequence, position: promptLength + c.tokens.count,
                                 logProbability: c.logProbability, words: [Array(visibleBytes(c))],
                                 wordLogProbabilities: [c.logProbability], proposals: c.nextChoices,
-                                forced: c.forced, followsHint: m.followsHint, root: r)
+                                forced: remainingHint(after: visibleBytes(c)), followsHint: m.followsHint, root: r)
             // A first word that ended the text (line break, end of generation) is
             // the whole phrase.
             if phrase.proposals.isEmpty || c.stopToken == nil { done.append(phrase) } else { live.append(phrase) }
@@ -429,15 +447,16 @@ private struct Session {
             for (i, p) in live.enumerated() {
                 for choice in p.proposals {
                     let startsWord = vocab.startsWithWhitespace(choice.token)
-                    if vocab.containsNewline(choice.token)
-                        || (startsWord && !p.current.isEmpty && p.words.count + 1 >= options.maxWords)
-                        || (!startsWord && p.tokensInWord >= options.maxTokensPerWord) {
-                        // Ends here: a line break, the word cap, or a runaway word.
+                    let endsWord = startsWord && hasWordContent(p.current)
+                    let hitTokenLimit = !endsWord && p.tokensInWord >= options.maxTokensPerWord
+                    if vocab.containsNewline(choice.token) || hitTokenLimit
+                        || (endsWord && (p.words.count + 1 >= options.maxWords || wordText(p.current) == nil)) {
+                        // A token limit doesn't establish a real word boundary.
                         var finished = p
                         finished.logProbability += choice.logProbability
-                        finished.trailingSpace = startsWord
-                        commitWord(&finished)
-                        done.append(finished)
+                        finished.trailingSpace = vocab.pieces[Int(choice.token)].first == 0x20
+                        if !hitTokenLimit { commitWord(&finished) }
+                        done.append(checkHint(in: finished))
                         continue
                     }
                     expansions.append((i, choice, p.logProbability + choice.logProbability))
@@ -447,7 +466,7 @@ private struct Session {
             // below the best finished phrase can still win — drop it (exact).
             let bonus = options.hintBonus
             let bestDone = done.map { $0.logProbability + ($0.followsHint ? bonus : 0) }.max() ?? -.infinity
-            expansions.removeAll { $0.score + (live[$0.parent].followsHint ? bonus : 0) <= bestDone }
+            expansions.removeAll { $0.score + (live[$0.parent].followsHint ? max(0, bonus) : 0) <= bestDone }
             expansions.sort { $0.score > $1.score }
             let kept = Array(expansions.prefix(options.beamWidth))
             // Phrases nothing grows from release their KV (unless finished above,
@@ -471,14 +490,14 @@ private struct Session {
                     child.sequence = free
                 }
                 claimed.insert(child.sequence)
-                if vocab.startsWithWhitespace(e.choice.token) { commitWord(&child) }
+                if vocab.startsWithWhitespace(e.choice.token), hasWordContent(child.current) { commitWord(&child) }
                 let piece = vocab.pieces[Int(e.choice.token)]
                 child.current += piece
                 child.currentLogProbability += e.choice.logProbability
                 child.logProbability += e.choice.logProbability
                 child.tokensInWord += 1
                 if !child.forced.isEmpty {
-                    child.forced = child.forced.starts(with: piece) ? child.forced.dropFirst(piece.count) : [][...]
+                    child.forced = child.forced.starts(with: piece) ? child.forced.dropFirst(piece.count) : []
                 }
                 entries.append(BatchEntry(token: e.choice.token, position: child.position, sequence: child.sequence))
                 child.position += 1
@@ -497,7 +516,7 @@ private struct Session {
                     var finished = next[i]
                     finished.logProbability += Double(best - norm)
                     commitWord(&finished)
-                    done.append(finished)
+                    done.append(checkHint(in: finished))
                     next[i].proposals = []
                     continue
                 }
@@ -511,8 +530,8 @@ private struct Session {
             }
             live = next.filter { !$0.proposals.isEmpty }
         }
-        // Out of steps: what's live is as long as it gets.
-        for var p in live { commitWord(&p); done.append(p) }
+        // At the search limit only words with confirmed boundaries may be shown.
+        for p in live { done.append(checkHint(in: p)) }
         for p in live { model.drop(sequence: p.sequence) }
         let bonus = options.hintBonus
         return done.max { ($0.logProbability + ($0.followsHint ? bonus : 0))
@@ -522,11 +541,24 @@ private struct Session {
     /// Close the word in progress.
     func commitWord(_ p: inout Phrase) {
         guard !p.current.isEmpty else { return }
-        p.words.append(p.current)
-        p.wordLogProbabilities.append(p.currentLogProbability)
+        if wordText(p.current) != nil {
+            p.words.append(p.current)
+            p.wordLogProbabilities.append(p.currentLogProbability)
+        }
         p.current = []
         p.currentLogProbability = 0
         p.tokensInWord = 0
+    }
+
+    /// A matching first word is enough to favor a root. Beyond that, the phrase
+    /// bonus follows the recorded wording and drops off on a different word.
+    func checkHint(in phrase: Phrase) -> Phrase {
+        guard phrase.followsHint, phrase.words.count > 1 else { return phrase }
+        var checked = phrase
+        let words = String(decoding: phrase.words.dropFirst().joined(), as: UTF8.self)
+        checked.followsHint = zip(words.split(whereSeparator: \.isWhitespace), hintWords.dropFirst())
+            .allSatisfy { Self.hintWord($0.0) == $0.1 }
+        return checked
     }
 
     // MARK: Steps
@@ -551,7 +583,10 @@ private struct Session {
     /// confidence stays honest.
     mutating func forcedChoice(_ forced: ArraySlice<UInt8>, _ logits: Logits) -> Choice? {
         let allowed = vocab.tokens(consistentWith: forced)
-        guard let token = LogitMath.topK(logits, k: 1, candidates: allowed, blocked: vocab.blocked).first else {
+        let tokens = LogitMath.topK(logits, k: 1, candidates: allowed, blocked: vocab.blocked) {
+            !vocab.containsNewline($0)
+        }
+        guard let token = tokens.first else {
             return nil
         }
         let norm = LogitMath.logSumExp(logits, blocked: nil, scratch: &scratch)
@@ -561,23 +596,23 @@ private struct Session {
     /// Unconstrained greedy step over the whole vocabulary. nil when the best token
     /// is a control/end-of-generation token.
     mutating func greedy(_ logits: Logits) -> Choice? {
+        guard let token = greedyToken(logits) else { return nil }
+        let norm = LogitMath.logSumExp(logits, blocked: nil, scratch: &scratch)
+        return Choice(token: token, logProbability: Double(logits.values[Int(token)] - norm))
+    }
+
+    func greedyToken(_ logits: Logits) -> TokenID? {
         var maxValue: Float = 0
         var maxIndex: vDSP_Length = 0
         vDSP_maxvi(logits.values.baseAddress!, 1, &maxValue, &maxIndex, vDSP_Length(logits.values.count))
-        let token = TokenID(maxIndex)
-        guard !vocab.blocked[Int(token)] else { return nil }
-        let norm = LogitMath.logSumExp(logits, blocked: nil, scratch: &scratch)
-        return Choice(token: token, logProbability: Double(maxValue - norm))
+        return vocab.blocked[Int(maxIndex)] ? nil : TokenID(maxIndex)
     }
 
     func shouldEndWord(_ c: Candidate, before token: TokenID) -> Bool {
         guard c.pendingHeal.isEmpty else { return false }
         if vocab.endOfGeneration[Int(token)] { return true }
-        let visible = visibleBytes(c)
-        let hasContent = visible.contains { $0 != 0x20 && $0 != 0x0A && $0 != 0x09 }
         if vocab.containsNewline(token) { return true }
-        if hasContent, vocab.startsWithWhitespace(token) { return true }
-        return c.tokens.count >= options.maxTokensPerWord + 2
+        return vocab.startsWithWhitespace(token) && hasWordContent(visibleBytes(c))
     }
 
     mutating func append(_ token: TokenID, logProbability: Double, to c: inout Candidate) {
@@ -611,8 +646,24 @@ private struct Session {
         c.bytes.count > heal.count ? c.bytes[heal.count...] : []
     }
 
-    func visibleText(_ c: Candidate) -> String {
-        String(decoding: visibleBytes(c), as: UTF8.self)
+    func remainingHint(after visible: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
+        options.hint.starts(with: visible) ? options.hint.dropFirst(visible.count) : []
+    }
+
+    func hasWordContent(_ bytes: some Collection<UInt8>) -> Bool {
+        bytes.contains { $0 != 0x20 }
+    }
+
+    func wordText(_ bytes: some Collection<UInt8>) -> String? {
+        guard let text = String(bytes: bytes, encoding: .utf8),
+              text.contains(where: { !$0.isWhitespace }), !text.contains(where: \.isNewline),
+              !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
+        return text
+    }
+
+    static func hintWord(_ word: Substring) -> String {
+        let stripped = word.trimmingCharacters(in: .punctuationCharacters)
+        return stripped.isEmpty ? String(word) : stripped
     }
 }
 

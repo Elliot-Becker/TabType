@@ -25,6 +25,8 @@ final class Engine {
     /// The last non-speculative request, kept for word-alternatives regeneration.
     private var lastReq: CompletionRequest?
     private var lastReqOrigin: ContentAccessPolicy.Snapshot?
+    private var activeSurface: ContentAccessPolicy.Snapshot?
+    private var observedInputOrigin: ContentAccessPolicy.Snapshot?  // one event tap callback only
 
     /// Fallback context buffer, used when the Accessibility API can't provide the
     /// focused field's text. Rebuilt on focus change.
@@ -33,6 +35,12 @@ final class Engine {
     /// repeated results) — see `SuggestionSession`.
     private var session = SuggestionSession() { didSet { refreshHotKeys() } }
     private var currentSuggestion: String? { session.text }
+    private struct SuggestionAnchor {
+        let origin: ContentAccessPolicy.Snapshot
+        var before: String
+        let after: String
+    }
+    private var suggestionAnchor: SuggestionAnchor?
     /// What comes AFTER the suggestion on screen, computed in the background while
     /// it's shown: Tab through the last word and the next words appear at once,
     /// with no wait for the app to publish the insert (Cotypist's "prewarm").
@@ -42,12 +50,13 @@ final class Engine {
         var after: String
         var input: String
         var request: CompletionRequest
+        var id: UUID
         /// nil while computing; "" when the model had nothing confident.
         var text: String?
     }
     private var debounceWork: DispatchWorkItem?
     private var lastFocusedPID: pid_t = 0
-    private var lastPredictedPrompt: String = ""
+    private var lastPredictedRequest: CompletionRequest?
     private(set) var pausedUntil: Date?
     private var scheduleToken = 0
     /// AX text length captured at keydown (before the app processes the key), so we
@@ -92,21 +101,12 @@ final class Engine {
     /// Notifications from the focused field; a pending placement re-checks the
     /// caret the moment one arrives (polling stays as the backstop).
     private var fieldObserver: AXFieldObserver?
-    /// The screen context a message is being typed against: kept for the whole
-    /// typing burst, so small capture-to-capture differences don't rewrite the
-    /// prompt head (and the model's cache) between keystrokes. Refreshed after
-    /// a 2s pause, or when the app or site changes.
-    private var lockedContext: (app: String, host: String?, text: String)?
-    /// Seconds between the latest keystroke and the one before it.
-    private var gapBeforeLastKey: TimeInterval = .infinity
-    /// First suggestion in a chat: waiting (once per app/site) for its first
-    /// conversation capture.
-    private var awaitingFirstContext = false
-    private var waitedForContext: (key: String, since: Date)?
+    /// Wait briefly for the first capture of the current conversation surface.
+    private var contextWaitStarted: Date?
+    private var contextWait: DispatchWorkItem?
     /// Caret rect the inline ghost was last painted at.
     private var lastPaintedCaret: CGRect?
     /// The element focus last moved to (see `installFocusObserver`).
-    private var observedFocus: AXUIElement?
     private var pendingPlacement: (() -> Void)?
     /// Screen/transcript capture scheduled for the next typing pause.
     private var pauseCapture: DispatchWorkItem?
@@ -114,7 +114,7 @@ final class Engine {
     /// waiting on it: a keystroke that only EXTENDS its input lets it finish and
     /// splices its result instead of cancelling ~90ms of work (Cotypist's
     /// in-flight decode deferral).
-    private var inFlight: (input: String, id: Int)?
+    private var inFlight: (request: CompletionRequest, id: Int)?
     private var inFlightCounter = 0
     private var deferredWhileInFlight = false
     /// One-shot flag so the disabled state is logged once, not per keystroke.
@@ -123,65 +123,116 @@ final class Engine {
     private var forceNextPrediction = false
     /// Per-app temporary pauses (bundle id → resume time).
     private var pausedApps: [String: Date] = [:]
-    /// Lightweight conversational context: the user's last few COMMITTED inputs
-    /// per app (chat fields empty on every send, so without this the model never
-    /// sees what the user has been saying). In-memory only.
-    private var recentInputs: [String: [String]] = [:]
-    /// The last AX-read field text per app — the reliable source for committed
-    /// messages. The keystroke fallback `buffer` is lossy (missed keystrokes,
-    /// send-by-click boundaries) and used to glue messages together mid-word.
-    private var lastAXInput: (bundleId: String, text: String, windowTitle: String, host: String?)?
+    /// Learning follows verified user edits, independently of whether inference ran.
+    private struct WritingDraft {
+        let origin: ContentAccessPolicy.Snapshot
+        let scope: WritingScope
+        let original: String
+        var latest: String
+        var accepted = false
+    }
+    private var writingDraft: WritingDraft?
+    private var writingRead: DispatchWorkItem?
+    private var sendCheck: DispatchWorkItem?
+    private var pendingSend: (origin: ContentAccessPolicy.Snapshot, text: String?)?
 
-    /// Whether to learn from writing in `bundleId`: the per-app choice, else the
-    /// global "learn from my writing" setting.
-    private func learnsFromWriting(_ bundleId: String, host: String? = nil) -> Bool {
-        settings.allowsLearning(bundleId: bundleId, host: host)
+    private func writingScope(for origin: ContentAccessPolicy.Snapshot) -> WritingScope? {
+        guard origin.host != nil || !ContentAccessPolicy.isBrowser(origin.bundleId) else { return nil }
+        return WritingScope(bundleId: origin.bundleId, host: origin.host,
+                            conversationID: origin.conversation?.key, isConversation: origin.isConversation)
     }
 
-    /// Keep the text written in the field being left (a draft, email, note…).
+    private func learnsFromWriting(in origin: ContentAccessPolicy.Snapshot) -> Bool {
+        settings.allowsLearning(bundleId: origin.bundleId, host: origin.host)
+            && AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host).learnFromWriting != false
+    }
+
+    private func writingValue(in origin: ContentAccessPolicy.Snapshot) -> String? {
+        guard let text = AccessibilityBridge.stringValue(of: origin.element), text.utf16.count <= 100_000 else { return nil }
+        return text
+    }
+
+    private func trackWriting(in origin: ContentAccessPolicy.Snapshot) {
+        if pendingSend != nil { confirmMessage(in: origin) }
+        guard writingDraft == nil else { return }
+        let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
+        guard learnsFromWriting(in: origin), !policy.terminalAgentOnly,
+              let scope = writingScope(for: origin),
+              (!origin.isConversation || origin.conversation != nil),
+              allowedByChatPanelPolicy(policy, element: origin.element, bundleId: origin.bundleId),
+              AccessibilityBridge.isTextInput(origin.element), let original = writingValue(in: origin) else { return }
+        writingDraft = WritingDraft(origin: origin, scope: scope, original: original, latest: original)
+    }
+
+    private func scheduleWritingRead(in origin: ContentAccessPolicy.Snapshot) {
+        guard writingDraft?.origin.matchesSurface(origin) == true else { return }
+        writingRead?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, ContentAccessPolicy.isCurrent(origin) else { return }
+            self.refreshWritingDraft(in: origin)
+        }
+        writingRead = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func refreshWritingDraft(in origin: ContentAccessPolicy.Snapshot) {
+        guard writingDraft?.origin.matchesSurface(origin) == true, let text = writingValue(in: origin) else { return }
+        writingDraft?.latest = text
+    }
+
+    private func noteAcceptedWriting(in origin: ContentAccessPolicy.Snapshot) {
+        trackWriting(in: origin)
+        writingDraft?.accepted = true
+        scheduleWritingRead(in: origin)
+    }
+
     private func recordFieldWriting() {
-        defer { acceptedInCurrentText = false }
-        guard let ax = lastAXInput, learnsFromWriting(ax.bundleId, host: ax.host) else { return }
-        guard settings.recordWithoutAccepts || acceptedInCurrentText else { return }
-        WritingStore.shared.record(ax.text, bundleId: ax.bundleId, fieldKey: ax.windowTitle, kind: .field, host: ax.host)
+        guard let draft = writingDraft, !draft.origin.isConversation else { return }
+        recordWriting(draft.latest, draft: draft, as: .excerpt)
     }
 
-    /// A suggestion was accepted in the text being written (see
-    /// `AppSettings.recordWithoutAccepts`).
-    private var acceptedInCurrentText = false
+    private func recordWriting(_ text: String, draft: WritingDraft, as kind: WritingStore.Kind) {
+        let policy = AppPolicyStore.policy(forBundleId: draft.origin.bundleId, host: draft.origin.host)
+        guard policy.isEnabled, learnsFromWriting(in: draft.origin), settings.recordWithoutAccepts || draft.accepted else { return }
+        let sample = WritingSample.addedText(from: draft.original, to: text)
+        WritingStore.shared.record(sample, scope: draft.scope, fieldKey: draft.origin.windowTitle, kind: kind)
+    }
 
-    /// Snapshot the just-sent message (Return pressed / field cleared). Prefers
-    /// the last AX snapshot of the field over the keystroke buffer.
-    private func commitRecentInput(bundleId: String?) {
-        guard let bundleId else { return }
-        let host = lastAXInput?.bundleId == bundleId ? lastAXInput?.host : nil
-        var text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let ax = lastAXInput, ax.bundleId == bundleId {
-            let axText = ax.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            // The AX snapshot wins unless the buffer strictly extends it (a few
-            // final keystrokes typed after the last prediction cycle).
-            if !axText.isEmpty, !text.hasPrefix(axText) { text = axText }
+    /// Return and clicks can submit a chat. Record only if that same composer clears.
+    private func watchForSend(in origin: ContentAccessPolicy.Snapshot) {
+        guard origin.isConversation, (AccessibilityBridge.textLength(of: origin.element) ?? 0) > 0 else { return }
+        var text = writingDraft?.origin.matchesSurface(origin) == true ? writingValue(in: origin) : nil
+        if let before = text, before.count < expectedLimit, !pendingKeys.isEmpty,
+           AccessibilityBridge.caretOffset(of: origin.element) == before.utf16.count {
+            text = reconcile(axInput: before, readAt: Self.uptimeNow(), element: origin.element)
         }
-        lastAXInput = nil
-        guard text.count >= 4 else { return }
-        if learnsFromWriting(bundleId, host: host), settings.recordWithoutAccepts || acceptedInCurrentText {
-            WritingStore.shared.record(text, bundleId: bundleId, fieldKey: nil, kind: .message, host: host)
+        pendingSend = (origin, text)
+        sendCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if ContentAccessPolicy.isCurrent(origin) { self.confirmMessage(in: origin) }
+            self.pendingSend = nil
         }
-        acceptedInCurrentText = false
-        var list = recentInputs[bundleId] ?? []
-        if list.last != text {
-            list.append(SecretSanitizer.sanitize(String(text.suffix(300))))
-            if list.count > 3 { list.removeFirst(list.count - 3) }
-            recentInputs[bundleId] = list
+        sendCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func confirmMessage(in origin: ContentAccessPolicy.Snapshot) {
+        guard let pending = pendingSend, pending.origin.matchesSurface(origin),
+              let length = AccessibilityBridge.textLength(of: origin.element),
+              length == 0 || (length <= 2 && writingValue(in: origin)?.allSatisfy(\.isWhitespace) == true) else { return }
+        sendCheck?.cancel()
+        pendingSend = nil
+        if let draft = writingDraft, let sent = pending.text, draft.origin.matchesSurface(origin) {
+            recordWriting(sent, draft: draft, as: .message)
         }
-        buffer = ""   // the message left the field
-        // The sent message (and often a reply) is about to appear in the transcript —
-        // capture it sooner than the next natural refresh would.
-        let policy = AppPolicyStore.policy(forBundleId: bundleId)
-        if (settings.useScreenContext || policy.transcriptViaAX) && policy.includesScreenContext {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                ScreenContextProvider.shared.refreshIfStale()
-            }
+        writingDraft = nil
+        buffer = ""
+        lastPredictedRequest = nil
+        clearSuggestion()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard !PowerMonitor.shared.shouldPauseCapture, ContentAccessPolicy.isCurrent(origin) else { return }
+            ScreenContextProvider.shared.refreshIfStale(origin: origin, afterSend: true)
         }
     }
     /// One-shot log flag for the chat-panels-only skip.
@@ -263,23 +314,34 @@ final class Engine {
     /// visible (or a prediction is imminent), regenerate against the fresh context —
     /// otherwise a capture only ever benefits the NEXT prediction and suggestions
     /// permanently run one conversation-turn behind.
-    private var lastFreshRekick = Date.distantPast
     private func installFreshContextRekick() {
         ScreenContextProvider.shared.onFreshContext = { [weak self] bundleId in
-            guard let self else { return }
-            guard Date().timeIntervalSince(self.lastFreshRekick) > 1.0 else { return }
-            guard bundleId == AccessibilityBridge.frontmostBundleId() ?? "" else { return }
+            guard let self, let origin = self.currentSurface(), origin.bundleId == bundleId else { return }
             // Only worth a regeneration when something is (about to be) on screen.
-            guard self.currentSuggestion != nil || !self.buffer.isEmpty else { return }
+            guard self.currentSuggestion != nil || !self.buffer.isEmpty || self.inFlight != nil else { return }
             // Never regenerate over a remainder being Tabbed through.
             guard !self.session.isProtectingRemainder else { return }
-            self.lastFreshRekick = Date()
-            self.lastPredictedPrompt = ""   // context changed — bypass the dedup skip
-            // (Not `forceNextPrediction`: that bypasses the safety gates — URL /
-            // email / code-editor / mid-line — and nothing reset it here.)
+            self.contextWait?.cancel()
+            self.contextWait = nil
+            self.lastPredictedRequest = nil
+            self.clearSuggestion()
             Log.shared.debug("engine.fresh_screen_context_for")
             self.schedulePrediction()
         }
+    }
+
+    /// Some apps reuse one AX composer across conversations or browser routes.
+    private func currentSurface() -> ContentAccessPolicy.Snapshot? {
+        guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return nil }
+        if let before = activeSurface, !before.matchesSurface(origin) {
+            recordFieldWriting()
+            discardSensitiveState()
+            activeSurface = ContentAccessPolicy.current()
+            observeFocusedField()
+        } else {
+            activeSurface = origin
+        }
+        return activeSurface
     }
 
     /// The keystroke tap only sees keydowns, so without these the ghost text
@@ -318,11 +380,11 @@ final class Engine {
                 // hide it now; the next edit in the new app re-shows it.
                 self.accessory.hide()
                 self.recordFieldWriting()
-                self.lastAXInput = nil
                 // Track the new app's focused element via AX notifications so we
                 // notice field changes INSTANTLY, not on the next keystroke.
                 self.discardSensitiveState()
                 if let newPid { self.installFocusObserver(pid: newPid) }
+                self.activeSurface = ContentAccessPolicy.current()
                 self.observeFocusedField()
             }
         }
@@ -358,50 +420,47 @@ final class Engine {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { _ in
             MainActor.assumeIsolated {
-                guard let origin = ContentAccessPolicy.current() else { self.discardSensitiveState(); return }
+                guard let origin = self.currentSurface() else { return }
                 let hadSuggestion = self.currentSuggestion != nil
+                if !origin.isConversation { self.refreshWritingDraft(in: origin) }
+                self.watchForSend(in: origin)
                 self.dropPendingEdits()   // a click can move the caret
+                let unknownConversation = origin.isConversation && origin.conversation == nil
+                if unknownConversation {
+                    ScreenContextProvider.shared.discardHistory()
+                    self.lastPredictedRequest = nil
+                    self.clearSuggestion()
+                }
                 // Even without a ghost, a click can move text focus (e.g. web
                 // navigation) — the accessory button must follow.
-                guard hadSuggestion || self.settings.showAccessoryButton else { return }
-                let beforeElement = AccessibilityBridge.focusedElement()
-                let beforeCaret = beforeElement.flatMap { AccessibilityBridge.caretOffset(of: $0) }
-                let beforeLen = beforeElement.flatMap { AccessibilityBridge.stringValue(of: $0)?.count }
+                guard hadSuggestion || self.settings.showAccessoryButton || unknownConversation else { return }
+                let beforeCaret = AccessibilityBridge.caretOffset(of: origin.element)
+                let beforeLen = AccessibilityBridge.textLength(of: origin.element)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    guard ContentAccessPolicy.isCurrent(origin) else { self.discardSensitiveState(); return }
+                    guard let now = self.currentSurface(), origin.matchesSurface(now) else { return }
+                    if unknownConversation && !PowerMonitor.shared.shouldPauseCapture {
+                        ScreenContextProvider.shared.refreshIfStale(origin: now)
+                    }
                     // A click is exactly when text focus appears/disappears with no
                     // keystroke — re-evaluate the accessory button either way.
                     self.updateAccessoryButton()
                     // Send-button click: the field emptied without a keystroke —
                     // remember what was said (same as Return-to-send).
-                    if let beforeLen, beforeLen >= 4, self.buffer.count >= 4,
-                       let e = AccessibilityBridge.focusedElement(),
-                       let afterLen = AccessibilityBridge.stringValue(of: e)?.count, afterLen <= 1 {
-                        let bid = AccessibilityBridge.frontmostBundleId()
-                        if AppPolicyStore.policy(forBundleId: bid).laggyCaret {
-                            self.commitRecentInput(bundleId: bid)
-                        }
+                    if let beforeLen, beforeLen > 0, AccessibilityBridge.textLength(of: now.element) == 0 {
+                        self.confirmMessage(in: now)
                         // The field emptied — any displayed ghost (including a
                         // Tab-protected remainder) belongs to the SENT message.
                         // The focus/caret checks below can't catch this in
                         // Electron apps (caret offset reads nil on both sides).
                         if self.currentSuggestion != nil {
                             self.clearSuggestion()
-                            self.lastPredictedPrompt = ""
+                            self.lastPredictedRequest = nil
                         }
                     }
                     guard self.currentSuggestion != nil else { return }
-                    let afterElement = AccessibilityBridge.focusedElement()
-                    let afterCaret = afterElement.flatMap { AccessibilityBridge.caretOffset(of: $0) }
-                    let focusChanged: Bool
-                    switch (beforeElement, afterElement) {
-                    case (nil, nil): focusChanged = false
-                    case let (b?, a?): focusChanged = !CFEqual(b, a)
-                    default: focusChanged = true
-                    }
-                    if focusChanged || beforeCaret != afterCaret {
+                    if beforeCaret != AccessibilityBridge.caretOffset(of: now.element) {
                         self.clearSuggestion()
-                        self.lastPredictedPrompt = ""
+                        self.lastPredictedRequest = nil
                     }
                 }
             }
@@ -412,33 +471,24 @@ final class Engine {
     /// warm the context for the NEW field before the first keystroke lands there.
     private func installFocusObserver(pid: pid_t) {
         guard pid != 0 else { focusObserver = nil; return }
-        observedFocus = AccessibilityBridge.focusedElement()
         focusObserver = AXFocusObserver(pid: pid) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // Chromium re-announces focus on the SAME field (e.g. after a
                 // paste insert) — that isn't a focus change, and treating it as
                 // one dropped a Tab-protected remainder mid-accept.
-                let now = AccessibilityBridge.focusedElement()
-                if let now, let before = self.observedFocus, CFEqual(now, before) { return }
-                self.observedFocus = now
+                let now = ContentAccessPolicy.current()
+                if let now, self.activeSurface?.matchesSurface(now) == true { return }
                 ContentAccessPolicy.invalidate()
-                self.lockedContext = nil
-                if self.currentSuggestion != nil { self.clearSuggestion() }
-                if self.inlineCommand.isActive { self.inlineCommand.cancel() }
-                self.dropPendingEdits()
                 self.recordFieldWriting()
                 self.discardSensitiveState()
+                self.activeSurface = ContentAccessPolicy.current()
                 self.observeFocusedField()
                 self.updateAccessoryButton()
-                // Host-aware: a browser tab on a chat site gets the chat treatment.
-                let policy = AppPolicyStore.policy(
-                    forBundleId: AccessibilityBridge.frontmostBundleId(),
-                    host: AccessibilityBridge.frontmostURLHost())
-                if (self.settings.useScreenContext || policy.transcriptViaAX) && policy.includesScreenContext {
-                    ScreenContextProvider.shared.refreshIfStale()
+                if let origin = self.activeSurface {
+                    ScreenContextProvider.shared.refreshIfStale(origin: origin)
+                    self.schedulePrewarm(origin: origin)
                 }
-                self.schedulePrewarm(policy: policy)
             }
         }
     }
@@ -446,15 +496,15 @@ final class Engine {
     // MARK: - Context prewarm
 
     private var prewarmTask: Task<Void, Never>?
-    private var lastPrewarmKey: String?
+    private var lastPrewarmRequest: CompletionRequest?
 
     /// Speculatively prefill the KV cache with the CURRENT app's context sections
     /// (persona + previous writing + recent messages + clipboard + screen) shortly
     /// after a focus change, so the user's first real pause pays only the
     /// Input-tail prefill instead of the whole prompt. The 1-token result is
     /// discarded; runs only when idle and skipped in Low Power Mode.
-    private func schedulePrewarm(policy: AppPolicy) {
-        guard let origin = ContentAccessPolicy.current(), !PowerMonitor.shared.isLowPower else { return }
+    private func schedulePrewarm(origin: ContentAccessPolicy.Snapshot) {
+        guard !PowerMonitor.shared.isLowPower else { return }
         prewarmTask?.cancel()
         prewarmTask = Task { [weak self] in
             // Let the focus-change screen capture land first (throttle is 1.5s, a
@@ -463,24 +513,23 @@ final class Engine {
             guard let self, !Task.isCancelled, ContentAccessPolicy.isCurrent(origin) else { return }
             // Only when idle — never compete with a real prediction.
             guard self.currentSuggestion == nil, self.buffer.isEmpty else { return }
-            let bid = AccessibilityBridge.frontmostBundleId()
-            let policy = AppPolicyStore.policy(forBundleId: bid, host: origin.host)
+            let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
             let screenCap = policy.screenContextCap ?? AppPolicyStore.defaultContextCap
             let screenEnabled = (self.settings.useScreenContext || policy.transcriptViaAX)
                 && policy.includesScreenContext
-            let screen = screenEnabled
-                ? ScreenContextProvider.shared.contextText(for: bid, cap: screenCap) : ""
-            let key = (bid ?? "") + "|" + String(screen.hashValue)
-            guard key != self.lastPrewarmKey else { return }   // context unchanged
-            self.lastPrewarmKey = key
+            let screen = screenEnabled ? ScreenContextProvider.shared.context(for: origin, cap: screenCap) : nil
             var req = CompletionRequest(
                 beforeCursor: "Hello", afterCursor: "",
-                screenContext: screen,
+                screenContext: screen?.text ?? "",
                 clipboard: self.settings.useClipboardContext ? self.freshClipboardText() : "",
                 speculative: true, maxWords: 1, warmUpOnly: true)
-            req.screenIsConversation = policy.transcriptViaAX
+            req.screenIsConversation = screen?.source == .accessibility
+            req.windowTitle = origin.windowTitle ?? ""
+            req.recipient = origin.conversation?.recipient ?? ""
             self.applyWriterContext(&req, appName: NSWorkspace.shared.frontmostApplication?.localizedName,
                                     policy: policy)
+            guard req != self.lastPrewarmRequest else { return }
+            self.lastPrewarmRequest = req
             let start = Date()
             _ = await self.router.current.complete(req)
             Log.shared.debug("context.prewarmed", milliseconds: Int(Date().timeIntervalSince(start) * 1000))
@@ -564,11 +613,12 @@ final class Engine {
         guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return }
         alternatives.hide()
         alternativesReplaceSelection = false
-        let insertPolicy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
+        let insertPolicy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
         DispatchQueue.main.async {
             guard ContentAccessPolicy.isCurrent(origin) else { self.discardSensitiveState(); return }
             self.markEdit()
             self.dropPendingEdits()   // text changed other than by typing
+            self.noteAcceptedWriting(in: origin)
             TextInserter.insert(word, policy: insertPolicy)
         }
     }
@@ -579,17 +629,16 @@ final class Engine {
         alternatives.hide()
         overlay.hide()
         session.clear()
-        acceptedInCurrentText = true
         let toInsert = word + (settings.includeTrailingSpace ? " " : "")
-        buffer += toInsert
-        Statistics.shared.recordAccepted(wordCount: 1)
-        let insertPolicy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
-        let baselineLen = AccessibilityBridge.focusedElement()
-            .flatMap { AccessibilityBridge.textLength(of: $0) }
+        let insertPolicy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
+        let baselineLen = AccessibilityBridge.textLength(of: origin.element)
         DispatchQueue.main.async {
             guard ContentAccessPolicy.isCurrent(origin) else { self.discardSensitiveState(); return }
             self.markEdit()
             self.dropPendingEdits()   // text changed other than by typing
+            self.noteAcceptedWriting(in: origin)
+            self.buffer += TextInserter.transformed(toInsert, options: insertPolicy.insertion)
+            Statistics.shared.recordAccepted(wordCount: 1)
             TextInserter.insert(toInsert, policy: insertPolicy)
             self.hostBaselineLen = baselineLen
             self.hostExpectedLen = baselineLen.map { $0 + toInsert.utf16.count }
@@ -688,8 +737,8 @@ final class Engine {
     private func wireCallbacks() {
         monitor.shouldObserveInput = {
             MainActor.assumeIsolated {
-                guard ContentAccessPolicy.current() != nil else { self.discardSensitiveState(); return false }
-                return true
+                self.observedInputOrigin = self.currentSurface()
+                return self.observedInputOrigin != nil
             }
         }
         accessory.onClick = {
@@ -697,24 +746,30 @@ final class Engine {
         }
         // The tap holds the key until it returns: read only what must be read
         // BEFORE the app sees the key, then let it through and do the rest.
-        monitor.onEdit = { chars, isDeletion, _, timestamp in
+        monitor.onEdit = { chars, isDeletion, keyCode, timestamp in
             MainActor.assumeIsolated {
-                guard let origin = ContentAccessPolicy.current() else {
-                    self.discardSensitiveState()
-                    return
+                guard let origin = self.observedInputOrigin else { return }
+                self.observedInputOrigin = nil
+                if !chars.isEmpty || isDeletion || keyCode == 9 {   // V can paste text with no Unicode keystroke
+                    self.trackWriting(in: origin)
                 }
-                self.beforeEditDelivered()
+                self.beforeEditDelivered(in: origin)
                 self.recordKeystroke(chars: chars, isDeletion: isDeletion, at: timestamp)
                 DispatchQueue.main.async {
-                    guard ContentAccessPolicy.isCurrent(origin) else { self.discardSensitiveState(); return }
-                    self.handleEdit(chars: chars, isDeletion: isDeletion)
+                    guard ContentAccessPolicy.isCurrent(origin) else { return }
+                    self.handleEdit(chars: chars, isDeletion: isDeletion, origin: origin)
                 }
             }
         }
         monitor.handleControlKey = { keyCode, flags in
             MainActor.assumeIsolated {
                 defer { self.refreshHotKeys() }
-                return self.handleControlKey(keyCode: keyCode, flags: flags)
+                let decision = self.handleControlKey(keyCode: keyCode, flags: flags, authorized: self.observedInputOrigin)
+                switch decision {
+                case .notControl: break
+                default: self.observedInputOrigin = nil
+                }
+                return decision
             }
         }
         monitor.isHotKey = { keyCode, flags in
@@ -797,7 +852,8 @@ final class Engine {
     }
 
     /// Map a keydown against configured shortcut bindings and navigation keys.
-    private func handleControlKey(keyCode: Int64, flags: CGEventFlags) -> ControlDecision {
+    private func handleControlKey(keyCode: Int64, flags: CGEventFlags,
+                                  authorized: ContentAccessPolicy.Snapshot? = nil) -> ControlDecision {
         // Global controls must remain usable even when content access is denied.
         if settings.toggleKey.matches(keyCode: keyCode, flags: flags) {
             settings.isEnabled.toggle()
@@ -812,10 +868,8 @@ final class Engine {
             discardSensitiveState()
             return .swallow
         }
-        guard ContentAccessPolicy.current() != nil else {
-            discardSensitiveState()
-            return .passthrough
-        }
+        guard let origin = authorized ?? currentSurface() else { return .passthrough }
+        let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
         // Word-alternatives panel intercepts digits/Escape while open.
         if alternatives.isActive {
             let digitKeys: [Int64: Int] = [18: 1, 19: 2, 20: 3, 21: 4]   // 1-4 row keys
@@ -845,8 +899,7 @@ final class Engine {
             return .swallow
         }
         // Per-app override: some apps need Tab to keep its native meaning (e.g. IDEs).
-        let tabDisabled = keyCode == 48
-            && AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId()).disableTabKey
+        let tabDisabled = keyCode == 48 && policy.disableTabKey
         // ⌥+accept-key sends the REAL key through (form navigation with a ghost up).
         let optionPassthrough = flags.contains(.maskAlternate)
             && !CGEventFlags(rawValue: settings.acceptWordKey.modifiers).contains(.maskAlternate)
@@ -887,19 +940,13 @@ final class Engine {
             }
         }
         // Navigation / editing keys that invalidate a shown suggestion but pass through.
-        let navKeys: Set<Int64> = [36, 123, 124, 125, 126, 116, 121, 115, 119] // return, arrows, page/home/end
+        let navKeys: Set<Int64> = [36, 76, 123, 124, 125, 126, 116, 121, 115, 119] // enter, arrows, page/home/end
         if navKeys.contains(keyCode) {
             if inlineCommand.isActive { inlineCommand.cancel() }
-            dropPendingEdits()   // the caret moves, or the message is sent
-            lockedContext = nil   // a sent message changes the conversation
-            // Return in a chat app usually SENDS — remember what was said, so the
-            // next suggestion can continue the user's side of the conversation.
-            if keyCode == 36, !flags.contains(.maskShift) {
-                let bid = AccessibilityBridge.frontmostBundleId()
-                if AppPolicyStore.policy(forBundleId: bid).laggyCaret {
-                    commitRecentInput(bundleId: bid)
-                }
+            if origin.isConversation, keyCode == 36 || keyCode == 76, !flags.contains(.maskShift) {
+                watchForSend(in: origin)
             }
+            dropPendingEdits()   // the caret moves, or the message is sent
             clearSuggestion()
             return .passthrough
         }
@@ -918,36 +965,34 @@ final class Engine {
 
     /// In the tap, before the key reaches the app: the clock, the caret and the
     /// text length as they are BEFORE the edit.
-    private func beforeEditDelivered() {
-        let element = AccessibilityBridge.focusedElement()
-        gapBeforeLastKey = Date().timeIntervalSince(lastKeystrokeAt)
+    private func beforeEditDelivered(in origin: ContentAccessPolicy.Snapshot) {
         lastKeystrokeAt = Date()
-        caretAnchor = element.flatMap { AccessibilityBridge.caretRect(of: $0) }
-        pendingBaselineLen = element.flatMap { AccessibilityBridge.textLength(of: $0) }
+        caretAnchor = AccessibilityBridge.caretRect(of: origin.element)
+        pendingBaselineLen = AccessibilityBridge.textLength(of: origin.element)
     }
 
-    private func handleEdit(chars: String, isDeletion: Bool) {
-        guard ContentAccessPolicy.current() != nil else { discardSensitiveState(); return }
+    private func handleEdit(chars: String, isDeletion: Bool, origin: ContentAccessPolicy.Snapshot) {
         defer { refreshHotKeys() }   // an inline command may have opened or closed
+        scheduleWritingRead(in: origin)
+        let bundleId = origin.bundleId
+        let policy = AppPolicyStore.policy(forBundleId: bundleId, host: origin.host)
         // Freeze screen captures while typing (see ScreenContextProvider), and
         // capture once the typing pauses — otherwise a long message keeps the
         // context from before it started.
         ScreenContextProvider.shared.lastEditAt = lastKeystrokeAt
         pauseCapture?.cancel()
         let capture = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            let policy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId(),
-                                               host: AccessibilityBridge.frontmostURLHost())
+            guard let self, ContentAccessPolicy.isCurrent(origin) else { return }
             if (self.settings.useScreenContext || policy.transcriptViaAX) && policy.includesScreenContext
                 && !PowerMonitor.shared.shouldPauseCapture {
-                ScreenContextProvider.shared.refreshIfStale()
+                ScreenContextProvider.shared.refreshIfStale(origin: origin)
             }
         }
         pauseCapture = capture
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.1, execute: capture)
         // Track focus changes to reset the fallback buffer and enable enhanced
         // accessibility for Electron/Chromium apps (Slack, VS Code, browsers…).
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let pid = origin.pid
         if pid != lastFocusedPID {
             lastFocusedPID = pid
             buffer = ""
@@ -958,9 +1003,8 @@ final class Engine {
             // Kick off screen-memory capture right away on focus change rather than
             // waiting for the next runPrediction() cycle — otherwise the very first
             // suggestion in a freshly-focused window has no completed capture yet.
-            let policy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
             if (settings.useScreenContext || policy.transcriptViaAX) && policy.includesScreenContext {
-                ScreenContextProvider.shared.refreshIfStale()
+                ScreenContextProvider.shared.refreshIfStale(origin: origin)
             }
         }
 
@@ -989,6 +1033,7 @@ final class Engine {
         // the suggestion and shrink it in place instead of killing and regenerating
         // it — stable, instant, and zero model calls for matching keystrokes.
         if !isDeletion, currentSuggestion != nil, let remainder = session.typeThrough(chars) {
+            advanceSuggestionAnchor(by: chars)
             // Move the ghost past the typed characters right away (their width in
             // the field's font); the settled caret then confirms the position.
             if !overlay.advance(typed: chars, remainder: remainder) { overlay.hide() }
@@ -1000,8 +1045,6 @@ final class Engine {
         // keeps a running generation alive for splicing.
         clearSuggestion(keepGeneration: !isDeletion)
 
-        let bundleId = AccessibilityBridge.frontmostBundleId()
-        let policy = AppPolicyStore.policy(forBundleId: bundleId)
         guard policy.isEnabled,
               settings.isEnabled(forBundleId: bundleId) else {
             // Once per disable, not per keystroke — a silently-dead engine has
@@ -1143,8 +1186,8 @@ final class Engine {
 
     /// A fresh AX read of the text before the caret, taken at `readAt`: confirm
     /// the queued keystrokes it already shows and return the text with the rest.
-    private func reconcile(axInput: String, readAt: UInt64) -> String {
-        let caret = AccessibilityBridge.focusedElement().flatMap(AccessibilityBridge.caretOffset)
+    private func reconcile(axInput: String, readAt: UInt64, element: AXUIElement) -> String {
+        let caret = AccessibilityBridge.caretOffset(of: element)
         if let read = fieldRead {
             // Keys typed before the read may or may not be in it: find how many
             // of them (in order) turn the previous read into this one.
@@ -1271,10 +1314,17 @@ final class Engine {
         if let current = fieldObserver, CFEqual(current.element, element) { return }
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
-        fieldObserver = AXFieldObserver(pid: pid, element: element) { [weak self] in
+        fieldObserver = AXFieldObserver(pid: pid, element: element) { [weak self] notification in
             MainActor.assumeIsolated {
-                self?.pendingPlacement?()
-                self?.selectionChanged()
+                guard let self else { return }
+                if notification == kAXValueChangedNotification as String,
+                   self.pendingSend != nil || (!access.isConversation && self.writingDraft != nil),
+                   let now = ContentAccessPolicy.current(), access.matchesSurface(now) {
+                    self.confirmMessage(in: now)
+                    if !now.isConversation { self.refreshWritingDraft(in: now) }
+                }
+                self.pendingPlacement?()
+                self.selectionChanged()
             }
         }
     }
@@ -1370,18 +1420,7 @@ final class Engine {
     /// caret ("…later today?" suggested while "?" already follows → drop the "?").
     /// Longest overlap wins, capped to keep the scan cheap.
     nonisolated static func trimSuffixOverlap(_ suggestion: String, afterCursor: String) -> String {
-        let after = afterCursor.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !after.isEmpty, !suggestion.isEmpty else { return suggestion }
-        let maxLen = min(20, min(suggestion.count, after.count))
-        for len in stride(from: maxLen, through: 1, by: -1) {
-            let candidate = String(after.prefix(len))
-            guard suggestion.hasSuffix(candidate) else { continue }
-            // Short overlaps of ordinary letters ("e" == "e") are coincidence, not
-            // duplication — only trim them when they're punctuation.
-            if len < 3 && candidate.contains(where: { $0.isLetter || $0.isNumber }) { continue }
-            return String(suggestion.dropLast(len))
-        }
-        return suggestion
+        PredictionText.trimSuffixOverlap(suggestion, afterCursor: afterCursor)
     }
 
     /// Gate junk predictions: need at least a couple of meaningful characters and a
@@ -1405,14 +1444,11 @@ final class Engine {
     }
 
     private func runPrediction() {
-        guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return }
+        guard let origin = currentSurface() else { return }
         let front = NSWorkspace.shared.frontmostApplication
         let frontApp = front?.processIdentifier == origin.pid ? front?.localizedName : nil
-        let bundleId: String? = origin.bundleId
-        // Domain-specific overrides (browsers): most specific policy wins.
-        // Privacy provenance must come from the same fresh authorization.
-        let host = origin.host
-        let policy = AppPolicyStore.policy(forBundleId: bundleId, host: host)
+        let bundleId = origin.bundleId
+        let policy = AppPolicyStore.policy(forBundleId: bundleId, host: origin.host)
         guard policy.isEnabled else { return }
 
         // The user is Tabbing through a suggestion word-by-word — the remainder
@@ -1420,8 +1456,7 @@ final class Engine {
         // has emptied under the hold (message sent without a keystroke), the
         // remainder belongs to the sent text — drop it and continue normally.
         if session.isProtectingRemainder {
-            let fieldText = AccessibilityBridge.focusedElement()
-                .flatMap { AccessibilityBridge.stringValue(of: $0) } ?? ""
+            let fieldText = AccessibilityBridge.stringValue(of: origin.element) ?? ""
             if fieldText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 clearSuggestion()
             } else {
@@ -1435,57 +1470,30 @@ final class Engine {
         // On battery, "only on demand": suggestions just from the force-activate shortcut.
         if PowerMonitor.shared.onBattery, settings.batteryOnDemandOnly, !forceNextPrediction { return }
 
-        // Per-domain disable (browsers).
-        if !settings.disabledDomains.isEmpty, let host,
-           settings.disabledDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
-            Log.shared.debug("engine.predict_skipped_disabled_domain")
-            return
-        }
-
-        // Screen memory (throttled, off the typing path), unless this app opts out or
-        // we're conserving battery. Chat conversation policies use Accessibility;
-        // screenshot context still requires its separate global opt-in.
         let screenContextEnabled = (settings.useScreenContext || policy.transcriptViaAX)
             && policy.includesScreenContext
         if screenContextEnabled && !PowerMonitor.shared.shouldPauseCapture {
-            ScreenContextProvider.shared.refreshIfStale()
+            ScreenContextProvider.shared.refreshIfStale(origin: origin)
         }
-        _ = frontApp
-        // One cap for both the fetch and the prompt budget so they can't diverge.
-        // Host-aware: in browsers, only same-site entries count as current context.
         let screenCap = policy.screenContextCap ?? AppPolicyStore.defaultContextCap
-        var screenContext = screenContextEnabled
-            ? ScreenContextProvider.shared.contextText(for: bundleId, cap: screenCap, host: host) : ""
-        if screenContextEnabled {
-            let app = bundleId ?? ""
-            // A thin capture (still loading, mostly chrome) isn't worth holding
-            // on to once a fuller one exists.
-            let thin = screenContext.count >= 200 && (lockedContext?.text.count ?? 0) < screenContext.count / 2
-            if let locked = lockedContext, locked.app == app, locked.host == host,
-               gapBeforeLastKey < 2.0, !locked.text.isEmpty, !thin {
-                screenContext = locked.text   // mid-message: the context it started with
-            } else {
-                lockedContext = (app, host, screenContext)
-            }
-            // A chat's first conversation capture is on its way: wait for it
-            // (once, at most 0.3s) — a suggestion from the window title alone is
-            // a guess. The capture's arrival re-kicks prediction.
-            let waitKey = app + "|" + (host ?? "")
-            if waitedForContext?.key != waitKey { waitedForContext = (waitKey, Date()) }
-            if screenContext.isEmpty, policy.forceScreenContext, ScreenContextProvider.shared.isCapturing,
-               let started = waitedForContext?.since, Date().timeIntervalSince(started) < 0.3 {
-                if awaitingFirstContext { return }   // already waiting; the capture or timer re-kicks
-                awaitingFirstContext = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    guard let self, self.awaitingFirstContext else { return }
-                    self.awaitingFirstContext = false
-                    self.lastPredictedPrompt = ""
-                    self.schedulePrediction()
+        let screen = screenContextEnabled ? ScreenContextProvider.shared.context(for: origin, cap: screenCap) : nil
+        let screenContext = screen?.text ?? ""
+        if screenContextEnabled, screen == nil, policy.forceScreenContext, !forceNextPrediction,
+           ScreenContextProvider.shared.isCapturing {
+            if contextWaitStarted == nil { contextWaitStarted = Date() }
+            if let started = contextWaitStarted, Date().timeIntervalSince(started) < 0.3 {
+                if contextWait == nil {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, ContentAccessPolicy.isCurrent(origin) else { return }
+                        self.contextWait = nil
+                        self.schedulePrediction()
+                    }
+                    contextWait = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
                 }
                 Log.shared.debug("engine.predict_waiting_for_the_first_conversation_capture")
                 return
             }
-            awaitingFirstContext = false
         }
         expectedLimit = policy.inputContextChars ?? AppSettings.inputContextChars
         let readAt = Engine.uptimeNow()
@@ -1495,12 +1503,12 @@ final class Engine {
             screenContext: screenContext,
             inputChars: expectedLimit,
             wantsDocumentHead: policy.documentProfile)
-        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
-        let current = reconcile(axInput: ctx.input, readAt: readAt)
-        if current != ctx.input {
-            ctx.input = current
-            ctx.dedupKey += "|pending|" + current
+        guard ContentAccessPolicy.isCurrent(origin) else { return }
+        if ctx.hasAccessibleText {
+            ctx.input = reconcile(axInput: ctx.input, readAt: readAt, element: origin.element)
+            ctx.hasInput = !ctx.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        guard !ctx.hasSelection else { clearSuggestion(); return }
         // Terminals: only an AI agent's prompt gets suggestions, and only its
         // input is continued (Cotypist hides completions otherwise).
         if policy.terminalAgentOnly {
@@ -1512,14 +1520,12 @@ final class Engine {
             ctx.input = typed
             ctx.afterCursor = ""
             ctx.hasInput = !typed.isEmpty
-            ctx.dedupKey += "|agent"
         }
 
         // Google Docs renders to canvas — AX text is unavailable until the user
         // enables its accessibility mode. Tell them ONCE how to fix it.
         if !settings.didShowGoogleDocsHint,
-           let host, WebsiteRule.matches(host: host, rule: "docs.google.com"),
-           let focused = ctx.focused, AccessibilityBridge.stringValue(of: focused) == nil {
+           let host = origin.host, WebsiteRule.matches(host: host, rule: "docs.google.com"), !ctx.hasAccessibleText {
             settings.didShowGoogleDocsHint = true
             overlay.showHUD(text: "Google Docs: turn on View ▸ Show accessibility (⌘⌥Z) to get suggestions",
                             windowRect: ctx.focused.flatMap { ContextReader.windowRect(of: $0) })
@@ -1558,48 +1564,8 @@ final class Engine {
         // Code editors: only sidebar chat inputs, never the main editor.
         guard allowedByChatPanelPolicy(policy, element: ctx.focused, bundleId: bundleId) else { return }
 
-        // Per-app temporary pause (shortcut-toggled, a few minutes).
-        if let bid = bundleId, let until = pausedApps[bid] {
-            if Date() < until { return }
-            pausedApps[bid] = nil
-        }
-
-        // Never autocomplete a password field.
-        if policy.excludesSecureField, let f = ctx.focused, AccessibilityBridge.isSecureField(f) {
-            Log.shared.debug("engine.predict_skipped_secure_field_in")
-            return
-        }
-        // …or the plain-text half of a login/payment form (email, username, OTP,
-        // card number): suggestions there are noise at best.
-        if let f = ctx.focused, AccessibilityBridge.isCredentialField(f) {
-            Log.shared.debug("engine.predict_skipped_credential_field_in")
-            return
-        }
-
-        // Per-app "mid-line completions" override.
-        if !forceNextPrediction, !policy.allowsMidLine, let f = ctx.focused,
-           AccessibilityBridge.hasTextAfterCaret(of: f) {
-            Log.shared.debug("engine.predict_skipped_mid_line_disabled_for")
-            return
-        }
-
-        // Remember the field's AX text — commitRecentInput reads this when the
-        // message is sent (the keystroke buffer alone is lossy).
-        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
-        if let bid = bundleId, !ctx.input.isEmpty { lastAXInput = (bid, ctx.input, ctx.windowTitle, host) }
-
-        // Skip redundant work if nothing changed since the last prediction.
-        if ctx.dedupKey == lastPredictedPrompt { return }
-        lastPredictedPrompt = ctx.dedupKey
-
-        // A generation for an earlier prefix of this text is still running: let it
-        // finish (it's at most ~100ms away) and splice its result, rather than
-        // cancel it and start over.
-        if let running = inFlight, ctx.input != running.input, ctx.input.hasPrefix(running.input) {
-            deferredWhileInFlight = true
-            lastPredictedPrompt = ""   // the follow-up run must not be deduped
-            return
-        }
+        if !forceNextPrediction, !policy.allowsMidLine, !ctx.afterCursor.isEmpty { return }
+        if PredictionText.splitsWord(before: ctx.input, after: ctx.afterCursor) { return }
 
         let engine = router.current
         let clipboard = settings.useClipboardContext ? freshClipboardText() : ""
@@ -1609,20 +1575,42 @@ final class Engine {
             screenContext: screenContext,
             clipboard: clipboard,
             documentStart: ctx.documentStart,
-            screenIsConversation: policy.transcriptViaAX,
+            screenIsConversation: screen?.source == .accessibility,
+            screenRevision: screen?.revision,
             maxWords: (PowerMonitor.shared.onBattery && settings.batteryShorterCompletions)
                 ? AppSettings.shorterWords(for: settings.completionLength) : settings.maxWords)
         applyWriterContext(&req, appName: frontApp, policy: policy)
         req.windowTitle = ctx.windowTitle
         req.fieldPlaceholder = ctx.placeholder
-        req.learnsFromWriting = bundleId.map { learnsFromWriting($0, host: host) } ?? false
+        req.recipient = origin.conversation?.recipient ?? ""
+        req.learnsFromWriting = learnsFromWriting(in: origin)
+        req.writingScope = writingScope(for: origin)
+        if !forceNextPrediction, req == lastPredictedRequest { return }
+        // Allow type-through reuse only when everything except the typed prefix matches.
+        if let running = inFlight, req.extends(running.request) {
+            deferredWhileInFlight = true
+            return
+        }
+        lastPredictedRequest = req
         lastReq = req   // word-alternatives regeneration basis
         lastReqOrigin = origin
         Log.shared.debug("engine.predict_app")
         let startedAt = DispatchTime.now()
+        inFlightCounter += 1
+        let id = inFlightCounter
+        inFlight = (req, id)
 
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.inFlight?.id == id else { return }
+            defer {
+                if self.inFlight?.id == id {
+                    self.inFlight = nil
+                    if self.deferredWhileInFlight {
+                        self.deferredWhileInFlight = false
+                        if self.currentSuggestion == nil { self.schedulePrediction() }
+                    }
+                }
+            }
             // Completing a misspelling is never what the user wants — skip the
             // generation while the word being typed looks like a typo (opt-out via
             // Settings ▸ Text Tools). Like Cotypist, only the CURRENT word counts:
@@ -1630,42 +1618,26 @@ final class Engine {
             // also be 4+ letters, lowercase, and not the start of any word on
             // screen or earlier in the text.
             if self.settings.skipOnTypo, let (token, isPartial) = Engine.typoCheckToken(ctx.input),
-               isPartial, Engine.partialMayBeTypo(token, context: ctx.input + "\n" + screenContext),
+               isPartial, Engine.partialMayBeTypo(token, context: ctx.input, screenContext: screenContext),
                await SpellChecker.shared.isLikelyTypo(
                    word: token, isPartial: isPartial, language: self.settings.autocorrectLanguage) {
                 Log.shared.debug("engine.predict_typo_before_caret_skipped")
                 Statistics.shared.record(.gatedTypo)
                 return
             }
-            guard ContentAccessPolicy.isCurrent(origin) else { return }
+            guard self.inFlight?.id == id, ContentAccessPolicy.isCurrent(origin) else { return }
             Statistics.shared.record(.requested)
-            self.inFlightCounter += 1
-            let id = self.inFlightCounter
-            self.inFlight = (ctx.input, id)
-            defer { if self.inFlight?.id == id { self.inFlight = nil } }
-            guard ContentAccessPolicy.isCurrent(origin) else { return }
             let raw = await engine.complete(req)
-            guard ContentAccessPolicy.isCurrent(origin) else { return }
-            if self.inFlight?.id == id { self.inFlight = nil }
-            await self.handlePredictionResult(
-                raw: raw, req: req, ctxInput: ctx.input, policy: policy, origin: origin, startedAt: startedAt)
-            // Typing that waited on this generation: if the splice didn't produce
-            // a ghost, predict for what's in the field now.
-            if self.deferredWhileInFlight, self.inFlight == nil {
-                self.deferredWhileInFlight = false
-                if self.currentSuggestion == nil { self.schedulePrediction() }
-            }
+            guard self.inFlight?.id == id, ContentAccessPolicy.isCurrent(origin) else { return }
+            self.handlePredictionResult(raw: raw, req: req, origin: origin, policy: policy, startedAt: startedAt)
         }
     }
 
     /// A half-typed word worth checking against the dictionary: long enough to
     /// judge, not capitalised (names), and not the start of any word already in
     /// the context (names and jargon the dictionary doesn't know).
-    nonisolated static func partialMayBeTypo(_ partial: String, context: String) -> Bool {
-        guard partial.count >= 4, partial.first?.isLowercase == true else { return false }
-        let lower = partial.lowercased()
-        let earlier = context.lowercased().dropLast(partial.count)
-        return !earlier.split(whereSeparator: { !$0.isLetter }).contains { $0.hasPrefix(lower) }
+    nonisolated static func partialMayBeTypo(_ partial: String, context: String, screenContext: String = "") -> Bool {
+        PredictionText.partialMayBeTypo(partial, input: context, screen: screenContext)
     }
 
     /// Cotypist's minimum field size for suggestions.
@@ -1705,9 +1677,8 @@ final class Engine {
     /// Post-processing for a finished suggestion (already exact insertion text):
     /// after-cursor duplicate trim, staleness/remainder/repeat checks via the
     /// session, then presentation.
-    private func handlePredictionResult(raw: String?, req: CompletionRequest, ctxInput: String,
-                                        policy: AppPolicy, origin: ContentAccessPolicy.Snapshot, startedAt: DispatchTime) async {
-        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
+    private func handlePredictionResult(raw: String?, req: CompletionRequest, origin: ContentAccessPolicy.Snapshot,
+                                        policy: AppPolicy, startedAt: DispatchTime) {
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000
         if settings.verboseLog {
             Log.shared.debug("engine.predict_raw_model_output_pre_post_processing")
@@ -1717,42 +1688,26 @@ final class Engine {
             Log.shared.debug("prediction.no_suggestion", milliseconds: Int(clamping: elapsedMs))
             return
         }
-        var suggestion = raw
-        guard !suggestion.isEmpty else { return }
-
-        // Don't duplicate what already follows the caret ("?" suggested when a "?"
-        // is already there).
-        suggestion = Engine.trimSuffixOverlap(suggestion, afterCursor: req.afterCursor)
-        guard !suggestion.isEmpty else {
+        var suggestion = PredictionText.insertion(raw, before: req.beforeCursor, after: req.afterCursor)
+        guard !suggestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             Log.shared.debug("prediction.rejected_overlap", milliseconds: Int(clamping: elapsedMs))
             Statistics.shared.record(.rejectedSuffixOverlap)
             return
         }
 
-        // Reject a prediction that merely regenerates the text just accepted via Tab
-        // (happens when the speculative refetch still raced the insert into the AX
-        // tree — the accepted text isn't in the prefix yet, so stripEcho misses it).
-        if session.evaluate(suggestion, requestedInput: ctxInput, currentInput: ctxInput) == .repeatOfAccepted {
-            Log.shared.debug("prediction.rejected_repeat", milliseconds: Int(clamping: elapsedMs))
-            Statistics.shared.record(.rejectedRepeatAccepted)
-            return
-        }
-
-
         // The field may have changed while the model was generating (more typing,
         // deletions, Cmd+A wipe) — a result for stale input must never be shown.
         // Same guard the late-coalesced path has always had.
-        let readAt = Engine.uptimeNow()
-        var fresh = ContextReader.gather(origin: origin, fallbackBuffer: buffer, screenContext: req.screenContext,
-                                         inputChars: expectedLimit)
-        guard ContentAccessPolicy.isCurrent(origin) else { discardSensitiveState(); return }
-        fresh.input = reconcile(axInput: fresh.input, readAt: readAt)
-        if policy.terminalAgentOnly { fresh.input = TerminalPrompt.input(before: fresh.input) ?? "" }
+        guard let fresh = currentFieldText(in: origin, policy: policy) else { return }
+        guard !fresh.hasSelection, fresh.afterCursor == req.afterCursor else {
+            lastPredictedRequest = nil
+            if !fresh.hasSelection { schedulePrediction() }
+            return
+        }
         // Splice: the user typed ahead, and what they typed is the start of this
         // suggestion — show the rest of it for the text as it is now.
-        var requestedInput = ctxInput
-        if let tail = Engine.splice(suggestion, requested: ctxInput, current: fresh.input) {
-            Log.shared.debug("engine.predict_spliced")
+        var requestedInput = req.beforeCursor
+        if let tail = Engine.splice(suggestion, requested: requestedInput, current: fresh.input) {
             suggestion = tail
             requestedInput = fresh.input
         }
@@ -1781,30 +1736,51 @@ final class Engine {
         Log.shared.debug("engine.predict")
         // Wrapped (multi-line) ghost is only safe when nothing follows the caret —
         // otherwise the wrapped lines paint over the user's own text below.
-        let allowWrap = req.afterCursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let allowWrap = req.afterCursor.isEmpty
         // Placement resolves inside the settle gate: presentation waits for a
         // typing pause and reads the caret THEN (mid-burst reads are stale).
+        suggestionAnchor = SuggestionAnchor(origin: origin, before: requestedInput, after: req.afterCursor)
         presentWhenSettled(suggestion: suggestion, isNewSuggestion: true, allowWrap: allowWrap)
-        startLookahead(after: suggestion, input: requestedInput, request: req)
+        startLookahead(after: suggestion, input: requestedInput, request: req, origin: origin)
         scheduleAlternativesAfterPause(for: suggestion)
     }
 
     /// Compute the continuation of `input + suggestion` while `suggestion` is shown.
-    private func startLookahead(after suggestion: String, input: String, request: CompletionRequest) {
-        guard let origin = ContentAccessPolicy.current() else { return }
+    private func startLookahead(after suggestion: String, input: String, request: CompletionRequest,
+                                origin: ContentAccessPolicy.Snapshot) {
+        guard request.afterCursor.isEmpty else { return }
         var ahead = request
-        ahead.beforeCursor = input + suggestion
-        ahead.afterCursor = ""
+        ahead.beforeCursor = String((input + suggestion).suffix(expectedLimit))
         ahead.speculative = true
-        let entry = Lookahead(after: suggestion, input: input + suggestion, request: ahead, text: nil)
+        let entry = Lookahead(after: suggestion, input: ahead.beforeCursor, request: ahead, id: UUID(), text: nil)
         lookahead = entry
         let engine = router.current
         Task { [weak self] in
-            guard ContentAccessPolicy.isCurrent(origin) else { return }
+            guard let self, self.lookahead?.id == entry.id, self.inFlight == nil,
+                  ContentAccessPolicy.isCurrent(origin) else { return }
             let text = await engine.complete(ahead)
-            guard ContentAccessPolicy.isCurrent(origin), let self, self.lookahead?.input == entry.input, self.lookahead?.after == suggestion else { return }
+            guard self.lookahead?.id == entry.id, ContentAccessPolicy.isCurrent(origin) else { return }
             self.lookahead?.text = text ?? ""
-            if let text { Log.shared.debug("engine.lookahead_after") }
+        }
+    }
+
+    private func currentFieldText(in origin: ContentAccessPolicy.Snapshot, policy: AppPolicy) -> ContextReader.Result? {
+        let readAt = Engine.uptimeNow()
+        var field = ContextReader.gather(origin: origin, fallbackBuffer: buffer, screenContext: "", inputChars: expectedLimit)
+        guard ContentAccessPolicy.isCurrent(origin) else { return nil }
+        if field.hasAccessibleText {
+            field.input = reconcile(axInput: field.input, readAt: readAt, element: origin.element)
+        }
+        if policy.terminalAgentOnly {
+            field.input = TerminalPrompt.input(before: field.input) ?? ""
+            field.afterCursor = ""
+        }
+        return field
+    }
+
+    private func advanceSuggestionAnchor(by text: String) {
+        if let before = suggestionAnchor?.before {
+            suggestionAnchor?.before = String((before + text).suffix(expectedLimit))
         }
     }
 
@@ -1813,10 +1789,15 @@ final class Engine {
     private func present(suggestion: String, inlineCaret: CGRect?, windowRect: CGRect?,
                          policy: AppPolicy? = nil, isNewSuggestion: Bool = true,
                          allowWrap: Bool = false) {
-        guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return }
+        guard let origin = ContentAccessPolicy.current(), let anchor = suggestionAnchor,
+              anchor.origin.generation == origin.generation, anchor.origin.matchesSurface(origin),
+              (AccessibilityBridge.selectedTextRange(of: origin.element)?.length ?? 0) == 0 else {
+            clearSuggestion()
+            return
+        }
         // Re-present paths don't carry a policy — resolve the frontmost app's so
         // per-app presentation rules (bubble vs inline) always apply.
-        let policy = policy ?? AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
+        let policy = policy ?? AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
         // A remainder being Tabbed through owns the display slot (see
         // presentWhenSettled — this is the direct-call backstop).
         if isNewSuggestion, session.text == suggestion {
@@ -2135,7 +2116,7 @@ final class Engine {
     /// Accept the current inline command or LLM suggestion. Returns true if something
     /// was accepted (so the key is swallowed). `whole` = accept the entire suggestion.
     private func acceptCurrent(whole: Bool) -> Bool {
-        guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return false }
+        guard let origin = currentSurface() else { return false }
         // Inline command (emoji/macro) takes priority over LLM suggestions.
         if inlineCommand.isActive {
             if let (deleteCount, insert, typed) = inlineCommand.accept() {
@@ -2156,8 +2137,14 @@ final class Engine {
             return false
         }
 
-        guard lastReqOrigin.map(ContentAccessPolicy.isCurrent) == true else {
-            discardSensitiveState(); return false
+        guard let anchor = suggestionAnchor, anchor.origin.generation == origin.generation,
+              anchor.origin.matchesSurface(origin), currentSuggestion != nil else { return false }
+        let insertPolicy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
+        guard let field = currentFieldText(in: origin, policy: insertPolicy) else { return false }
+        guard !field.hasSelection, field.input == anchor.before, field.afterCursor == anchor.after else {
+            lastPredictedRequest = nil
+            clearSuggestion()
+            return false
         }
         let options = SuggestionSession.AcceptOptions(
             includeTrailingPunctuation: settings.includeTrailingPunctuation,
@@ -2168,12 +2155,17 @@ final class Engine {
             return false
         }
         Log.shared.debug("engine.accept")
+        let inserted = TextInserter.transformed(toInsert, options: insertPolicy.insertion)
+        advanceSuggestionAnchor(by: inserted)
 
         // Accepting the last word: the lookahead (when ready) is what comes next.
         var next: String?
+        var continuationRequest: CompletionRequest?
         if remainder.isEmpty, let ahead = lookahead, ahead.after.hasSuffix(accepted),
+           ahead.input == suggestionAnchor?.before,
            let text = ahead.text, !text.isEmpty {
             next = text
+            continuationRequest = ahead.request
             session.register(text, isNew: true)
             Statistics.shared.recordShown()
             Log.shared.debug("engine.predict")
@@ -2181,9 +2173,10 @@ final class Engine {
         let shownNext = next ?? remainder
         // Slide the rest of the ghost (or the next words) to where the inserted text
         // will end — no gap while the app catches up; the settled caret confirms it.
-        if shownNext.isEmpty || !overlay.advance(typed: toInsert, remainder: shownNext) { overlay.hide() }
-        if let next, let ahead = lookahead {
-            startLookahead(after: next, input: ahead.input, request: ahead.request)
+        if shownNext.isEmpty || !overlay.advance(typed: inserted, remainder: shownNext) { overlay.hide() }
+        if remainder.isEmpty { lookahead = nil }
+        if let next, let request = continuationRequest {
+            startLookahead(after: next, input: request.beforeCursor, request: request, origin: origin)
         }
         if session.isProtectingRemainder {
             // Tear down the prediction machinery armed by earlier real keystrokes,
@@ -2195,29 +2188,32 @@ final class Engine {
             scheduleToken += 1
             if lookahead == nil || lookahead?.text != nil { router.cancelInFlight() }
         }
-        buffer += toInsert
-        let insertPolicy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
-        acceptedInCurrentText = true
-        let wordCount = toInsert.split(whereSeparator: { $0 == " " || $0 == "\n" }).count
-        Statistics.shared.recordAccepted(wordCount: max(wordCount, toInsert.isEmpty ? 0 : 1))
-
         // Snapshot the pre-insertion field length so the speculative re-prediction
         // below can wait until the WHOLE insert has landed in the AX tree —
         // predicting on pre-insertion text regenerates the suggestion just accepted.
-        let baselineLen = AccessibilityBridge.focusedElement()
-            .flatMap { AccessibilityBridge.textLength(of: $0) }
+        let baselineLen = AccessibilityBridge.textLength(of: origin.element)
 
         // Insert on the next tick so we return from the tap callback first.
         DispatchQueue.main.async {
-            guard ContentAccessPolicy.isCurrent(origin) else { self.discardSensitiveState(); return }
+            guard ContentAccessPolicy.isCurrent(origin) else { return }
+            guard let actual = self.currentFieldText(in: origin, policy: insertPolicy) else { return }
+            guard !actual.hasSelection, !actual.hasAccessibleText
+                   || (actual.input == anchor.before && actual.afterCursor == anchor.after) else {
+                self.lastPredictedRequest = nil
+                self.clearSuggestion()
+                return
+            }
             // Synthesized keystrokes are invisible to the tap (injected marker), so
             // stamp the keystroke clock manually — the settle gate must treat the
             // insertion like typing, or the remainder ghost paints at the
             // pre-insert caret and overlaps the inserted text.
             self.markEdit()
-            self.recordKeystroke(chars: TextInserter.transformed(toInsert, options: insertPolicy.insertion),
-                                 isDeletion: false, at: Engine.uptimeNow())
+            self.noteAcceptedWriting(in: origin)
+            self.buffer += inserted
+            self.recordKeystroke(chars: inserted, isDeletion: false, at: Engine.uptimeNow())
             TextInserter.insert(toInsert, policy: insertPolicy)
+            let wordCount = inserted.split(whereSeparator: \.isWhitespace).count
+            Statistics.shared.recordAccepted(wordCount: max(wordCount, inserted.isEmpty ? 0 : 1))
             if let next {
                 // Re-anchor at the settled caret — unless more Tabs already moved on.
                 guard self.currentSuggestion == next else { return }
@@ -2231,7 +2227,7 @@ final class Engine {
                 // continuation as soon as the insert lands.
                 guard self.currentSuggestion == nil else { return }
                 self.hostBaselineLen = baselineLen
-                self.hostExpectedLen = baselineLen.map { $0 + toInsert.utf16.count }
+                self.hostExpectedLen = baselineLen.map { $0 + inserted.utf16.count }
                 self.schedulePrediction()
                 return
             }
@@ -2290,19 +2286,24 @@ final class Engine {
         pendingPlacement = nil
         inFlight = nil
         deferredWhileInFlight = false
-        lastPredictedPrompt = ""
+        lastPredictedRequest = nil
         pauseCapture?.cancel()
         prewarmTask?.cancel()
+        lastPrewarmRequest = nil
+        contextWait?.cancel()
+        contextWait = nil
+        contextWaitStarted = nil
         fieldRead = nil
         pendingKeys.removeAll()
         buffer = ""
-        lastAXInput = nil
+        activeSurface = nil
+        observedInputOrigin = nil
+        writingDraft = nil
+        writingRead?.cancel()
+        sendCheck?.cancel()
+        pendingSend = nil
         lastReq = nil
         lastReqOrigin = nil
-        lookahead = nil
-        lockedContext = nil
-        recentInputs.removeAll()
-        acceptedInCurrentText = false
         inlineCommand.cancel()
         router.current.clearRecent()
         ScreenContextProvider.shared.discardHistory()
@@ -2315,7 +2316,13 @@ final class Engine {
         if currentSuggestion != nil { Log.shared.debug("engine.suggestion_cleared") }
         debounceWork?.cancel()
         scheduleToken += 1   // invalidate any in-flight host-publish poll
-        if !keepGeneration { router.cancelInFlight() }
+        if !keepGeneration {
+            router.cancelInFlight()
+            inFlight = nil
+            deferredWhileInFlight = false
+        }
+        lookahead = nil
+        suggestionAnchor = nil
         session.clear()
         hostExpectedLen = nil
         alternatives.hide()

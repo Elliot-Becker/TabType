@@ -151,6 +151,10 @@ v2.0 worked, but next to Cotypist it felt worse: the ghost sat in the wrong plac
 ### Where it stands
 On real chat, suggestion quality is limited by how predictable people are: about a third of next words are guessable (34% on the author's writing; 59% on the seed set), finishing a half-typed word is right about half the time, and guessing the word after a space about a fifth. Screen context (27.5 → 31.0% recall) and learning from your writing (+5% characters from only 177 messages) are the levers that move it, so turning on *Learn from your writing* matters. Full numbers: [eval/README.md](eval/README.md); feature-by-feature status vs Cotypist: [docs/COMPARISON.md](docs/COMPARISON.md).
 
+Enable **Settings → Personalization → Learn from what I write** to reuse your phrasing in the current app or website. In Messages, Slack, and other supported chats, TabType can learn from messages you send when accessibility metadata identifies the conversation. Apps may expose a display name in place of a stable ID, so recipient matching depends on what each app makes available. Per-app choices in **Settings → Apps** override the global learning setting.
+
+Chat context comes from the active composer’s accessibility tree. With screen context enabled, TabType reads text near the caret in supported windows using on-device OCR. Context is refreshed as you change fields, windows, conversations, or browser pages.
+
 ## 🆚 How TabType compares
 
 | | **TabType** | **Cotypist** | **Copilot / OS predictive text** |
@@ -213,13 +217,13 @@ sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 ./Scripts/setup-signing.sh
 
 # Build + run (use CONFIG=Release for a fast, shippable build)
-CONFIG=Release ./Scripts/build.sh app && open dist/TabType.app
+CONFIG=Release ./Scripts/build.sh install && open /Applications/TabType.app
 
 # Run tests
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 ```
 
-> `swift build` compiles, but use `Scripts/build.sh` to get a signed `.app` bundle with its resources (catalog, bundled fonts).
+> The `install` command upgrades `/Applications/TabType.app` in place. Use `Scripts/build.sh app` to package a signed distribution artifact.
 >
 > Measure suggestion quality with the offline eval harness: `swift run -c release tabtype-eval --help` (see [eval/README.md](eval/README.md)).
 

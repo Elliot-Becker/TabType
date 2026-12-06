@@ -8,6 +8,8 @@ public struct PromptContext: Sendable, Equatable {
     public var windowTitle: String?
     /// The field's placeholder ("Message Priya") — often names the recipient.
     public var fieldPlaceholder: String?
+    /// A recipient verified by the focused conversation's accessibility metadata.
+    public var recipient: String?
     /// The writer's name (e.g. from the Mac account) — used as their speaker label
     /// in conversations and as "about me" context.
     public var authorName: String?
@@ -20,13 +22,14 @@ public struct PromptContext: Sendable, Equatable {
     public var clipboard: String?
 
     public init(typedText: String, appName: String? = nil, windowTitle: String? = nil,
-                fieldPlaceholder: String? = nil, authorName: String? = nil,
+                fieldPlaceholder: String? = nil, recipient: String? = nil, authorName: String? = nil,
                 customInstructions: String? = nil, screenText: String? = nil,
                 isConversation: Bool = false, clipboard: String? = nil) {
         self.typedText = typedText
         self.appName = appName
         self.windowTitle = windowTitle
         self.fieldPlaceholder = fieldPlaceholder
+        self.recipient = recipient
         self.authorName = authorName
         self.customInstructions = customInstructions
         self.screenText = screenText
@@ -210,7 +213,7 @@ public struct PromptAssembler: Sendable {
     /// field placeholder, skipping parts that repeat what's already there.
     private func situation(_ c: PromptContext) -> String? {
         var parts: [String] = []
-        for value in [c.appName, c.windowTitle, c.fieldPlaceholder] {
+        for value in [c.appName, c.windowTitle, c.fieldPlaceholder, c.recipient] {
             guard let v = value.map(strip)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty,
                   !parts.contains(where: { $0.localizedCaseInsensitiveContains(v) || v.localizedCaseInsensitiveContains($0) })
             else { continue }

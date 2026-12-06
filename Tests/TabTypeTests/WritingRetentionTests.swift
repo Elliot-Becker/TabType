@@ -1,4 +1,5 @@
 import CryptoKit
+import TabTypeKit
 import XCTest
 @testable import TabType
 
@@ -76,6 +77,80 @@ final class WritingRetentionTests: XCTestCase {
         try box.combined!.write(to: root.appendingPathComponent("writing.enc"))
         let store = WritingStore(directory: root)
         XCTAssertEqual(store.allDocuments, docs)
+    }
+
+    func testScopedWritingReloadsAndDoesNotAppearInTheLegacyPartition() throws {
+        let root = try directory()
+        let store = WritingStore(directory: root)
+        let chat = WritingScope(bundleId: "com.apple.MobileSMS", conversationID: "contact:Alex Example")
+        store.record("I can call after my appointment.", scope: chat, fieldKey: nil, kind: .message)
+        let doc = try XCTUnwrap(store.allDocuments.first)
+        XCTAssertEqual(doc.scope, WritingStore.storedScope(chat))
+        XCTAssertNotEqual(doc.scope?.conversationID, chat.conversationID)
+
+        let reloaded = WritingStore(directory: root)
+        XCTAssertEqual(reloaded.allDocuments, [doc])
+        let key = SymmetricKey(data: try Data(contentsOf: root.appendingPathComponent("history.key")))
+        let box = try AES.GCM.SealedBox(combined: Data(contentsOf: root.appendingPathComponent("writing.enc")))
+        let data = try AES.GCM.open(box, using: key)
+        struct LegacyState: Decodable { let documents: [WritingStore.Document] }
+        XCTAssertTrue(try JSONDecoder().decode(LegacyState.self, from: data).documents.isEmpty)
+    }
+
+    func testShortWritingIsRecordedOnlyForItsVerifiedConversation() throws {
+        let store = WritingStore(directory: try directory())
+        let app = "com.apple.MobileSMS"
+        store.record("I can help.", scope: WritingScope(bundleId: app, isConversation: true), fieldKey: nil, kind: .message)
+        XCTAssertTrue(store.allDocuments.isEmpty)
+        let alex = WritingScope(bundleId: app, conversationID: "alex")
+        let taylor = WritingScope(bundleId: app, conversationID: "taylor")
+        store.record("I can help.", scope: alex, fieldKey: nil, kind: .message)
+        store.record("I can help.", scope: taylor, fieldKey: nil, kind: .message)
+        store.record("I can help.", scope: alex, fieldKey: nil, kind: .message)
+        XCTAssertEqual(Set(store.allDocuments.compactMap(\.scope)), Set([alex, taylor].map(WritingStore.storedScope)))
+        XCTAssertEqual(store.documentCount, 2)
+    }
+
+    func testRepeatedWritingRemainsEvidenceAcrossSeparateSends() throws {
+        let store = WritingStore(directory: try directory())
+        let chat = WritingScope(bundleId: "com.apple.MobileSMS", conversationID: "alex")
+        let text = "I can call after my appointment."
+        store.merge([WritingStore.Document(key: "previous-send", bundleId: chat.bundleId, text: text,
+                                           updated: Date().addingTimeInterval(-60), scope: WritingStore.storedScope(chat))])
+        store.record(text, scope: chat, fieldKey: nil, kind: .message)
+        XCTAssertEqual(store.documentCount, 2)
+    }
+
+    func testExcerptsAccumulateForOneDraftWithoutDuplicatingAnObservation() throws {
+        let root = try directory()
+        let store = WritingStore(directory: root)
+        let scope = WritingScope(bundleId: "com.apple.Notes")
+        let first = "A note about the agenda for Thursday."
+        let second = "A later addition about the financial review."
+        for item in [first, second, first] {
+            store.record(item, scope: scope, fieldKey: "Agenda", kind: .excerpt)
+        }
+        XCTAssertEqual(Set(WritingStore(directory: root).texts), Set([first, second]))
+        XCTAssertEqual(store.documentCount, 2)
+    }
+
+    func testScopedSyncKeepsLegacyReadersFromFlatteningConversationHistory() throws {
+        let a = WritingStore(directory: try directory())
+        let b = WritingStore(directory: try directory())
+        let chat = WritingScope(bundleId: "com.apple.MobileSMS", conversationID: "alex")
+        a.record("This sentence stays with this conversation.", scope: chat, fieldKey: nil, kind: .message)
+        let source = SyncManager.Payload(machine: "Test Mac", written: Date(), settingsChangedAt: Date(),
+                                         settings: AppSettings.shared.syncSnapshot, writing: a.allDocuments, erasedBefore: nil)
+        let encoded = try JSONEncoder().encode(source)
+        struct LegacyPayload: Decodable { let writing: [WritingStore.Document] }
+        XCTAssertTrue(try JSONDecoder().decode(LegacyPayload.self, from: encoded).writing.isEmpty)
+
+        let payload = try JSONDecoder().decode(SyncManager.Payload.self, from: encoded)
+        b.merge(payload.allWriting, erasedBefore: payload.erasedBefore)
+        XCTAssertEqual(b.allDocuments, a.allDocuments)
+        try b.eraseAll()
+        b.merge(payload.allWriting, erasedBefore: payload.erasedBefore)
+        XCTAssertTrue(b.allDocuments.isEmpty)
     }
 
 }

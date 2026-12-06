@@ -2,15 +2,18 @@
 //
 //   tabtype-eval make-cases <corpus.jsonl> [--out cases.jsonl] [--boundary N] [--midword N] [--seed N]
 //   tabtype-eval smoke --model <file.gguf> [--text "…"]
-//   tabtype-eval run --model <file.gguf> --cases <cases.jsonl> [--backend decoder|greedy]
+//   tabtype-eval run --cases <cases.jsonl> [--backend decoder|greedy|history] [--model <file.gguf>]
 //                    [--threshold P] [--max-words N] [--extend P] [--out run.json] [--baseline run.json] [--limit N]
-//   tabtype-eval report <run.json> [--baseline run.json]
+//                    [--history corpus.jsonl] [--history-scope global|app|conversation]
+//                    [--screen-context focused|unfiltered|none]
 //                    [--template legacy|base|chatml|chatml-nothink|gemma|llama3|phi] [--author "Name"]
+//   tabtype-eval report <run.json> [--baseline run.json]
 //   tabtype-eval sweep <run.json>            (confidence-threshold tradeoff of a decoder run)
 //   tabtype-eval profiles <raw.json> --threshold 0.2 [--out directory]
 //       (replay careful/balanced/frequent on scores recorded with --extend 0)
 //   `run --style careful|balanced|frequent` uses the app's position-aware gate.
 //   tabtype-eval prompt --template <name> --cases <cases.jsonl> [--index N]   (print an assembled prompt)
+//                    [--screen-context focused|unfiltered|none]
 //   tabtype-eval catalog                     (models in the bundled catalog and how they fit this Mac)
 //   tabtype-eval download <model-id> [--dir path]
 //
@@ -47,6 +50,17 @@ func positional() -> String? {
     return nil
 }
 func url(_ path: String) -> URL { URL(fileURLWithPath: (path as NSString).expandingTildeInPath) }
+func screenContextOption() -> EvalScreenContext {
+    guard let source = EvalScreenContext(rawValue: option("--screen-context") ?? "focused") else {
+        fail("--screen-context must be focused, unfiltered, or none")
+    }
+    return source
+}
+
+func loadEvalModel() throws -> LlamaRuntime {
+    guard let model = option("--model") else { fail("decoder and greedy runs need --model <file.gguf>") }
+    return try LlamaRuntime(modelPath: model)
+}
 
 func digest(_ file: URL) throws -> String {
     let handle = try FileHandle(forReadingFrom: file)
@@ -121,35 +135,49 @@ case "smoke":
     }
 
 case "run":
-    guard let modelPath = option("--model"), let casesPath = option("--cases") else {
-        fail("run needs --model <file.gguf> --cases <cases.jsonl>")
-    }
+    guard let casesPath = option("--cases") else { fail("run needs --cases <cases.jsonl>") }
     var cases = try JSONL.read(EvalCase.self, from: url(casesPath))
     if let input = option("--limit") {
         guard let limit = Int(input), limit >= 1 else { fail("--limit must be a positive integer") }
         cases = Array(cases.prefix(limit))
     }
     guard !cases.isEmpty else { fail("case file is empty") }
-    let history = try option("--history").map { try JSONL.read(CorpusEntry.self, from: url($0)) }
-    let historyScope = option("--history-scope").flatMap(PersonalizationScope.init(rawValue:)) ?? .allApps
-    if let raw = option("--history-scope"), PersonalizationScope(rawValue: raw) == nil {
-        fail("--history-scope must be currentApp or allApps")
+    let screen = screenContextOption()
+    cases = cases.map { $0.usingScreenContext(screen) }
+    guard let historyScope = EvalHistoryScope(rawValue: option("--history-scope") ?? "allApps") else {
+        fail("--history-scope must be global, app, conversation, allApps, or currentApp")
     }
-    if let history {
-        // This mode excludes the case's source document. Reject an unrelated
-        // history file instead of silently leaking the test continuation.
-        for c in cases {
-            guard let entry = Int(c.id.split(separator: "-").first ?? ""), history.indices.contains(entry),
-                  history[entry].app == c.app, history[entry].category == c.category,
-                  history[entry].text.hasPrefix(c.prefix + c.truth) else {
-                fail("--history requires the source corpus for these cases (leave-one-document-out); mismatch at \(c.id)")
+    let historyPath = option("--history")
+    let corpus = try historyPath.map { try JSONL.read(CorpusEntry.self, from: url($0)) }
+    var historyMode = "none"
+    if let corpus {
+        let sourceRows = cases.map { Int($0.id.split(separator: "-").first ?? "") }
+        if sourceRows.contains(where: { $0 != nil }) {
+            // A generated case's numeric ID identifies the document to hold out.
+            for (c, row) in zip(cases, sourceRows) {
+                guard let row, corpus.indices.contains(row),
+                      corpus[row].app == c.app, corpus[row].category == c.category,
+                      corpus[row].conversationID == c.conversationID,
+                      corpus[row].text.hasPrefix(c.prefix + c.truth) else {
+                    fail("--history requires the original source corpus for generated cases; mismatch at \(c.id)")
+                }
             }
+            historyMode = "leave-one-out"
+        } else {
+            // Named cases use a separate training corpus. Reject exact test text.
+            for c in cases where corpus.contains(where: { $0.text.hasPrefix(c.prefix + c.truth) }) {
+                fail("--history requires a separate training corpus for named cases; found the test text for \(c.id)")
+            }
+            historyMode = "held-out"
         }
     }
-    // Validate every option before creating Metal resources: fail()/exit()
-    // with a live llama runtime can otherwise abort during process teardown.
+    let history = corpus.map { EvalHistory(documents: $0, scope: historyScope) }
+
+    // Validate options before creating Metal resources.
     let backendName = option("--backend") ?? "decoder"
-    guard ["decoder", "greedy"].contains(backendName) else { fail("unknown backend \(backendName)") }
+    guard ["decoder", "greedy", "history"].contains(backendName) else { fail("unknown backend \(backendName)") }
+    let modelPath = option("--model")
+    if backendName != "history", modelPath == nil { fail("\(backendName) requires --model <file.gguf>") }
     let appGates = arguments.contains("--app-gates")
     if appGates && backendName != "decoder" { fail("--app-gates requires the decoder backend") }
     let author = option("--author") ?? "Nilava Chowdhury"
@@ -171,17 +199,21 @@ case "run":
     let threshold = probability("--threshold", default: style == nil ? 0 : options.showThreshold)
     let hintFactor = probability("--hint-factor", default: 0.5)
     var configuration = ["casesSHA256": try digest(url(casesPath)),
-                         "modelSHA256": try digest(url(modelPath)),
                          "engineBinarySHA256": try digest(Bundle.main.executableURL ?? url(CommandLine.arguments[0])),
-                         "caseCount": String(cases.count)]
-    if let path = option("--history") { configuration["historySHA256"] = try digest(url(path)) }
-    configuration["historyScope"] = historyScope.rawValue
-    configuration["appInputGates"] = String(appGates)
-    let runtime = try LlamaRuntime(modelPath: modelPath)
+                         "caseCount": String(cases.count), "screenContext": screen.rawValue,
+                         "history": historyMode, "historyScope": historyScope.rawValue,
+                         "appInputGates": String(appGates)]
+    if let modelPath, backendName != "history" { configuration["modelSHA256"] = try digest(url(modelPath)) }
+    if let historyPath { configuration["historySHA256"] = try digest(url(historyPath)) }
+
     let backend: CompletionBackend
     switch backendName {
     case "greedy":
-        backend = GreedyContinuationBackend(runtime: runtime)
+        backend = GreedyContinuationBackend(runtime: try loadEvalModel())
+    case "history":
+        guard let history else { fail("the history backend needs --history <corpus.jsonl>") }
+        configuration["maxWords"] = String(options.maxWords)
+        backend = HistoryEvalBackend(history: history, maxWords: options.maxWords)
     case "decoder":
         configuration.merge([
             "template": templateName, "situationHeader": String(arguments.contains("--header")),
@@ -196,9 +228,9 @@ case "run":
             "beamFromBestFirstWord": String(options.beamFromBestFirstWord),
             "minFirstTokenProbability": String(options.minFirstTokenProbability),
             "maxTokensPerWord": String(options.maxTokensPerWord), "hintBonus": String(options.hintBonus),
-            "hintFactor": String(hintFactor), "history": option("--history") == nil ? "none" : "leave-one-out",
+            "hintFactor": String(hintFactor),
         ]) { _, new in new }
-        backend = DecoderBackend(runtime: runtime, options: options,
+        backend = DecoderBackend(runtime: try loadEvalModel(), options: options,
                                  threshold: threshold,
                                  template: template, templateName: templateName,
                                  authorName: author,
@@ -206,8 +238,7 @@ case "run":
                                  noisy: arguments.contains("--noise"),
                                  sections: arguments.contains("--sections"),
                                  conversations: !arguments.contains("--plain-chat"),
-                                 history: history, hintFactor: hintFactor, style: style, historyScope: historyScope,
-                                 appGates: appGates)
+                                 history: history, hintFactor: hintFactor, style: style, appGates: appGates)
     case let other:
         fail("unknown backend \(other)")
     }
@@ -261,6 +292,7 @@ case "prompt":
     let cases = try JSONL.read(EvalCase.self, from: url(casesPath))
     guard !cases.isEmpty else { fail("case file is empty") }
     let c = cases[integer("--index", default: 0, range: 0...(cases.count - 1))]
+        .usingScreenContext(screenContextOption())
     print(PromptAssembler(template: template, situationHeader: arguments.contains("--header"))
         .assemble(c.promptContext(authorName: option("--author") ?? "Nilava Chowdhury",
                                   noisy: arguments.contains("--noise"))))

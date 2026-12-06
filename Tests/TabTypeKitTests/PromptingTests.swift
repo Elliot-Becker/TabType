@@ -69,6 +69,14 @@ final class PromptAssemblerTests: XCTestCase {
         let b = assembler.assemble(c)
         XCTAssertTrue(b.hasPrefix(a), "a keystroke must only append to the prompt")
     }
+
+    func testVerifiedRecipientAddsSituationWithoutRepeatingComposerLabel() {
+        let assembler = PromptAssembler(template: .base, situationHeader: true)
+        var context = PromptContext(typedText: "I can ", appName: "Messages", recipient: "Priya")
+        XCTAssertEqual(assembler.assemble(context), "Messages — Priya\n\nI can ")
+        context.fieldPlaceholder = "Message Priya"
+        XCTAssertEqual(assembler.assemble(context), "Messages — Message Priya\n\nI can ")
+    }
 }
 
 final class TemplateDetectionTests: XCTestCase {

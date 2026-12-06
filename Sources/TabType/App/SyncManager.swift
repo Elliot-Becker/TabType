@@ -114,6 +114,23 @@ final class SyncManager: ObservableObject {
         var erasedBefore: Date? = nil
         var privacyVersion: Int? = 2
         var deletions: WritingStore.Deletions? = nil
+        /// Keep scoped writing away from older clients that apply `writing`
+        /// across conversations. They still receive the deletion watermarks.
+        var scopedWriting: [WritingStore.Document]? = nil
+
+        init(machine: String, written: Date, settingsChangedAt: Date, settings: SyncedSettings,
+             writing: [WritingStore.Document], erasedBefore: Date?, deletions: WritingStore.Deletions? = nil) {
+            self.machine = machine
+            self.written = written
+            self.settingsChangedAt = settingsChangedAt
+            self.settings = settings
+            self.writing = writing.filter { $0.scope == nil }
+            self.erasedBefore = erasedBefore
+            self.deletions = deletions
+            scopedWriting = writing.filter { $0.scope != nil }
+        }
+
+        var allWriting: [WritingStore.Document] { writing + (scopedWriting ?? []) }
     }
 
     func syncNow() {
@@ -139,7 +156,7 @@ final class SyncManager: ObservableObject {
                     continue
                 }
                 others += 1
-                WritingStore.shared.merge(payload.writing, erasedBefore: payload.erasedBefore, deletions: payload.deletions)
+                WritingStore.shared.merge(payload.allWriting, erasedBefore: payload.erasedBefore, deletions: payload.deletions)
                 // Older peers cannot broaden the new privacy choices.
                 if payload.privacyVersion == 2, payload.settingsChangedAt > settingsChangedAt {
                     applyingRemote = true

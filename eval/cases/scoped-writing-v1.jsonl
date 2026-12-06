@@ -1,0 +1,8 @@
+{"app":"Messages","category":"chat","context":"","conversationID":"sam","id":"messages-sam-boundary","kind":"boundary","prefix":"I'll send the details ","truth":"after dinner if that works for you."}
+{"app":"Messages","category":"chat","context":"","conversationID":"riley","id":"messages-riley-boundary","kind":"boundary","prefix":"I'll send the details ","truth":"when I get back from the trail."}
+{"app":"Messages","category":"chat","context":"","conversationID":"sam","id":"messages-sam-midword","kind":"midword","prefix":"I'll send the details aft","truth":"er dinner if you have a minute."}
+{"app":"Slack","category":"chat","context":"","conversationID":"sam","id":"slack-sam-boundary","kind":"boundary","prefix":"I'll send the details ","truth":"in the release thread for today's patch."}
+{"app":"Mail","category":"email","context":"","id":"mail-boundary","kind":"boundary","prefix":"I'll send the details ","truth":"with the signed agreement attached as a PDF."}
+{"app":"Notes","category":"note","context":"","id":"notes-boundary","kind":"boundary","prefix":"I'll send the details ","truth":"to the printer on Friday."}
+{"app":"Messages","category":"chat","context":"","id":"messages-no-identity-boundary","kind":"boundary","prefix":"I'll send the details ","truth":"sometime Saturday if the train is on schedule."}
+{"app":"Messages","category":"chat","context":"","conversationID":"jordan","id":"messages-new-contact-boundary","kind":"boundary","prefix":"I'll send the details ","truth":"around lunchtime when I get a break."}

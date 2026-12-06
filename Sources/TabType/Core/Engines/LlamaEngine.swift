@@ -48,11 +48,19 @@ final class LlamaEngine {
         options.maxWords = max(1, request.maxWords)
         // What the author wrote after these words before, if they opted in.
         var hintSupport = 0
-        if let hint = PersonalIndex.shared.hint(after: request.beforeCursor, bundleId: origin.bundleId,
-            scope: AppSettings.shared.personalizationScope, enabled: request.learnsFromWriting) {
+        var learnedFallback: String?
+        if let scope = request.writingScope, scope.bundleId == origin.bundleId,
+           scope.host == origin.host, scope.conversationID == origin.conversation?.key,
+           let hint = PersonalIndex.shared.hint(after: request.beforeCursor, scope: scope,
+               reuse: AppSettings.shared.personalizationScope, enabled: request.learnsFromWriting) {
             options.hint = Array(hint.text.utf8)
-            options.hintBonus = AppSettings.shared.personalization.bonus
-            hintSupport = hint.support
+            options.hintBonus = AppSettings.shared.personalization.bonus * hint.agreement
+            if hint.agreement >= 2.0 / 3.0, hint.origin == .conversation || hint.origin == .app {
+                hintSupport = hint.support
+            }
+            if AppSettings.shared.personalizationStrength != "gentle" {
+                learnedFallback = hint.reliableFallback(maxWords: options.maxWords)
+            }
         }
         let cacheKey = CompletionCache.Key(modelID: models.loadedID ?? "", options: options, prompt: text)
         let start = Date()
@@ -72,20 +80,21 @@ final class LlamaEngine {
         }
         guard epoch == privacyEpoch, ContentAccessPolicy.isCurrent(origin) else { return nil }
         if !cached { recent.insert(result, for: cacheKey) }
-        storedResult = result
-        resultOrigin = origin
+        if !request.speculative {
+            storedResult = result
+            resultOrigin = origin
+        }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
-        // Shared with the evaluator: Balanced retains the historical boundary
-        // and midword bars; the other styles trade suggestion frequency for
-        // precision. The model's first-word confidence is not a correctness rate.
-        let midWord = PredictionStyle.isMidword(request.beforeCursor)
-        // Repeated learned phrases keep the existing personalization discount.
-        let threshold = style.threshold(base: options.showThreshold, midword: midWord,
+        let threshold = style.threshold(base: options.showThreshold, midword: PredictionStyle.isMidword(request.beforeCursor),
             followsHint: result.followsHint, hintSupport: hintSupport,
             repeatedPhraseFactor: AppSettings.shared.personalization.repeatedPhraseBar)
         // Lookahead (speculative) results stay out of the statistics.
         let quiet = request.speculative
         guard result.confidence >= threshold else {
+            if let learnedFallback {
+                if !quiet { Statistics.shared.recordLatency(ms: ms) }
+                return learnedFallback
+            }
             if quiet { return nil }
             Log.shared.debug("prediction.decoded", count: result.promptTokens, milliseconds: ms)
             Statistics.shared.record(.belowConfidence)
@@ -124,12 +133,16 @@ final class LlamaEngine {
         screen = SecretSanitizer.sanitize(screen)
         let clipboard = SecretSanitizer.sanitize(request.clipboard)
         let instructions = request.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        func metadata(_ value: String) -> String? {
+            value.isEmpty ? nil : SecretSanitizer.sanitize(value)
+        }
         return PromptContext(
             typedText: Self.sanitizeEarlierLines(request.beforeCursor),
-            appName: request.appName.isEmpty ? nil : request.appName,
-            windowTitle: request.windowTitle.isEmpty ? nil : request.windowTitle,
-            fieldPlaceholder: request.fieldPlaceholder.isEmpty ? nil : request.fieldPlaceholder,
-            authorName: request.authorName.isEmpty ? nil : request.authorName,
+            appName: metadata(request.appName),
+            windowTitle: metadata(request.windowTitle),
+            fieldPlaceholder: metadata(request.fieldPlaceholder),
+            recipient: metadata(request.recipient),
+            authorName: metadata(request.authorName),
             customInstructions: instructions.isEmpty ? nil : instructions,
             screenText: screen.isEmpty ? nil : screen,
             isConversation: request.screenIsConversation,

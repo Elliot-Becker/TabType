@@ -15,11 +15,11 @@ Thanks for helping! TabType is an **alpha** open-source project and contribution
 ```sh
 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 ./Scripts/setup-signing.sh                            # one-time, stable local identity
-CONFIG=Release ./Scripts/build.sh app && open dist/TabType.app
+CONFIG=Release ./Scripts/build.sh install && open /Applications/TabType.app
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 ```
 
-`swift build` compiles, but use `Scripts/build.sh app` to get a signed `.app` with its resources. Debug builds still compile `TabTypeKit` with `-O`, because the decoder is too slow unoptimised. Use the eval harness (`tabtype-eval`, see [eval/README.md](eval/README.md)) to measure any change to prompting or decoding before and after.
+Use `Scripts/build.sh install` for local testing with the single signed app in `/Applications`. Use `Scripts/build.sh app` to package a distribution artifact. Debug builds still compile `TabTypeKit` with `-O`, because the decoder is too slow unoptimised. Use the eval harness (`tabtype-eval`, see [eval/README.md](eval/README.md)) to measure changes to prompting or decoding.
 
 ## Where things live
 

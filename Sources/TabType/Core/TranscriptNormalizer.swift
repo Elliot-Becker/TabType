@@ -3,10 +3,6 @@ import Foundation
 /// Strips the chat-UI noise that makes transcript captures jitter between
 /// otherwise-identical snapshots — standalone timestamps, edit markers,
 /// message counts, presence/typing lines. Inline message content stays intact.
-/// Two goals:
-/// (1) the stored snapshot stays byte-identical between real messages, so the
-/// prompt's `<on_screen>` block stops invalidating the KV cache on every
-/// capture; (2) the model sees conversation, not UI chrome.
 enum TranscriptNormalizer {
 
     /// Lines that are pure UI noise — dropped entirely.
@@ -14,9 +10,9 @@ enum TranscriptNormalizer {
         let patterns = [
             #"^\s*\d{1,2}:\d{2}(\s?[AP]M)?\s*$"#,                       // bare clock time
             #"^\s*(Today|Yesterday)( at \d{1,2}:\d{2}(\s?[AP]M)?)?\s*$"#,
-            #"^\s*(a few seconds|a minute|\d+\s?(second|minute|hour|day|week)s?)\s+ago\s*$"#,
             #"^\s*\(edited\)\s*$"#,
-            #"^\s*\d+\s*(new )?(message|reply|repl(y|ies))s?\s*$"#,     // "3 new messages"
+            #"^\s*(just now|(a few seconds|an? (minute|hour|day)|\d+\s*(second|minute|hour|day|week)s?)\s+ago)\s*$"#,
+            #"^\s*\d+\s*(new )?(messages?|reply|replies|reactions?)\s*$"#,
             #"^\s*.{0,40}\bis typing(…|\.{3})?\s*$"#,                   // "X is typing…"
             #"^\s*(Active now|Online|Away|last seen .{0,30})\s*$"#,     // presence
             #"^\s*(Seen|Delivered|Read)( by .{0,40})?\s*$"#,            // receipts
@@ -33,9 +29,7 @@ enum TranscriptNormalizer {
             // those can be the exact facts the completion must use.
             let labelled = line.range(of: #"^\s*[^:\n]{1,32}: \S"#, options: .regularExpression) != nil
             if !labelled, noiseLine.firstMatch(in: line, range: range) != nil { return nil }
-            let cleaned = line.replacingOccurrences(of: #"\s{2,}"#, with: " ",
-                                                   options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces)
+            let cleaned = line.trimmingCharacters(in: .whitespaces)
             return cleaned.isEmpty ? nil : cleaned
         }
         return lines.joined(separator: "\n")

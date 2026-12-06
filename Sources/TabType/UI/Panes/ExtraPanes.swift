@@ -264,13 +264,13 @@ struct PersonalizationPane: View {
             SyncSection()
             Section("Learn from your writing") {
                 Toggle("Learn from what I write", isOn: $settings.collectTypingHistory)
-                Text("TabType can retain your writing to reuse familiar words and phrases. It attempts to remove recognizable secrets, but cannot detect every sensitive detail. Writing is encrypted on this Mac; optional sync sends an encrypted copy through iCloud Drive. In Apps, turning learning off stops both collection and reuse in that app; it does not erase past writing.")
+                Text("TabType learns familiar phrasing from your writing. In supported messaging apps, it learns from sent messages when it can identify the conversation. Writing is encrypted on this Mac. Optional sync sends an encrypted copy through iCloud Drive. TabType tries to remove recognizable secrets, and sensitive details can remain.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Reuse learned phrases from", selection: $settings.personalizationScope) {
-                    Text("This app only").tag(PersonalizationScope.currentApp)
+                    Text("This app or website").tag(PersonalizationScope.currentApp)
                     Text("All apps").tag(PersonalizationScope.allApps)
                 }
-                Text("This app only keeps writing styles separate between apps. Excluded websites are kept out of learning and reuse. There is no separate memory for each contact. Turning learning off globally stops it in every app. Update TabType on every Mac to use these controls consistently.")
+                Text("All apps lets TabType reuse eligible general writing across apps. Learned messages stay with their conversation in either mode. Turning learning off stops collection and reuse, and you can erase earlier writing in Writing privacy.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Personalization strength", selection: $settings.personalizationStrength) {
                     Text("Gentle").tag("gentle")
@@ -281,7 +281,7 @@ struct PersonalizationPane: View {
                 Text("How strongly your own past phrasing steers suggestions.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Record text even when you accept no suggestion", isOn: $settings.recordWithoutAccepts)
-                Text("Off: TabType only learns from messages where you used at least one suggestion.")
+                Text("With this off, TabType learns only from drafts or messages where you accepted a suggestion.")
                     .font(.caption).foregroundStyle(.secondary)
                 LearnedWritingRow()
             }

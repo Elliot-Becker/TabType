@@ -1,6 +1,7 @@
 #!/bin/bash
 # TabType build helper.
 #   ./Scripts/build.sh eval     — build the tabtype-eval quality harness (release)
+#   ./Scripts/build.sh install  — build and replace /Applications/TabType.app
 #   ./Scripts/build.sh app      — build TabType and bundle TabType.app into dist/
 #
 # The app is built with xcodebuild (asset catalog); tabtype-eval needs only
@@ -14,6 +15,136 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 CONFIG="${CONFIG:-Debug}"
 DERIVED="$ROOT/.build-xcode"
 PRODUCTS="$DERIVED/Build/Products/$CONFIG"
+INSTALL_APP=/Applications/TabType.app
+BUNDLE_ID=app.tabtype.TabType
+STAGING=
+INSTALL_STAGE=
+PREVIOUS_APP=
+INSTALL_REQUIREMENT=
+ORIGINAL_FILE_ID=
+RESTART_APP=
+REPLACEMENT_MOVED=0
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+bundle_id() { plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist"; }
+
+mac_install_action() {
+    xcrun swift - "$@" <<'SWIFT'
+import AppKit
+import Foundation
+
+let path = CommandLine.arguments[2]
+if CommandLine.arguments[1] == "trash" {
+    try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+} else {
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: "app.tabtype.TabType").filter {
+        $0.bundleURL?.standardizedFileURL.path == path && !$0.isTerminated
+    }
+    for app in running {
+        guard app.terminate() else { exit(1) }
+    }
+    let deadline = Date().addingTimeInterval(8)
+    while running.contains(where: { !$0.isTerminated }) && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    }
+    guard !running.contains(where: { !$0.isTerminated }) else { exit(1) }
+    if !running.isEmpty { print("restart") }
+}
+SWIFT
+}
+
+cleanup() {
+    local status=$?
+    local restored=1
+    if [[ "$status" != 0 && -n "$INSTALL_STAGE" ]]; then
+        if [[ "$REPLACEMENT_MOVED" == 1 ]]; then
+            mv "$INSTALL_APP" "$INSTALL_STAGE/Failed.app" || restored=0
+        fi
+        if [[ -d "$PREVIOUS_APP" ]]; then
+            if [[ "$restored" == 1 && ! -e "$INSTALL_APP" && ! -L "$INSTALL_APP" ]] &&
+                mv "$PREVIOUS_APP" "$INSTALL_APP"; then
+                echo "Restored $INSTALL_APP." >&2
+            else
+                restored=0
+                echo "Restore could not complete. The previous app is at $PREVIOUS_APP." >&2
+            fi
+        elif [[ "$restored" == 0 ]]; then
+            echo "Could not remove the failed replacement at $INSTALL_APP." >&2
+        fi
+    fi
+    if [[ -n "$INSTALL_STAGE" && "$restored" == 1 ]]; then rm -rf "$INSTALL_STAGE" || true; fi
+    if [[ -n "$STAGING" ]]; then rm -rf "$STAGING" || true; fi
+    if [[ "$RESTART_APP" == restart && "$restored" == 1 && -d "$INSTALL_APP" ]]; then
+        open "$INSTALL_APP" || echo "Open $INSTALL_APP to relaunch TabType." >&2
+    fi
+    return "$status"
+}
+
+prepare_install() {
+    local install_stage="${INSTALL_APP%/*}/.tabtype-install"
+    mkdir "$install_stage" || fail "Cannot reserve $install_stage. Check for an active install or a preserved backup there."
+    INSTALL_STAGE="$install_stage"
+    PREVIOUS_APP="$INSTALL_STAGE/Previous.app"
+
+    if [[ ! -e "$INSTALL_APP" && ! -L "$INSTALL_APP" ]]; then return; fi
+    [[ -d "$INSTALL_APP" && ! -L "$INSTALL_APP" && "$(bundle_id "$INSTALL_APP")" == "$BUNDLE_ID" ]] ||
+        fail "Expected a TabType app bundle at $INSTALL_APP."
+    ORIGINAL_FILE_ID="$(stat -f '%d:%i' "$INSTALL_APP")"
+
+    local signature leaf_hash
+    if ! signature="$(LC_ALL=C codesign --display --verbose=4 "$INSTALL_APP" 2>&1)"; then
+        [[ "$signature" == *"code object is not signed at all"* ]] || fail "Could not read the installed app signature."
+        return
+    fi
+    grep -Fxq "Identifier=$BUNDLE_ID" <<< "$signature" || fail "The installed app signature identifies a different application."
+    # An ad-hoc signature is tied to its build hash, so only a stable signer has a reusable requirement.
+    if grep -Fxq 'Signature=adhoc' <<< "$signature"; then return; fi
+    INSTALL_REQUIREMENT="$(codesign --display -r- "$INSTALL_APP" 2>&1 | sed -n 's/^designated => //p')"
+    [[ -n "$INSTALL_REQUIREMENT" ]] || fail "Could not read the installed app's designated requirement."
+    [[ "$IDENTITY" != - ]] || fail "Use a stable signing identity to upgrade the installed TabType."
+
+    if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+        codesign --display --extract-certificates="$STAGING/installed-cert" "$INSTALL_APP" 2>/dev/null ||
+            fail "Could not extract the installed signing certificate. Set SIGN_IDENTITY to a matching Keychain identity."
+        [[ -f "$STAGING/installed-cert0" ]] || fail "No installed signing certificate found. Set SIGN_IDENTITY to a matching Keychain identity."
+        leaf_hash="$(shasum -a 1 "$STAGING/installed-cert0" | awk '{print toupper($1)}')"
+        IDENTITY="$leaf_hash"
+    fi
+}
+
+verify_install_bundle() {
+    local bundle=$1
+    [[ "$(bundle_id "$bundle")" == "$BUNDLE_ID" ]] || fail "The replacement bundle has an unexpected identifier."
+    codesign --verify --deep --strict "$bundle"
+    if [[ -n "$INSTALL_REQUIREMENT" ]]; then
+        codesign --verify --strict -R="$INSTALL_REQUIREMENT" "$bundle" ||
+            fail "The replacement does not satisfy the installed TabType signing requirement."
+    fi
+}
+
+install_bundle() {
+    local replacement="$INSTALL_STAGE/TabType.app"
+    ditto "$APP" "$replacement"
+    verify_install_bundle "$replacement"
+
+    if [[ -n "$ORIGINAL_FILE_ID" ]]; then
+        [[ ! -L "$INSTALL_APP" && "$(stat -f '%d:%i' "$INSTALL_APP")" == "$ORIGINAL_FILE_ID" ]] ||
+            fail "$INSTALL_APP changed during the build."
+        RESTART_APP="$(mac_install_action quit "$INSTALL_APP")" || fail "Close TabType to complete the upgrade."
+        mv "$INSTALL_APP" "$PREVIOUS_APP"
+    else
+        [[ ! -e "$INSTALL_APP" && ! -L "$INSTALL_APP" ]] || fail "$INSTALL_APP appeared during the build."
+    fi
+    mv "$replacement" "$INSTALL_APP"
+    REPLACEMENT_MOVED=1
+    verify_install_bundle "$INSTALL_APP"
+    if [[ -d "$PREVIOUS_APP" ]]; then
+        mac_install_action trash "$PREVIOUS_APP" || fail "Could not move the previous TabType to Trash."
+    fi
+    echo "Installed: $INSTALL_APP"
+    echo "Open: $INSTALL_APP"
+}
 
 build_scheme() {
     xcrun xcodebuild -scheme TabType -configuration "$CONFIG" \
@@ -32,13 +163,25 @@ eval)
     swift build -c release --product tabtype-eval
     echo "Built: $ROOT/.build/release/tabtype-eval"
     ;;
-app)
-    build_scheme
-
+app|install)
     # Assemble and sign outside Finder-managed project folders. Their metadata
     # can be recreated while signing even after an explicit cleanup.
     STAGING="$(mktemp -d "${TMPDIR:-/tmp}/tabtype-build.XXXXXX")"
-    trap 'rm -rf "$STAGING"' EXIT
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    IDENTITY="${SIGN_IDENTITY:-TabType Dev}"
+    if [[ "$cmd" == install ]]; then prepare_install; fi
+    SIGNING_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    STABLE_SIGNING=0
+    if [[ "$IDENTITY" != - ]] && grep -Fq -- "$IDENTITY" <<< "$SIGNING_IDENTITIES"; then
+        STABLE_SIGNING=1
+    elif [[ "${TABTYPE_REQUIRE_STABLE_SIGNING:-0}" == 1 || -n "$INSTALL_REQUIREMENT" ||
+           ( "$cmd" == install && -n "${SIGN_IDENTITY:-}" && "$IDENTITY" != - ) ]]; then
+        fail "Signing identity \"$IDENTITY\" is unavailable. Use an available SIGN_IDENTITY that matches the installed app."
+    fi
+
+    build_scheme
     APP="$STAGING/TabType.app"
     echo "Bundling $APP …"
     mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -53,6 +196,8 @@ app)
     if [ -n "$LLAMA_FW" ]; then
         cp -R "$LLAMA_FW" "$APP/Contents/Frameworks/"
         install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/TabType" 2>/dev/null || true
+    elif [[ "$cmd" == install ]]; then
+        fail "llama.framework not found in build products."
     else
         echo "WARNING: llama.framework not found in build products — the app will not launch." >&2
     fi
@@ -94,27 +239,26 @@ app)
     # Code signature. Prefer the stable self-signed "TabType Dev" identity (set up via
     # Scripts/setup-signing.sh) so macOS keeps Accessibility/Screen Recording grants
     # across rebuilds; fall back to ad-hoc if it isn't installed.
-    IDENTITY="${SIGN_IDENTITY:-TabType Dev}"
-    if [[ "$IDENTITY" != "-" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -q "$IDENTITY"; then
+    if [[ "$STABLE_SIGNING" == 1 ]]; then
         echo "Signing with \"$IDENTITY\" (stable — permissions persist)."
         codesign --force --deep --sign "$IDENTITY" \
             --options runtime --timestamp \
-            --identifier app.tabtype.TabType \
+            --identifier "$BUNDLE_ID" \
             --entitlements "$ROOT/Resources/TabType.entitlements" \
             "$APP"
     else
-        if [[ "${TABTYPE_REQUIRE_STABLE_SIGNING:-0}" == "1" ]]; then
-            echo "A stable signing identity is required for this build. No ad-hoc fallback was used." >&2
-            exit 1
-        fi
         echo "Signing ad-hoc (run Scripts/setup-signing.sh to persist permissions)."
         codesign --force --deep --sign - \
-            --identifier app.tabtype.TabType \
+            --identifier "$BUNDLE_ID" \
             --entitlements "$ROOT/Resources/TabType.entitlements" \
             "$APP" 2>/dev/null || codesign --force --deep --sign - "$APP"
     fi
 
     codesign --verify --deep --strict "$APP"
+    if [[ "$cmd" == install ]]; then
+        install_bundle
+        exit 0
+    fi
     mkdir -p "$ROOT/dist"
     # Keep a transport artifact whose signature cannot acquire Finder attributes.
     ditto -c -k --sequesterRsrc --keepParent "$APP" "$ROOT/dist/TabType.zip"
@@ -132,7 +276,7 @@ app)
     echo "Run:  open \"$APP\"   (or: \"$APP/Contents/MacOS/TabType\" to see logs)"
     ;;
 *)
-    echo "usage: $0 {eval|app}" >&2
+    echo "usage: $0 {eval|install|app}" >&2
     exit 1
     ;;
 esac
