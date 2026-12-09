@@ -96,7 +96,7 @@ final class DecoderBackend: CompletionBackend {
          template: ModelTemplate?, templateName: String, authorName: String?, situationHeader: Bool = false,
          noisy: Bool = false, sections: Bool = false, conversations: Bool = true,
          history: EvalHistory? = nil, hintFactor: Double = 0.5, style: PredictionStyle? = nil,
-         appGates: Bool = false) {
+         appGates: Bool = false, screenSelection: ScreenSelection = .newest) {
         self.noisy = noisy
         self.conversations = conversations
         self.history = history
@@ -108,7 +108,8 @@ final class DecoderBackend: CompletionBackend {
         self.style = style
         let counter: @Sendable (String) -> Int = { [runtime] in runtime.tokenize($0, addSpecial: false, parseSpecial: false).count }
         self.assembler = template.map { PromptAssembler(template: $0, situationHeader: situationHeader,
-                                                        sections: sections, tokenCount: sections ? counter : nil) }
+                                                        sections: sections, screenSelection: screenSelection,
+                                                        tokenCount: sections ? counter : nil) }
         self.authorName = authorName
         let historyLabel = history.map { $0.scope.usesScopedRanking ? "+history-\($0.scope.rawValue)" : "+history" } ?? ""
         name = "llama-decoder/\(templateName)" + historyLabel

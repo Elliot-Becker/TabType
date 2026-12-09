@@ -73,13 +73,17 @@ public struct PromptAssembler: Sendable {
     /// Off by default: with our own delimiters it measured worse on seed-v1
     /// (recall 58.3 → 55.7%); kept for experiments (`tabtype-eval --sections`).
     public var sections: Bool
+    /// How over-budget screen text is cut (base document and chat layouts).
+    public var screenSelection: ScreenSelection
     /// Tokens in a string (the model's tokenizer); nil estimates from UTF-8 bytes.
     public var tokenCount: (@Sendable (String) -> Int)?
 
     public init(template: ModelTemplate, budgets: PromptBudgets = PromptBudgets(),
                 situationHeader: Bool = false, sections: Bool = false,
+                screenSelection: ScreenSelection = .newest,
                 tokenCount: (@Sendable (String) -> Int)? = nil) {
         self.template = template
+        self.screenSelection = screenSelection
         self.budgets = budgets
         self.situationHeader = situationHeader
         self.sections = sections
@@ -243,9 +247,15 @@ public struct PromptAssembler: Sendable {
         guard var text = c.screenText.map(strip)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return nil }
         if text.count > budgets.screenText {
-            // Keep the newest lines.
-            text = String(text.suffix(budgets.screenText))
-            if let newline = text.firstIndex(of: "\n") { text = String(text[text.index(after: newline)...]) }
+            switch screenSelection {
+            case .newest:
+                // Keep the newest lines.
+                text = ScreenContextSelector.newest(text, budget: budgets.screenText)
+            case .relevant:
+                let extra = [c.recipient, c.fieldPlaceholder, c.windowTitle].compactMap { $0 }
+                text = ScreenContextSelector.select(text, budget: budgets.screenText,
+                                                    typedText: strip(c.typedText), extraQuery: extra)
+            }
         }
         return text.isEmpty ? nil : text
     }

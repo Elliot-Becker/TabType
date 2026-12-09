@@ -5,7 +5,7 @@
 //   tabtype-eval run --cases <cases.jsonl> [--backend decoder|greedy|history] [--model <file.gguf>]
 //                    [--threshold P] [--max-words N] [--extend P] [--out run.json] [--baseline run.json] [--limit N]
 //                    [--history corpus.jsonl] [--history-scope global|app|conversation]
-//                    [--screen-context focused|unfiltered|none]
+//                    [--screen-context focused|unfiltered|none] [--screen-select newest|relevant]
 //                    [--template legacy|base|chatml|chatml-nothink|gemma|llama3|phi] [--author "Name"]
 //   tabtype-eval report <run.json> [--baseline run.json]
 //   tabtype-eval sweep <run.json>            (confidence-threshold tradeoff of a decoder run)
@@ -50,6 +50,13 @@ func positional() -> String? {
     return nil
 }
 func url(_ path: String) -> URL { URL(fileURLWithPath: (path as NSString).expandingTildeInPath) }
+func screenSelectionOption() -> ScreenSelection {
+    guard let selection = ScreenSelection(rawValue: option("--screen-select") ?? "newest") else {
+        fail("--screen-select must be newest or relevant")
+    }
+    return selection
+}
+
 func screenContextOption() -> EvalScreenContext {
     guard let source = EvalScreenContext(rawValue: option("--screen-context") ?? "focused") else {
         fail("--screen-context must be focused, unfiltered, or none")
@@ -229,6 +236,7 @@ case "run":
             "minFirstTokenProbability": String(options.minFirstTokenProbability),
             "maxTokensPerWord": String(options.maxTokensPerWord), "hintBonus": String(options.hintBonus),
             "hintFactor": String(hintFactor),
+            "screenSelection": screenSelectionOption().rawValue,
         ]) { _, new in new }
         backend = DecoderBackend(runtime: try loadEvalModel(), options: options,
                                  threshold: threshold,
@@ -238,7 +246,8 @@ case "run":
                                  noisy: arguments.contains("--noise"),
                                  sections: arguments.contains("--sections"),
                                  conversations: !arguments.contains("--plain-chat"),
-                                 history: history, hintFactor: hintFactor, style: style, appGates: appGates)
+                                 history: history, hintFactor: hintFactor, style: style, appGates: appGates,
+                                 screenSelection: screenSelectionOption())
     case let other:
         fail("unknown backend \(other)")
     }
@@ -293,7 +302,8 @@ case "prompt":
     guard !cases.isEmpty else { fail("case file is empty") }
     let c = cases[integer("--index", default: 0, range: 0...(cases.count - 1))]
         .usingScreenContext(screenContextOption())
-    print(PromptAssembler(template: template, situationHeader: arguments.contains("--header"))
+    print(PromptAssembler(template: template, situationHeader: arguments.contains("--header"),
+                          screenSelection: screenSelectionOption())
         .assemble(c.promptContext(authorName: option("--author") ?? "Nilava Chowdhury",
                                   noisy: arguments.contains("--noise"))))
 
