@@ -28,8 +28,11 @@ public enum ScreenContextSelector {
         return cut
     }
 
-    public static func select(_ text: String, budget: Int, typedText: String, extraQuery: [String] = []) -> String {
-        let control = newest(text, budget: budget)
+    /// - fallback: the newest-only cut to return when no older line is relevant
+    ///   (defaults to `newest`; the app passes its own line-based cut).
+    public static func select(_ text: String, budget: Int, typedText: String, extraQuery: [String] = [],
+                              fallback: ((String, Int) -> String)? = nil) -> String {
+        let control = fallback?(text, budget) ?? newest(text, budget: budget)
         guard text.count > budget else { return control }
         let lines = text.components(separatedBy: "\n")
         // Lines the newest-only cut already keeps (it always ends with whole lines).

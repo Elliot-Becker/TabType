@@ -93,7 +93,8 @@ final class ScreenContextProvider: ObservableObject {
         captureTask?.cancel()
 
         let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
-        let budget = policy.screenContextCap ?? AppPolicyStore.defaultContextCap
+        let budget = AppPolicyStore.captureBudget(cap: policy.screenContextCap ?? AppPolicyStore.defaultContextCap,
+                                                  userLimited: policy.userLimitedContext)
         let fieldFrame = AccessibilityBridge.elementFrame(of: origin.element)
         let caret = source == .ocr ? AccessibilityBridge.caretRect(of: origin.element) : nil
         let draft = source == .ocr
@@ -157,14 +158,26 @@ final class ScreenContextProvider: ObservableObject {
         onFreshContext?(origin.bundleId)
     }
 
-    func context(for origin: ContentAccessPolicy.Snapshot, cap: Int) -> Context? {
+    /// The remembered context cut to `cap` characters. With `typed`, older lines
+    /// that share words with the typed text may replace some of the newest ones.
+    func context(for origin: ContentAccessPolicy.Snapshot, cap: Int, typed: String? = nil,
+                 extraQuery: [String] = []) -> Context? {
         guard cap > 0, let cached, Date().timeIntervalSince(cached.observedAt) < maxAge,
               sameScope(cached.origin, origin), Self.allowedSource(for: origin) == cached.context.source,
               cached.context.source != .ocr || hasPermission(),
               ContentAccessPolicy.isCurrent(origin) else { return nil }
-        let text = OCRCleaner.recentLines(cached.context.text, cap: cap)
+        let text = Self.cut(cached.context.text, cap: cap, typed: typed, extraQuery: extraQuery)
         guard !text.isEmpty else { return nil }
         return Context(text: text, source: cached.context.source, revision: cached.context.revision)
+    }
+
+    /// Newest whole lines within `cap`, or — given the typed text — the relevance
+    /// selection, which falls back to exactly the newest-lines cut.
+    nonisolated static func cut(_ text: String, cap: Int, typed: String?, extraQuery: [String] = []) -> String {
+        guard cap > 0 else { return "" }
+        guard let typed, text.count > cap else { return OCRCleaner.recentLines(text, cap: cap) }
+        return ScreenContextSelector.select(text, budget: cap, typedText: typed, extraQuery: extraQuery,
+                                            fallback: { OCRCleaner.recentLines($0, cap: $1) })
     }
 
     /// Ignore unread and editing badges when comparing window titles.

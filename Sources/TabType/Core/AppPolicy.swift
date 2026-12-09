@@ -52,6 +52,9 @@ struct AppPolicy {
     /// Overrides the default screen-context character budget for this app (nil = use
     /// the global default). Chat apps get a larger budget so more transcript survives.
     var screenContextCap: Int?
+    /// The user picked the small context size for this app: capture reads no more
+    /// than the budget, so nothing beyond it is ever held in screen memory.
+    var userLimitedContext: Bool = false
     var insertionStrategy: InsertionStrategy = .auto
     var insertion = InsertionOptions()
     /// Grey ghost text instead of the app's own text colour.
@@ -273,6 +276,16 @@ enum AppPolicyStore {
     nonisolated static let chatContextCap = 1400
     /// Default screen-context budget for everything else.
     nonisolated static let defaultContextCap = 700
+    /// Most characters a capture keeps in screen memory. The prompt still gets at
+    /// most the app's context budget; the extra lets relevant older lines be chosen.
+    nonisolated static let captureLookaheadLimit = 3000
+
+    /// Characters a capture keeps: three times the prompt budget up to
+    /// `captureLookaheadLimit`, or exactly the budget when the user limited it.
+    nonisolated static func captureBudget(cap: Int, userLimited: Bool) -> Int {
+        guard cap > 0 else { return 0 }
+        return userLimited ? cap : max(cap, min(captureLookaheadLimit, cap * 3))
+    }
 
     /// Web chat services: a browser tab on one of these hosts gets the full chat
     /// treatment (AX transcript + always-on context) — the DOM exposes messages
@@ -385,7 +398,7 @@ enum AppPolicyStore {
             if read, policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
         }
         switch o.contextSize {
-        case "small": policy.screenContextCap = 300
+        case "small": policy.screenContextCap = 300; policy.userLimitedContext = true
         case "large": policy.screenContextCap = chatContextCap
         default: break
         }

@@ -1476,8 +1476,8 @@ final class Engine {
             ScreenContextProvider.shared.refreshIfStale(origin: origin)
         }
         let screenCap = policy.screenContextCap ?? AppPolicyStore.defaultContextCap
-        let screen = screenContextEnabled ? ScreenContextProvider.shared.context(for: origin, cap: screenCap) : nil
-        let screenContext = screen?.text ?? ""
+        var screen = screenContextEnabled ? ScreenContextProvider.shared.context(for: origin, cap: screenCap) : nil
+        var screenContext = screen?.text ?? ""
         if screenContextEnabled, screen == nil, policy.forceScreenContext, !forceNextPrediction,
            ScreenContextProvider.shared.isCapturing {
             if contextWaitStarted == nil { contextWaitStarted = Date() }
@@ -1520,6 +1520,17 @@ final class Engine {
             ctx.input = typed
             ctx.afterCursor = ""
             ctx.hasInput = !typed.isEmpty
+        }
+
+        // Now that the typed text is known, older screen lines that share its words
+        // may replace some of the newest ones (same character budget).
+        if screen != nil,
+           let relevant = ScreenContextProvider.shared.context(
+               for: origin, cap: screenCap, typed: ctx.input,
+               extraQuery: [origin.conversation?.recipient, ctx.windowTitle, ctx.placeholder]
+                   .compactMap { $0 }.filter { !$0.isEmpty }) {
+            screen = relevant
+            screenContext = relevant.text
         }
 
         // Google Docs renders to canvas — AX text is unavailable until the user
