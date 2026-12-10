@@ -158,6 +158,10 @@ if [[ -n "${TABTYPE_FORK_BUILD:-}" && ! "$TABTYPE_FORK_BUILD" =~ ^[A-Za-z0-9._-]
     echo "TABTYPE_FORK_BUILD must contain only letters, digits, dots, underscores or hyphens." >&2
     exit 1
 fi
+if [[ -n "${TABTYPE_UPDATE_REPO:-}" && ! "$TABTYPE_UPDATE_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]]; then
+    echo "TABTYPE_UPDATE_REPO must be a GitHub owner/name, e.g. Elliot-Becker/TabType." >&2
+    exit 1
+fi
 case "$cmd" in
 eval)
     swift build -c release --product tabtype-eval
@@ -219,6 +223,11 @@ app|install)
         fi
         /usr/libexec/PlistBuddy -c "Add :TabTypeForkBuild string $TABTYPE_FORK_BUILD" "$APP/Contents/Info.plist"
         /usr/libexec/PlistBuddy -c "Add :TabTypeSourceRevision string $REVISION" "$APP/Contents/Info.plist"
+    fi
+    # Optional in-app update feed, also part of the signed bundle. Builds with it
+    # update from that repository's GitHub releases (see UpdateFeed.swift).
+    if [[ -n "${TABTYPE_UPDATE_REPO:-}" ]]; then
+        /usr/libexec/PlistBuddy -c "Add :TabTypeUpdateRepo string $TABTYPE_UPDATE_REPO" "$APP/Contents/Info.plist"
     fi
     if [ -f "$ROOT/Resources/AppIcon.icns" ]; then
         cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
