@@ -27,7 +27,8 @@ DMG="$ROOT/dist/TabType-$VERSION.dmg"
 NOTES="$ROOT/dist/release-notes-$VERSION.md"
 WORK="$(mktemp -d "${TMPDIR:-/tmp/}tabtype-publish.XXXXXX")"
 MOUNT="$WORK/mount"
-cleanup() { hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true; rm -rf "$WORK"; }
+MOUNTED=0
+cleanup() { [[ "$MOUNTED" == 1 ]] && hdiutil detach "$MOUNT" -force >/dev/null 2>&1; rm -rf "$WORK"; }
 trap cleanup EXIT
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -57,8 +58,9 @@ newer() { # newer A B: is version A strictly greater than B?
     return 1
 }
 newer "$VERSION" "$INSTALLED_VERSION" || fail "$VERSION is not newer than the installed $INSTALLED_VERSION."
-git diff --quiet HEAD -- Sources Resources Scripts Package.swift ||
-    echo "WARNING: uncommitted changes in Sources/Resources/Scripts will be in this build." >&2
+# Build exactly what will be tagged: only the version bump below may differ.
+git diff --quiet HEAD -- Sources Resources Scripts Package.swift Package.resolved ||
+    fail "Commit your changes first, so the release tag matches what was built."
 
 # 2) Version and build.
 CURRENT_BUILD="$(plutil -extract CFBundleVersion raw "$PLIST" 2>/dev/null || echo 0)"
@@ -85,8 +87,10 @@ ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 hdiutil create -quiet -volname "TabType $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 hdiutil attach "$DMG" -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" >/dev/null
+MOUNTED=1
 check_app "$MOUNT/TabType.app"
 hdiutil detach "$MOUNT" >/dev/null
+MOUNTED=0
 
 SIZE="$(stat -f %z "$DMG")"
 (( SIZE <= 300 * 1024 * 1024 )) || fail "The DMG is over the updater's 300 MB limit."
@@ -106,7 +110,6 @@ EOF
     fail "Release notes must contain exactly one checksum line."
 
 # 5) Print, don't publish.
-COMMIT="$(git rev-parse HEAD)"
 cat <<EOF
 
 Built and verified:
@@ -114,10 +117,12 @@ Built and verified:
   SHA-256 $SHA
   Notes   $NOTES
 
-Nothing has been published. When you're ready (commit and push first, so the
-tag points at the source you built):
+Nothing has been published. When you're ready, commit the version bump and
+push, so the tag points at exactly the source you built:
 
-  gh release create v$VERSION "$DMG" --repo $REPO --target $COMMIT \\
+  git commit -m "TabType $VERSION" -- Resources/Info.plist && git push
+
+  gh release create v$VERSION "$DMG" --repo $REPO --target "\$(git rev-parse HEAD)" \\
       --title "TabType $VERSION" --notes-file "$NOTES" --draft
 
 Check the draft on GitHub, then make it visible to the updater (drafts and

@@ -103,11 +103,15 @@ final class Updater: ObservableObject {
             do {
                 let installed = try await UpdateInstaller.install(request) { step in self.state = .installing(step) }
                 Log.shared.info("updater.updates_installed")
-                Self.relaunch(installed)
+                guard Self.relaunch(installed) else {
+                    state = .failed("TabType \(release.version) is installed. Quit and reopen TabType to finish.")
+                    return
+                }
                 NSApp.terminate(nil)
             } catch let manual as UpdateInstaller.NeedsManualInstall {
-                NSWorkspace.shared.open(manual.dmg)
-                state = .failed(manual.description)
+                state = .failed(NSWorkspace.shared.open(manual.dmg)
+                                ? manual.description
+                                : "Couldn't replace the app. The verified update is at \(manual.dmg.path)")
                 Log.shared.info("updater.updates_install_failed")
             } catch {
                 state = .failed("\(error)")
@@ -116,10 +120,12 @@ final class Updater: ObservableObject {
         }
     }
 
-    /// Open the new copy once this process has actually exited.
-    private static func relaunch(_ app: URL) {
+    /// Open the new copy once this process has actually exited. The helper
+    /// gives up after a minute, so a cancelled quit leaves nothing behind.
+    /// False when the helper couldn't be started; then don't quit.
+    private static func relaunch(_ app: URL) -> Bool {
         let pid = String(ProcessInfo.processInfo.processIdentifier)
-        let script = #"(while /bin/kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open "$2") >/dev/null 2>&1 &"#
-        _ = try? UpdateInstaller.run("/bin/sh", ["-c", script, "sh", pid, app.path])
+        let script = #"(i=0; while /bin/kill -0 "$1" 2>/dev/null; do i=$((i+1)); [ "$i" -gt 300 ] && exit 0; /bin/sleep 0.2; done; /usr/bin/open "$2") >/dev/null 2>&1 &"#
+        return (try? UpdateInstaller.run("/bin/sh", ["-c", script, "sh", pid, app.path])) != nil
     }
 }

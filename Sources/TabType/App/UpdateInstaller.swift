@@ -31,12 +31,20 @@ enum UpdateInstaller {
         let fm = FileManager.default
         let release = request.release
         let installed = request.installed.standardizedFileURL
+        // One update at a time across every TabType process of this user.
+        let lock = try UpdateLock.acquire()
+        defer { lock.release() }
+
         guard !isSymlink(installed) else { throw Failure("The installed app is a symbolic link") }
-        // Read the installed identity once; every later check compares against it.
+        // Read the installed copy once; every later check compares against this.
         let identity = try UpdateSignatureVerifier.identity(at: installed)
         guard let installedFacts = UpdateFeed.facts(of: installed), let installedVersion = installedFacts.version,
               UpdateFeed.channel(for: installedFacts) == request.channel else {
             throw Failure("This copy of TabType can't install updates")
+        }
+        guard release.dmg.isFileURL || UpdateFeed.isAllowedAssetURL(release.dmg, repo: request.channel.repo,
+                                                                     tag: release.tag, version: release.version) else {
+            throw Failure("Unsupported download location")
         }
 
         let work = fm.temporaryDirectory.appendingPathComponent("TabType-update-\(UUID().uuidString)", isDirectory: true)
@@ -54,8 +62,8 @@ enum UpdateInstaller {
         let mount = work.appendingPathComponent("mount", isDirectory: true)
         try run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path])
         var mounted = true
-        // Detach before returning, so a manual-install handoff never races this mount.
-        defer { if mounted { _ = try? run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) } }
+        // Runs before the work folder's cleanup: never delete under a live mount.
+        defer { if mounted, (try? detach(mount)) == nil { keepWork = true } }
 
         let candidate = mount.appendingPathComponent("TabType.app")
         guard !isSymlink(candidate) else { throw Failure("The disk image's app is a symbolic link") }
@@ -78,34 +86,97 @@ enum UpdateInstaller {
             keepWork = true
             throw NeedsManualInstall(dmg: dmg)
         }
-        if (try? run("/usr/bin/hdiutil", ["detach", mount.path])) != nil { mounted = false }
+        try detach(mount)
+        mounted = false
         try verify(staged, identity: identity, release: release, installedVersion: installedVersion, channel: request.channel)
 
-        // The installed copy must still be the one checked at the start.
-        guard !isSymlink(installed), (try? UpdateSignatureVerifier.identity(at: installed)) == identity else {
+        // Last point to stop. Past here the swap completes or is undone.
+        try Task.checkCancellation()
+        guard !isSymlink(installed), (try? UpdateSignatureVerifier.identity(at: installed)) == identity,
+              UpdateFeed.facts(of: installed) == installedFacts else {
             throw Failure("TabType changed while the update was being prepared")
         }
 
-        let backupName = ".TabType-previous-\(UUID().uuidString).app"
-        let backup = installed.deletingLastPathComponent().appendingPathComponent(backupName)
-        let result: URL
+        let backup = installed.deletingLastPathComponent()
+            .appendingPathComponent(".TabType-previous-\(UUID().uuidString).app")
         do {
-            result = try fm.replaceItemAt(installed, withItemAt: staged, backupItemName: backupName,
-                                          options: [.withoutDeletingBackupItem]) ?? installed
-        } catch {
+            try swap(staged, into: installed, backup: backup)
+        } catch let failure as SwapFailure where failure.restored {
             keepWork = true
             throw NeedsManualInstall(dmg: dmg)
         }
         do {
-            try verify(result, identity: identity, release: release, installedVersion: installedVersion, channel: request.channel)
+            try verify(installed, identity: identity, release: release, installedVersion: installedVersion, channel: request.channel)
         } catch {
-            if fm.fileExists(atPath: backup.path) {
-                _ = try? fm.replaceItemAt(result, withItemAt: backup)
+            do {
+                try restore(backup, into: installed, setAsideAt: staging.appendingPathComponent("rejected.app"))
+                guard (try? UpdateSignatureVerifier.identity(at: installed)) == identity,
+                      UpdateFeed.facts(of: installed) == installedFacts else { throw Failure("restored copy didn't verify") }
+            } catch {
+                throw Failure("The update failed verification and the previous version couldn't be put back. It is at \(backup.path)")
             }
             throw Failure("The installed update failed verification, so the previous version was put back (\(error))")
         }
         try? fm.removeItem(at: backup)
-        return result
+        return installed
+    }
+
+    struct SwapFailure: Error, CustomStringConvertible {
+        /// The original app is back in place (or never moved).
+        let restored: Bool
+        let backup: URL
+        var description: String {
+            restored ? "Couldn't replace the app" : "Couldn't replace the app. The previous version is at \(backup.path)"
+        }
+    }
+
+    /// Two renames on one volume: installed → backup, staged → installed.
+    /// If the second fails the first is undone.
+    static func swap(_ staged: URL, into installed: URL, backup: URL) throws {
+        let fm = FileManager.default
+        do {
+            try fm.moveItem(at: installed, to: backup)
+        } catch {
+            throw SwapFailure(restored: fm.fileExists(atPath: installed.path), backup: backup)
+        }
+        do {
+            try fm.moveItem(at: staged, to: installed)
+        } catch {
+            if !fm.fileExists(atPath: installed.path), (try? fm.moveItem(at: backup, to: installed)) != nil {
+                throw SwapFailure(restored: true, backup: backup)
+            }
+            throw SwapFailure(restored: false, backup: backup)
+        }
+    }
+
+    /// Put the backup back, moving whatever is installed aside first.
+    static func restore(_ backup: URL, into installed: URL, setAsideAt rejected: URL) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: backup.path) else { throw Failure("No backup to restore") }
+        if fm.fileExists(atPath: installed.path) || isSymlink(installed) { try fm.moveItem(at: installed, to: rejected) }
+        try fm.moveItem(at: backup, to: installed)
+    }
+
+    /// Detach, forcing only if a plain detach fails. Throws while still mounted.
+    static func detach(_ mount: URL) throws {
+        if (try? run("/usr/bin/hdiutil", ["detach", mount.path])) != nil { return }
+        try run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+    }
+
+    /// An exclusive flock on a per-user file, released on close (or process exit).
+    struct UpdateLock {
+        let descriptor: Int32
+        static func acquire(at path: String = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("app.tabtype.TabType.update.lock").path) throws -> UpdateLock {
+            let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { throw Failure("Couldn't start the update") }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                close(fd)
+                throw Failure("Another update is already in progress")
+            }
+            return UpdateLock(descriptor: fd)
+        }
+        func release() { close(descriptor) }
     }
 
     static func verify(_ app: URL, identity: UpdateSignatureVerifier.Identity, release: UpdateFeed.Release,
@@ -133,6 +204,7 @@ enum UpdateInstaller {
             #endif
         }
         guard UpdateFeed.isAllowedRedirect(url) else { throw Failure("Unsupported download location") }
+        try Task.checkCancellation()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 15 * 60
@@ -156,10 +228,21 @@ enum UpdateInstaller {
             self.expectedBytes = expectedBytes
         }
 
+        private var task: URLSessionDownloadTask?
+
         func run(_ url: URL, in session: URLSession) async throws {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                lock.withLock { self.continuation = continuation }
-                session.downloadTask(with: url).resume()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let task = session.downloadTask(with: url)
+                    lock.withLock {
+                        self.continuation = continuation
+                        self.task = task
+                    }
+                    task.resume()
+                }
+            } onCancel: {
+                record(CancellationError())
+                lock.withLock { task }?.cancel()
             }
         }
 

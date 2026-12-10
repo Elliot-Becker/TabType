@@ -161,6 +161,69 @@ final class UpdateFeedTests: XCTestCase {
     }
 }
 
+/// The swap and rollback steps, with failures forced by missing files.
+final class UpdateSwapTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("swap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
+
+    private func app(_ name: String, marker: String) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try Data(marker.utf8).write(to: url.appendingPathComponent("marker"))
+        return url
+    }
+
+    private func marker(_ url: URL) -> String? {
+        (try? Data(contentsOf: url.appendingPathComponent("marker"))).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    func testSwapMovesTheOldCopyAsideAndTheNewOneIn() throws {
+        let installed = try app("TabType.app", marker: "old")
+        let staged = try app("staged.app", marker: "new")
+        let backup = root.appendingPathComponent(".previous.app")
+        try UpdateInstaller.swap(staged, into: installed, backup: backup)
+        XCTAssertEqual(marker(installed), "new")
+        XCTAssertEqual(marker(backup), "old")
+    }
+
+    func testFailedSwapPutsTheOriginalBack() throws {
+        let installed = try app("TabType.app", marker: "old")
+        let missing = root.appendingPathComponent("missing.app")
+        let backup = root.appendingPathComponent(".previous.app")
+        XCTAssertThrowsError(try UpdateInstaller.swap(missing, into: installed, backup: backup)) { error in
+            XCTAssertEqual((error as? UpdateInstaller.SwapFailure)?.restored, true)
+        }
+        XCTAssertEqual(marker(installed), "old")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    func testRestoreSetsTheRejectedCopyAside() throws {
+        let installed = try app("TabType.app", marker: "new")
+        let backup = try app(".previous.app", marker: "old")
+        let rejected = root.appendingPathComponent("rejected.app")
+        try UpdateInstaller.restore(backup, into: installed, setAsideAt: rejected)
+        XCTAssertEqual(marker(installed), "old")
+        XCTAssertEqual(marker(rejected), "new")
+        XCTAssertThrowsError(try UpdateInstaller.restore(backup, into: installed, setAsideAt: rejected))
+        XCTAssertEqual(marker(installed), "old", "a missing backup leaves the installed copy alone")
+    }
+
+    func testOnlyOneUpdateAtATime() throws {
+        let path = root.appendingPathComponent("update.lock").path
+        let first = try UpdateInstaller.UpdateLock.acquire(at: path)
+        XCTAssertThrowsError(try UpdateInstaller.UpdateLock.acquire(at: path))
+        first.release()
+        let again = try UpdateInstaller.UpdateLock.acquire(at: path)
+        again.release()
+    }
+}
+
 /// Real signed bundles and disk images; run Scripts/test-update-install.sh.
 final class UpdateInstallerFixtureTests: XCTestCase {
     private var fixtures: URL!
