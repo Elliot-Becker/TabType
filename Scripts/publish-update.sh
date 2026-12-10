@@ -22,7 +22,7 @@ REPO="${TABTYPE_UPDATE_REPO:-Elliot-Becker/TabType}"
 INSTALLED="${TABTYPE_REFERENCE_APP:-/Applications/TabType.app}"
 BUNDLE_ID=app.tabtype.TabType
 PLIST="$ROOT/Resources/Info.plist"
-APP="$ROOT/dist/TabType.app"
+ZIP="$ROOT/dist/TabType.zip"
 DMG="$ROOT/dist/TabType-$VERSION.dmg"
 NOTES="$ROOT/dist/release-notes-$VERSION.md"
 WORK="$(mktemp -d "${TMPDIR:-/tmp/}tabtype-publish.XXXXXX")"
@@ -67,7 +67,11 @@ CURRENT_BUILD="$(plutil -extract CFBundleVersion raw "$PLIST" 2>/dev/null || ech
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
 plutil -replace CFBundleVersion -string "$(( CURRENT_BUILD + 1 ))" "$PLIST"
 CONFIG=Release SIGN_IDENTITY="$LEAF" TABTYPE_REQUIRE_STABLE_SIGNING=1 TABTYPE_UPDATE_REPO="$REPO" \
-    ./Scripts/build.sh app
+    TABTYPE_ARCHIVE_ONLY=1 ./Scripts/build.sh app
+# A loose bundle in a synced folder can pick up Finder attributes that break its
+# signature, so unpack the transport archive into the private work folder.
+ditto -x -k "$ZIP" "$WORK/app"
+APP="$WORK/app/TabType.app"
 
 # check_app <app>: the in-app updater's own acceptance rules.
 check_app() {
