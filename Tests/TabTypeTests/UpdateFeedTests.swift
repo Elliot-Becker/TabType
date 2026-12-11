@@ -346,3 +346,42 @@ final class UpdateInstallerFixtureTests: XCTestCase {
         }
     }
 }
+
+/// The quit after an update must leave the main queue free for the app
+/// delegate's main-actor shutdown task, or NSApp.terminate waits forever.
+@MainActor
+final class UpdateRelaunchTests: XCTestCase {
+    /// Stands in for NSApp.terminate with .terminateLater: spin a nested run
+    /// loop until a main-actor task has run.
+    private static func nestedLoopLetsMainActorWorkRun() -> Bool {
+        var done = false
+        Task { @MainActor in done = true }
+        let deadline = Date().addingTimeInterval(1)
+        while !done, Date() < deadline { _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
+        return done
+    }
+
+    func testQuittingFromAMainActorTaskStarvesTheShutdownTask() async {
+        let finished = expectation(description: "nested loop returned")
+        var ran = true
+        Task { @MainActor in
+            ran = Self.nestedLoopLetsMainActorWorkRun()
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertFalse(ran, "If this starts passing, the hazard Updater.outsideMainQueue avoids is gone")
+    }
+
+    func testOutsideMainQueueLetsTheShutdownTaskRun() async {
+        let finished = expectation(description: "nested loop returned")
+        var ran = false
+        Task { @MainActor in
+            Updater.outsideMainQueue {
+                ran = Self.nestedLoopLetsMainActorWorkRun()
+                finished.fulfill()
+            }
+        }
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertTrue(ran)
+    }
+}

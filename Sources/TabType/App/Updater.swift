@@ -107,7 +107,8 @@ final class Updater: ObservableObject {
                     state = .failed("TabType \(release.version) is installed. Quit and reopen TabType to finish.")
                     return
                 }
-                NSApp.terminate(nil)
+                state = .installing("Restarting…")
+                Self.outsideMainQueue { NSApp.terminate(nil) }
             } catch let manual as UpdateInstaller.NeedsManualInstall {
                 state = .failed(NSWorkspace.shared.open(manual.dmg)
                                 ? manual.description
@@ -118,6 +119,16 @@ final class Updater: ObservableObject {
                 Log.shared.info("updater.updates_install_failed")
             }
         }
+    }
+
+    /// Run `body` from the main run loop itself rather than from a main-queue
+    /// job. NSApp.terminate waits in a nested run loop for the app delegate's
+    /// main-actor shutdown task; called from a task on the main actor it holds
+    /// the main queue, that task never runs, and the app hangs while quitting.
+    nonisolated static func outsideMainQueue(_ body: @escaping @MainActor () -> Void) {
+        let loop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { MainActor.assumeIsolated(body) }
+        CFRunLoopWakeUp(loop)
     }
 
     /// Open the new copy once this process has actually exited. The helper
