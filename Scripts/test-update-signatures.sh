@@ -34,6 +34,7 @@ for identity in a b; do
     security import "$FIXTURES/$identity.p12" -k "$KEYCHAIN" -P "$PASSWORD" -T /usr/bin/codesign >/dev/null
 done
 security set-key-partition-list -S apple-tool:,apple: -s -k "$PASSWORD" "$KEYCHAIN" >/dev/null
+source "$ROOT/Scripts/ci-fixture-keychain.sh"
 fingerprint() { openssl x509 -in "$FIXTURES/$1.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':'; }
 SIGNER_A="$(fingerprint a)"
 SIGNER_B="$(fingerprint b)"

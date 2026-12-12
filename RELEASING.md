@@ -1,50 +1,40 @@
 # Releasing TabType
 
-TabType ships as a **signed-but-unnotarized DMG** on GitHub Releases (no Apple Developer account). This guide is for the maintainer.
+A source push alone does not publish a Mac update. Keep the signing identity on the release Mac. Test the versioned build and publish its verified disk image on this fork’s GitHub Releases page.
 
-## The signing identity is load-bearing
+## Local review builds
 
-Every release **must** be signed with the same stable self-signed identity (`TabType Dev`, created by `Scripts/setup-signing.sh`). macOS ties Accessibility/Screen Recording grants to the app's code identity — if a release is ad-hoc signed or signed with a *different* cert, **every user's permissions reset** on update. `Scripts/release.sh` hard-fails on ad-hoc builds to prevent this.
+Use an existing stable signing identity. Do not generate a replacement identity for each build, because macOS permissions are tied to code identity.
 
-**Back up the cert.** In Keychain Access, export the `TabType Dev` certificate **and its private key** as a `.p12` and store it safely. On a new machine, import the `.p12` before releasing (don't re-run `setup-signing.sh` — that would create a *different* cert and reset everyone's permissions).
+Set `CONFIG=Release`, `SIGN_IDENTITY=<existing-identity-hash>`, `TABTYPE_REQUIRE_STABLE_SIGNING=1`, `TABTYPE_ARCHIVE_ONLY=1`, and `TABTYPE_FORK_BUILD=<build-id>` when running `bash Scripts/build.sh app`.
 
-## Cutting a release
+The helper stages outside synced folders, signs the app with hardened runtime, verifies the signature, and produces `dist/TabType.zip`. Unpack the ZIP into temporary staging and verify the extracted app before replacing the installed copy. Record source revision, archive/binary SHA-256, signing certificate and runtime flags. Permission refresh and a live launch remain separate checks.
 
-```sh
-./Scripts/release.sh 0.1.0
-```
+Fork-labelled apps disable release checks and installation unless they also carry an update feed (below). An ad-hoc build cannot authorize in-app updates either. Stable local signing is not Developer ID signing or notarization. Apple Developer Program enrollment, payment and public distribution require an owner decision; none is implied by a local build.
 
-This bumps the version in `Info.plist`, builds, verifies the signature is stable (not ad-hoc), and produces `dist/TabType-0.1.0.dmg` with a drag-to-Applications layout. It prints the SHA-256 and next steps.
+## In-app updates from this fork
 
-Then:
+Builds made with `TABTYPE_UPDATE_REPO=<owner>/<name>` carry a signed `TabTypeUpdateRepo` key and check that repository's GitHub releases instead of upstream. Only the bundle `app.tabtype.TabType` ever updates itself; test copies with other identifiers never do. An update is installed only when all of these hold:
 
-1. `git tag v0.1.0 && git push --tags`
-2. Create a GitHub Release for the tag; upload `dist/TabType-0.1.0.dmg`.
-3. Paste the install notes below into the release description.
+- the release is not a draft or pre-release, its tag is a plain version (`v2.3.0`), and it is newer than the running copy;
+- it has exactly one asset named `TabType-<version>.dmg`, served from that repository on github.com, no larger than 300 MB, and the download matches the asset's declared size;
+- the notes contain exactly one `**SHA-256** \`…\`` line and the DMG matches it;
+- the app inside has the installed copy's signing certificate and identifier (all architectures), the release's version, the production bundle identifier and the same `TabTypeUpdateRepo`.
 
-This fork checks [Elliot-Becker/TabType releases](https://github.com/Elliot-Becker/TabType/releases). The menu badge appears for a newer public release with an uploaded DMG and a SHA-256 checksum. GitHub supplies an asset digest for recent uploads. You can also paste the `SHA-256` line printed by the packaging script into the release description. A source-only release leaves the badge off. Choosing the update in the menu opens About for review before download.
+The previous app is kept as a hidden backup until the new one verifies in place, and restored if it doesn't.
 
-## Release-notes install snippet (paste into every release)
+To publish: `./Scripts/publish-update.sh <version>`. It refuses ad-hoc signing and any certificate other than the one on `/Applications/TabType.app`, builds with the feed baked in, checks the app inside the finished DMG with the updater's own rule, writes the release notes, and prints the `gh release create --draft` command. It publishes nothing itself.
 
-```markdown
-### Install
+Copies installed before this change (or built without `TABTYPE_UPDATE_REPO`) still follow upstream or have updates off. They need one manual install of a feed-carrying build; after that, updates arrive in-app.
 
-TabType isn't notarized (it's free and non-commercial), so macOS shows a warning the first time.
+The current signing certificate is an Apple Development certificate that expires on 2027-10-23. A renewed certificate is a different leaf, so installed copies will refuse updates signed with it, and macOS may ask for Accessibility and Screen Recording again. Before it expires, plan one more manual install (ideally of a Developer ID–signed, notarized build).
 
-1. Download the DMG, open it, drag **TabType** to **Applications**.
-2. Launch it — macOS says it "cannot be opened." Click **Done**.
-3. **System Settings ▸ Privacy & Security ▸ "Open Anyway"** next to TabType, then confirm.
-   - Or in Terminal: `xattr -dr com.apple.quarantine /Applications/TabType.app`
-4. Grant **Accessibility** when asked (required) and **Screen Recording** (recommended: it's how TabType reads the conversation or document you're writing in).
-5. First launch downloads the model (~1.1–2.5 GB) — the menu-bar icon shows progress.
+`Scripts/test-update-install.sh` runs the installer end to end against throwaway signed apps and DMGs in a temporary folder: an older copy updates to a newer one, while a different certificate, a replayed older build, a build for another feed, a wrong bundle identifier and a bad checksum or size are refused.
 
-Apple Silicon Mac, macOS 14+.
-```
+## Upstream release script
 
-## Verify before publishing
+`Scripts/release.sh <version>` builds an app and packages a DMG. It rejects ad-hoc app signatures, but does not compare the signing certificate against a prior release and does not sign or notarize the DMG itself. A maintainer must separately verify the expected app certificate, identifier, all architectures, checksum and packaging before publishing.
 
-```sh
-codesign -dvv dist/TabType.app     # Authority should be "TabType Dev", NOT "Signature=adhoc"
-spctl -a -vv dist/TabType.app      # will report "rejected / unnotarized" — expected, that's fine
-hdiutil verify dist/TabType-<v>.dmg
-```
+Never describe the output as a signed or notarized DMG unless those additional steps actually ran and were verified. The updater checks candidate app identity against its installed certificate; changing that certificate breaks update eligibility and may reset macOS permissions.
+
+Do not publish until source/tests and the final extracted artifact pass review. Preserve upstream authorship and licensing. Do not remove quarantine as an installation shortcut; review macOS's displayed security decision and use an authorized local installation route.

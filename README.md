@@ -6,7 +6,7 @@
 
 ### A free, open-source, 100% on-device AI autocomplete for macOS
 
-**TabType predicts your next words as you type — in almost any app — and runs entirely on your Mac. No cloud. No account. No subscription. No telemetry.** It's an open-source [Cotypist](https://cotypist.app/) alternative that learns your voice and never sends a keystroke off your machine.
+**TabType predicts your next words as you type, using a model on your Mac.** No TabType account or telemetry is required. Optional encrypted iCloud Drive sync shares settings and learned writing between your Macs. It is an open-source [Cotypist](https://cotypist.app/) alternative.
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Platform: macOS 14+](https://img.shields.io/badge/Platform-macOS%2014%2B-black?logo=apple)
@@ -29,7 +29,7 @@
 >
 > **This is an early alpha.** It works and it's genuinely useful day-to-day, but expect rough edges. It's an open-source project that **needs your help** — [try it](#-install), [file issues](../../issues), and [send PRs](CONTRIBUTING.md). Bug reports on specific apps are the single most valuable contribution right now.
 >
-> **Built by a senior full-stack engineer (5+ years), in the open, with heavy use of AI.** Full transparency: AI was a real power tool throughout. The **code** was written with AI coding-assistant help; the **app icon/artwork and the documentation are AI-generated**; and **suggestions come from a third-party open-weights LLM** (Qwen3 base, via llama.cpp) running locally — TabType trains no models and reviews no output. This is still **not** a thin "AI generated a wrapper" app — it's a native macOS app with a hand-tuned local-inference pipeline and 150+ tests, with a human accountable for the architecture, debugging, and result. **See the complete [AI disclosure below](#-full-ai-disclosure--who-and-what-built-this).**
+> **The original upstream author describes the project as built by a senior full-stack engineer (5+ years), with heavy use of AI.** Full transparency: AI was a real power tool throughout. The **code** was written with AI coding-assistant help; the **app icon/artwork and the documentation are AI-generated**; and **suggestions come from a third-party open-weights LLM** (Qwen3 base, via llama.cpp) running locally — TabType trains no models and reviews no output. This is still **not** a thin "AI generated a wrapper" app — it's a native macOS app with a hand-tuned local-inference pipeline and 150+ tests, with a human accountable for the architecture, debugging, and result. **See the complete [AI disclosure below](#-full-ai-disclosure--who-and-what-built-this).**
 
 ## 🙌 Help wanted — let's build the best open autocomplete for Mac
 
@@ -65,10 +65,10 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - **Terminals**: suggestions inside AI agents' prompts (Claude Code, Codex, Gemini CLI) — never at the shell
 
 **Private by design**
-- 100% on-device inference; the only network requests are the model download, the public model list and the update check
-- Optional writing history is **AES-GCM encrypted** on disk and never leaves the Mac
-- Password fields and password managers are never read; small fields (search boxes) are skipped
-- The diagnostic log is capped (5 MB) and only holds typed text while *Verbose logging* is on; Settings → Advanced deletes it
+- On-device inference; network activity includes model downloads and catalog refresh, eligible release checks, and optional encrypted iCloud Drive sync
+- Opt-in writing history is **AES-GCM encrypted** on disk with a Keychain-backed key; optional sync sends an encrypted copy through iCloud Drive
+- Secure fields, recognized credential labels (including revealed Password/Passphrase fields), and known password-manager apps are excluded; small fields are skipped. App accessibility metadata varies, so use exclusions for sensitive apps/sites
+- New diagnostic logs contain static events and bounded numeric metrics, without typed text, suggestions or URLs. Settings → Advanced can delete new and legacy logs; older content-bearing logs are not automatically erased
 
 **Models**
 - Curated GGUF catalog (Qwen3 0.6B–4B base, Gemma 4) with RAM-based recommendations; resumable, SHA-256-verified downloads
@@ -82,7 +82,7 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - **On battery power**: on-demand only, shorter suggestions, or a smaller model
 - **Sync between Macs** via iCloud Drive, end-to-end encrypted with your passphrase
 - **Dashboard** shows your completed words, how often you accepted suggestions and how long they took to appear. Compare 7 or 30 days and pause or resume suggestions from the same window.
-- **In-app updates** appear as a dot on the menu bar icon. Choose **Update Available** to see the version in About. You decide when to download it. TabType checks the file checksum and app signature before installation.
+- **In-app updates** for this fork appear as a dot on the menu bar icon. Choose **Update Available** to see the version in About. You decide when to download it. TabType checks the file checksum and app signature before installation.
 
 ## 🔬 What changed in v2.1 — and why
 
@@ -138,7 +138,7 @@ v2.0 worked, but next to Cotypist it felt worse: the ghost sat in the wrong plac
 ### Reliability
 - **Suggestions stopped after a while** — the model was unloaded when idle or under memory pressure and never reloaded. It's now parked and reloaded on the next keystroke.
 - The public model list on `main` could override this build's tuning — only a strictly newer list is used now.
-- Interrupted model downloads resume at launch. The diagnostic log is capped at 5 MB and holds typed text only while *Verbose logging* is on.
+- Interrupted model downloads resume at launch. Current diagnostics use static events and bounded numeric metrics; each active event file rotates after 5 MiB. Legacy verbose logs may contain text until explicitly deleted.
 
 ### What we tried and didn't ship
 | Tried | Result |
@@ -151,6 +151,10 @@ v2.0 worked, but next to Cotypist it felt worse: the ghost sat in the wrong plac
 
 ### Where it stands
 On real chat, suggestion quality is limited by how predictable people are: about a third of next words are guessable (34% on the author's writing; 59% on the seed set), finishing a half-typed word is right about half the time, and guessing the word after a space about a fifth. Screen context (27.5 → 31.0% recall) and learning from your writing (+5% characters from only 177 messages) are the levers that move it, so turning on *Learn from your writing* matters. Full numbers: [eval/README.md](eval/README.md); feature-by-feature status vs Cotypist: [docs/COMPARISON.md](docs/COMPARISON.md).
+
+Enable **Settings → Personalization → Learn from what I write** to reuse your phrasing in the current app or website. In Messages, Slack, and other supported chats, TabType can learn from messages you send when accessibility metadata identifies the conversation. Apps may expose a display name in place of a stable ID, so recipient matching depends on what each app makes available. Per-app choices in **Settings → Apps** override the global learning setting.
+
+Chat context comes from the active composer’s accessibility tree. With screen context enabled, TabType reads text near the caret in supported windows using on-device OCR. Context is refreshed as you change fields, windows, conversations, or browser pages.
 
 ## 🆚 How TabType compares
 
@@ -195,17 +199,18 @@ There are a few other open-source macOS autocomplete projects — each great in 
 2. Open the DMG and **drag TabType to Applications**.
 3. Launch it. macOS says *"TabType cannot be opened because Apple cannot check it for malicious software."* Click **Done** (not Move to Trash).
 4. Open **System Settings ▸ Privacy & Security**, scroll down, and click **"Open Anyway"** next to TabType. Confirm.
-   - *Power users, instead of steps 3–4:* `xattr -dr com.apple.quarantine /Applications/TabType.app`
 5. Grant **Accessibility** so TabType can read the text field and insert completions. **Screen Recording** is optional and lets TabType match the text appearance or use visible document context.
 6. Choose **Continue to Setup → Download** for the suggested model, or **Manage Models** to choose a different one. A model is the file TabType uses to predict your next words on your Mac. Once it’s ready, try **Accept Suggestion** in Setup, then choose **Open Dashboard**.
 
 Open **TabType → Dashboard** from the menu bar to see your activity. Each press to accept text counts once, even when you take one suggestion word by word. The daily chart keeps up to 30 days of counts on this Mac without saving what you wrote. It starts with your first suggestion in this version. Your earlier totals stay at the top. **Statistics → Reset Statistics** clears both. Press **⌘,** to return to the last settings pane you used.
 
+Already on this project’s 2.2.2 release? Open **Settings → About → Check Now**. Earlier builds that follow the original project need one manual installation from [this fork’s releases](https://github.com/Elliot-Becker/TabType/releases).
+
 **Requirements:** Apple Silicon Mac (M1 or later), macOS 14+.
 
 ## 🔒 Privacy
 
-Nothing you type leaves your machine. Inference is 100% local. The only network requests TabType makes are downloading the model from Hugging Face, refreshing the public model list (`models.json`) from this repository, and checking this repository's GitHub Releases for updates (daily; can be turned off in Settings ▸ About) — none carries any of your text. Learning from your writing is opt-in; that history is AES-GCM encrypted on disk and never leaves the Mac.
+Inference runs on this Mac. Model downloads, catalog refreshes and eligible update checks do not include writing context. Optional iCloud Drive sync sends authenticated, encrypted settings and learned writing; the shared passphrase is kept in this Mac’s Keychain. Learned writing is opt-in, encrypted locally with a Keychain-backed key, and can be excluded or erased by app/site. Retention controls and deletion generations prevent updated peers from restoring expired or erased writing. Update all syncing Macs before relying on these controls. Recognizable-secret filtering is best effort and cannot detect every sensitive detail. Existing installs retain their prior retention choice until the owner changes it. New diagnostics contain events and numeric metrics only; delete legacy logs explicitly if desired.
 
 ## 🛠 Build from source
 
@@ -217,13 +222,13 @@ sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 ./Scripts/setup-signing.sh
 
 # Build + run (use CONFIG=Release for a fast, shippable build)
-CONFIG=Release ./Scripts/build.sh app && open dist/TabType.app
+CONFIG=Release ./Scripts/build.sh install && open /Applications/TabType.app
 
 # Run tests
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 ```
 
-> `swift build` compiles, but use `Scripts/build.sh` to get a signed `.app` bundle with its resources (catalog, bundled fonts).
+> The `install` command upgrades `/Applications/TabType.app` in place. Use `Scripts/build.sh app` to package a signed distribution artifact.
 >
 > Measure suggestion quality with the offline eval harness: `swift run -c release tabtype-eval --help` (see [eval/README.md](eval/README.md)).
 

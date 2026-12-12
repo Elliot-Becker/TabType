@@ -89,8 +89,9 @@ final class SyncManager: ObservableObject {
     }
 
     func setPassphrase(_ passphrase: String) {
-        guard passphrase.count >= 8 else { status = "Use at least 8 characters"; return }
-        Self.storePassphrase(passphrase)
+        guard passphrase.count >= 12 else { status = "Use at least 12 characters"; return }
+        do { try Self.storePassphrase(passphrase) }
+        catch { status = "Could not save the sync passphrase; the previous value is preserved"; return }
         objectWillChange.send()
         syncNow()
     }
@@ -111,10 +112,30 @@ final class SyncManager: ObservableObject {
         var settings: SyncedSettings
         var writing: [WritingStore.Document]
         var erasedBefore: Date? = nil
+        var privacyVersion: Int? = 2
+        var deletions: WritingStore.Deletions? = nil
+        /// Keep scoped writing away from older clients that apply `writing`
+        /// across conversations. They still receive the deletion watermarks.
+        var scopedWriting: [WritingStore.Document]? = nil
+
+        init(machine: String, written: Date, settingsChangedAt: Date, settings: SyncedSettings,
+             writing: [WritingStore.Document], erasedBefore: Date?, deletions: WritingStore.Deletions? = nil) {
+            self.machine = machine
+            self.written = written
+            self.settingsChangedAt = settingsChangedAt
+            self.settings = settings
+            self.writing = writing.filter { $0.scope == nil }
+            self.erasedBefore = erasedBefore
+            self.deletions = deletions
+            scopedWriting = writing.filter { $0.scope != nil }
+        }
+
+        var allWriting: [WritingStore.Document] { writing + (scopedWriting ?? []) }
     }
 
     func syncNow() {
         guard enabled else { return }
+        guard WritingStore.shared.storageIssue == nil else { status = "Secure writing storage is unavailable; sync is paused"; return }
         guard let folder else { status = "Turn on iCloud Drive to sync"; return }
         guard let passphrase = Self.readPassphrase() else { status = "Set a sync passphrase"; return }
         do {
@@ -126,16 +147,18 @@ final class SyncManager: ObservableObject {
             var unreadable = 0
             for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             where file.pathExtension == "tabtypesync" && file.deletingPathExtension().lastPathComponent != machineID {
-                guard let sealed = try? Data(contentsOf: file),
+                guard let sealed = try? SecureStorageFile.read(file, maximumBytes: 16 * 1024 * 1024),
                       let box = try? AES.GCM.SealedBox(combined: sealed),
                       let data = try? AES.GCM.open(box, using: key),
-                      let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
+                      let payload = try? JSONDecoder().decode(Payload.self, from: data),
+                      (payload.privacyVersion ?? 1) <= 2 else {
                     unreadable += 1
                     continue
                 }
                 others += 1
-                WritingStore.shared.merge(payload.writing, erasedBefore: payload.erasedBefore)
-                if payload.settingsChangedAt > settingsChangedAt {
+                WritingStore.shared.merge(payload.allWriting, erasedBefore: payload.erasedBefore, deletions: payload.deletions)
+                // Older peers cannot broaden the new privacy choices.
+                if payload.privacyVersion == 2, payload.settingsChangedAt > settingsChangedAt {
                     applyingRemote = true
                     settings.apply(payload.settings)
                     applyingRemote = false
@@ -145,7 +168,8 @@ final class SyncManager: ObservableObject {
 
             let mine = Payload(machine: Host.current().localizedName ?? "Mac", written: Date(),
                                settingsChangedAt: settingsChangedAt, settings: settings.syncSnapshot,
-                               writing: WritingStore.shared.allDocuments, erasedBefore: WritingStore.shared.erasedBefore)
+                               writing: WritingStore.shared.allDocuments, erasedBefore: WritingStore.shared.erasedBefore,
+                               deletions: WritingStore.shared.deletions)
             let sealed = try AES.GCM.seal(try JSONEncoder().encode(mine), using: key).combined!
             try sealed.write(to: folder.appendingPathComponent("\(machineID).tabtypesync"), options: .atomic)
 
@@ -156,20 +180,33 @@ final class SyncManager: ObservableObject {
                 : "Synced at \(time) with \(others) other Mac\(others == 1 ? "" : "s")"
         } catch {
             status = "Sync failed: \(error.localizedDescription)"
-            Log.shared.info("sync: \(error)")
+            Log.shared.info("syncmanager.sync")
         }
     }
 
     // MARK: Keys
 
     /// The folder's shared random salt (made by the first Mac to sync).
-    private static func salt(in folder: URL) throws -> Data {
+    static func salt(in folder: URL) throws -> Data {
         let url = folder.appendingPathComponent("salt")
-        if let salt = try? Data(contentsOf: url), salt.count == 16 { return salt }
+        if FileManager.default.fileExists(atPath: url.path) {
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.size] as? NSNumber)?.intValue == 16 else { throw WritingStorageError.invalidKey }
+            return try SecureStorageFile.read(url, maximumBytes: 16)
+        }
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        guard !files.contains(where: { $0.pathExtension == "tabtypesync" }) else { throw WritingStorageError.invalidKey }
         var bytes = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, 16, &bytes) == errSecSuccess else { throw CocoaError(.fileWriteUnknown) }
         let salt = Data(bytes)
-        try salt.write(to: url, options: .atomic)
+        do { try salt.write(to: url, options: .withoutOverwriting) }
+        catch {
+            // Another Mac/process may have won creation; use only a valid salt.
+            let existing = try SecureStorageFile.read(url, maximumBytes: 16)
+            guard existing.count == 16 else { throw WritingStorageError.invalidKey }
+            return existing
+        }
         return salt
     }
 
@@ -195,13 +232,15 @@ final class SyncManager: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
-    private static func storePassphrase(_ passphrase: String) {
+    private static func storePassphrase(_ passphrase: String) throws {
         let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                    kSecAttrService as String: keychainService]
-        SecItemDelete(base as CFDictionary)
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: Data(passphrase.utf8)] as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw WritingStorageError.keyUnavailable }
         var add = base
         add[kSecValueData as String] = Data(passphrase.utf8)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw WritingStorageError.keyUnavailable }
     }
 }

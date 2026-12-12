@@ -66,11 +66,28 @@ struct SuggestionPreview: View {
     }
 
     var body: some View {
+        let separate = settings.suggestionDisplayStyle == .separatePreview
         VStack(alignment: .leading, spacing: 12) {
+            if separate && !accepted {
+                HStack(spacing: 10) {
+                    Text(continuation).font(InterfaceFont.body)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if settings.acceptWordKey.isSet {
+                        Text(settings.acceptWordKey.hint).font(InterfaceFont.key)
+                            .padding(.vertical, 2).padding(.horizontal, 5)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+                .padding(.vertical, 7).padding(.horizontal, 10)
+                .modifier(SettingsGlass(radius: 10))
+                .accessibilityHidden(true)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text("I’ll send ").fixedSize()
                 if accepted {
                     Text(continuation).fixedSize(horizontal: false, vertical: true)
+                } else if separate {
+                    RoundedRectangle(cornerRadius: 1).fill(.tint).frame(width: 2, height: 18)
                 } else {
                     Text(continuation)
                         .foregroundStyle(Color.primary.opacity(settings.ghostOpacity))

@@ -69,6 +69,14 @@ final class PromptAssemblerTests: XCTestCase {
         let b = assembler.assemble(c)
         XCTAssertTrue(b.hasPrefix(a), "a keystroke must only append to the prompt")
     }
+
+    func testVerifiedRecipientAddsSituationWithoutRepeatingComposerLabel() {
+        let assembler = PromptAssembler(template: .base, situationHeader: true)
+        var context = PromptContext(typedText: "I can ", appName: "Messages", recipient: "Priya")
+        XCTAssertEqual(assembler.assemble(context), "Messages — Priya\n\nI can ")
+        context.fieldPlaceholder = "Message Priya"
+        XCTAssertEqual(assembler.assemble(context), "Messages — Message Priya\n\nI can ")
+    }
 }
 
 final class TemplateDetectionTests: XCTestCase {
@@ -215,5 +223,92 @@ final class CatalogTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         XCTAssertEqual(try ModelDownloader.sha256(of: url),
                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+}
+
+final class ScreenContextSelectorTests: XCTestCase {
+    /// `count` filler chat lines, each about 60 characters, with no shared keywords.
+    private func filler(_ count: Int, speaker: String = "Sam") -> [String] {
+        (0..<count).map { "\(speaker): filler line number \($0) about nothing in particular ok" }
+    }
+
+    func testShortTextIsUnchanged() {
+        let text = "Priya: lunch at Marlowe's\nSam: sounds fine"
+        XCTAssertEqual(ScreenContextSelector.select(text, budget: 1500, typedText: "lunch at "), text)
+    }
+
+    func testNoOlderMatchEqualsNewestOnly() {
+        let text = (["Priya: the venue is Harborview Lodge"] + filler(40)).joined(separator: "\n")
+        let typed = "Totally unrelated words here "
+        XCTAssertEqual(ScreenContextSelector.select(text, budget: 600, typedText: typed),
+                       ScreenContextSelector.newest(text, budget: 600))
+    }
+
+    func testOlderRelevantLineIsKeptInOrderWithNewestLine() {
+        let fact = "Priya: the offsite venue is Harborview Lodge on Pier 9"
+        let lines = ["Ana: morning all", fact] + filler(40) + ["Priya: anything else for the offsite?"]
+        let out = ScreenContextSelector.select(lines.joined(separator: "\n"), budget: 600,
+                                               typedText: "Reminder: the offsite venue is ")
+        XCTAssertLessThanOrEqual(out.count, 600)
+        XCTAssertTrue(out.contains(fact))
+        XCTAssertTrue(out.hasSuffix("Priya: anything else for the offsite?"))
+        XCTAssertFalse(out.contains("Ana: morning all"))
+        // Original order: the fact comes before every kept filler line.
+        let kept = out.components(separatedBy: "\n")
+        XCTAssertEqual(kept.first, fact)
+    }
+
+    func testPartialWordMatchesAsPrefix() {
+        let fact = "Lee: invoice total came to 4,180 after the Kestrelworth discount"
+        let lines = [fact] + filler(40)
+        let out = ScreenContextSelector.select(lines.joined(separator: "\n"), budget: 600,
+                                               typedText: "We used the Kestrel")
+        XCTAssertTrue(out.contains(fact))
+    }
+
+    func testSpeakerNameAloneDoesNotMakeALineRelevant() {
+        let lines = ["Priya: ok"] + filler(40)
+        let text = lines.joined(separator: "\n")
+        XCTAssertEqual(ScreenContextSelector.select(text, budget: 600, typedText: "Thanks Priya "),
+                       ScreenContextSelector.newest(text, budget: 600))
+    }
+
+    func testRelevantLinesUseAtMostHalfTheBudget() {
+        let facts = (0..<20).map { "Kim: budget line \($0) for Ostrava warehouse lease" }
+        let text = (facts + filler(40)).joined(separator: "\n")
+        let out = ScreenContextSelector.select(text, budget: 800, typedText: "the Ostrava warehouse lease ")
+        let older = out.components(separatedBy: "\n").filter { $0.hasPrefix("Kim:") }
+        XCTAssertGreaterThan(older.count, 0)
+        XCTAssertLessThanOrEqual(older.map { $0.count + 1 }.reduce(0, +), 400 + 1)
+        XCTAssertLessThanOrEqual(out.count, 800)
+    }
+
+    func testDeterministic() {
+        let text = (["Priya: venue is Harborview"] + filler(60)).joined(separator: "\n")
+        let a = ScreenContextSelector.select(text, budget: 1500, typedText: "the venue is Harbor")
+        let b = ScreenContextSelector.select(text, budget: 1500, typedText: "the venue is Harbor")
+        XCTAssertEqual(a, b)
+    }
+
+    func testAssemblerUsesSelectionOnlyWhenAsked() {
+        let fact = "Priya: the offsite venue is Harborview Lodge"
+        let screen = ([fact] + filler(40)).joined(separator: "\n")
+        let c = PromptContext(typedText: "So the offsite venue is ", authorName: "Taylor Chen",
+                              screenText: screen, isConversation: true)
+        var budgets = PromptBudgets(); budgets.screenText = 600
+        let newest = PromptAssembler(template: .base, budgets: budgets).assemble(c)
+        let relevant = PromptAssembler(template: .base, budgets: budgets, screenSelection: .relevant).assemble(c)
+        XCTAssertFalse(newest.contains(fact))
+        XCTAssertTrue(relevant.contains(fact))
+        XCTAssertTrue(relevant.hasSuffix("\nTaylor: So the offsite venue is "))
+    }
+
+    func testSelectionIsFast() {
+        let text = (["Priya: venue is Harborview"] + filler(400)).joined(separator: "\n")
+        let typed = String(repeating: "We talked about the venue and the Harborview booking. ", count: 10)
+        let start = Date()
+        for _ in 0..<100 { _ = ScreenContextSelector.select(text, budget: 1500, typedText: typed) }
+        let perCall = Date().timeIntervalSince(start) / 100
+        XCTAssertLessThan(perCall, 0.002 * 5)  // generous bound for debug builds; release timing is in the report
     }
 }

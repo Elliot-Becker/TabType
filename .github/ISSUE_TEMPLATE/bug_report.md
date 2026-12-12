@@ -24,4 +24,4 @@ e.g. Slack, Safari (which site?), Notes, VS Code…
 - Model in use (Settings ▸ Engine & Model):
 
 **Log** (optional but very helpful)
-Enable Settings ▸ Advanced ▸ Verbose logging, reproduce, then paste relevant lines from `~/Library/Logs/TabType/tabtype.log`.
+Enable Settings ▸ Advanced ▸ Detailed event diagnostics, reproduce, then review relevant lines from `~/Library/Logs/TabType/events-v2.log` before sharing. New logs contain event names and numeric metrics. Legacy `tabtype.log` files may contain private text; do not attach them automatically. Use harmless drafts and review screenshots for private information.

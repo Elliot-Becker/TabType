@@ -1,216 +1,186 @@
 import AppKit
-import TabTypeKit
 import ScreenCaptureKit
+import TabTypeKit
 import Vision
 
-/// Builds a short-lived memory of what's around the text being typed. It captures the
-/// **focused window** (matched to the AX focused-window frame), OCRs it locally with
-/// Vision, aggressively strips UI chrome and any text that duplicates the focused
-/// field's own contents, and keeps a small, tightly time-bounded history per app.
-/// Predictions read only the freshest snapshot for the current app — stale or
-/// unrelated screen text is worse than none for a small on-device model.
+/// Volatile, on-device context from the currently authorized writing surface.
 @MainActor
 final class ScreenContextProvider: ObservableObject {
     static let shared = ScreenContextProvider()
 
-    struct Entry {
-        let time: Date
-        let app: String
-        let bundleId: String
+    struct Context: Sendable {
+        enum Source: String, Sendable { case accessibility, ocr }
+
         let text: String
-        /// Website host at capture time (browsers only) — tabs share one bundle
-        /// id, so without this a previous site's text masquerades as the current
-        /// tab's context.
-        var host: String?
-        /// Window title at capture time. Chat apps keep one window across
-        /// channels/threads; the title tells them apart, so a previous
-        /// conversation never passes for the current one.
-        var windowTitle: String?
+        let source: Source
+        let revision: UInt64
     }
 
-    private(set) var history: [Entry] = []
+    private struct CachedContext {
+        let origin: ContentAccessPolicy.Snapshot
+        let context: Context
+        var observedAt: Date
+    }
+
+    private var cached: CachedContext?
+    private var revision: UInt64 = 0
+    private var captureTask: Task<Void, Never>?
+    private var captureID: UInt64 = 0
+    private var lastOrigin: ContentAccessPolicy.Snapshot?
     private var lastCaptureStarted = Date.distantPast
-    private var capturing = false
-    /// A capture is running right now.
-    var isCapturing: Bool { capturing }
-
-    private let minInterval: TimeInterval = 1.5   // throttle captures
-    private let maxEntries = 20
-    private let maxAge: TimeInterval = 150         // stale screen text is noise, but
-                                                   // conversations stay relevant a while
-                                                   // and captures don't land every minute
-
-    /// Logged once so a missing permission (which silently zeroes out screen context
-    /// forever otherwise) is actually diagnosable instead of invisible.
     private var warnedNoPermission = false
+    private let minInterval: TimeInterval = 1.5
+    private let maxAge: TimeInterval = 30
 
-    /// Fired when a capture lands with genuinely NEW content (dedup'd against the
-    /// previous snapshot for the same app). The Engine uses it to regenerate a
-    /// visible suggestion against the fresh context — without this, a capture only
-    /// ever benefits the NEXT prediction.
+    var isCapturing: Bool { captureTask != nil }
     var onFreshContext: ((_ bundleId: String) -> Void)?
-
-    /// Set by the Engine on every keystroke. Captures are frozen while the user is
-    /// mid-burst (<1s since the last edit): mid-burst snapshots are jittery AND
-    /// invalidate the KV cache exactly when latency matters most — capture on
-    /// pause/commit instead.
     var lastEditAt = Date.distantPast
 
     private init() {}
-
-    func discardHistory() { history.removeAll() }
-
-    // MARK: Permission
 
     func hasPermission() -> Bool { CGPreflightScreenCaptureAccess() }
 
     @discardableResult
     func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
 
-    // MARK: Capture (non-blocking)
+    func discardHistory() {
+        captureTask?.cancel()
+        captureTask = nil
+        captureID &+= 1
+        cached = nil
+        lastOrigin = nil
+    }
 
-    /// Trigger a capture of the focused window (if the throttle interval has elapsed).
-    /// Runs off the main thread; never blocks typing/prediction. The focused field's
-    /// own text is passed along so the OCR can strip it — the prompt already carries
-    /// that text verbatim via accessibility, so re-OCR'ing it only adds noise.
-    func refreshIfStale() {
-        guard let origin = ContentAccessPolicy.current() else { return }
-        let activePolicy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
-        guard activePolicy.includesScreenContext,
-              activePolicy.transcriptViaAX || AppSettings.shared.useScreenContext else { return }
-        guard activePolicy.transcriptViaAX || hasPermission() else {
+    private func sameScope(_ a: ContentAccessPolicy.Snapshot, _ b: ContentAccessPolicy.Snapshot) -> Bool {
+        a.generation == b.generation && a.windowFrame == b.windowFrame && a.matchesSurface(b)
+    }
+
+    private static func allowedSource(for origin: ContentAccessPolicy.Snapshot) -> Context.Source? {
+        let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
+        guard policy.includesScreenContext else { return nil }
+        if policy.transcriptViaAX { return .accessibility }
+        return AppSettings.shared.useScreenContext ? .ocr : nil
+    }
+
+    func refreshIfStale(origin authorized: ContentAccessPolicy.Snapshot? = nil, afterSend: Bool = false) {
+        guard let origin = authorized ?? ContentAccessPolicy.current(),
+              let source = Self.allowedSource(for: origin) else {
+            discardHistory()
+            return
+        }
+        if source == .ocr, !hasPermission() {
+            discardHistory()
             if !warnedNoPermission {
                 warnedNoPermission = true
-                Log.shared.info("screen memory: Screen Recording permission is not granted")
+                Log.shared.info("screencontextprovider.screen_memory_screen_recording_permission_is_not_granted")
             }
             return
         }
-        guard !capturing, Date().timeIntervalSince(lastCaptureStarted) > minInterval else { return }
-        // Mid-burst freeze: while the user is actively typing, snapshots jitter
-        // and thrash the KV cache — wait for the pause. But never for the FIRST
-        // capture of this window: clicking into a chat and typing straight away
-        // would otherwise leave the whole message without its conversation.
-        if Date().timeIntervalSince(lastEditAt) <= 1.0 {
-            let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-            let host = AccessibilityBridge.frontmostURLHost()
-            let title = Self.stableTitle(AccessibilityBridge.focusedElement()
-                .flatMap { ContextReader.windowOf($0) }
-                .flatMap { AccessibilityBridge.stringAttribute(kAXTitleAttribute as String, of: $0) })
-            // Only a FRESH capture counts — an expired one is discarded by
-            // `contextText`, so treating it as known left the prompt empty.
-            let known = history.contains {
-                $0.bundleId == bid && $0.host == host && $0.windowTitle == title
-                    && Date().timeIntervalSince($0.time) < 20
+        let now = Date()
+        if let lastOrigin, sameScope(lastOrigin, origin) {
+            if !afterSend {
+                guard !isCapturing, now.timeIntervalSince(lastCaptureStarted) > minInterval else { return }
+                // Keep the prompt steady during a burst when this surface already has context.
+                if let cached, now.timeIntervalSince(lastEditAt) <= 1,
+                   sameScope(cached.origin, origin), now.timeIntervalSince(cached.observedAt) < maxAge { return }
             }
-            guard !known else { return }
+        } else {
+            // A new field, conversation, tab, or window gets its own first capture immediately.
+            discardHistory()
         }
-        capturing = true
-        lastCaptureStarted = Date()
+        guard ContentAccessPolicy.isCurrent(origin),
+              AccessibilityBridge.isTextInput(origin.element) else { return }
+        captureTask?.cancel()
 
-        // Capture the window the user is typing in (like cotabby/KeyType), and pass
-        // the focused field's own text so we can strip it from the OCR (we don't want
-        // to echo what's already being typed).
-        let front = NSWorkspace.shared.frontmostApplication
-        let frontPid = front?.processIdentifier
-        let frontName = front?.localizedName ?? "Window"
-        let frontBid = front?.bundleIdentifier ?? ""
-        let focused = AccessibilityBridge.focusedElement()
-        let fieldText = focused.flatMap { AccessibilityBridge.stringValue(of: $0) } ?? ""
-        let caretRect = focused.flatMap { AccessibilityBridge.caretRect(of: $0) }
-        let windowFrame = AccessibilityBridge.focusedWindowFrame()
-        let cropMode = AppSettings.ScreenCropMode.caretCropped
-        // Chat apps (host-aware, so web chats count too) keep the accessibility
-        // transcript as a fallback for when the screen read produces nothing.
-        let frontHost = origin.host
-        let frontTitle = focused.flatMap { ContextReader.windowOf($0) }
-            .flatMap { AccessibilityBridge.stringAttribute(kAXTitleAttribute as String, of: $0) }
-        let policy = AppPolicyStore.policy(forBundleId: frontBid, host: frontHost)
-        let tryAXTranscript = policy.transcriptViaAX
-        // Extract exactly what the prompt will use (plus nothing that would be
-        // clipped away later) — keeps the transcript budget and the prompt budget
-        // in lockstep.
-        let transcriptBudget = policy.screenContextCap ?? AppPolicyStore.defaultContextCap
-        let windowBox = tryAXTranscript
-            ? focused.flatMap { ContextReader.windowOf($0) }.map(AXElementBox.init) : nil
-        let focusedBox = focused.map(AXElementBox.init)
-        // The input field's frame anchors the conversation column — the transcript
-        // walk keeps only text in that column, so sidebars (session/contact lists)
-        // stop masquerading as the conversation.
-        let columnFrame = focused.flatMap { AccessibilityBridge.elementFrame(of: $0) }
-        let ocrField = columnFrame
+        let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
+        let budget = AppPolicyStore.captureBudget(cap: policy.screenContextCap ?? AppPolicyStore.defaultContextCap,
+                                                  userLimited: policy.userLimitedContext)
+        let fieldFrame = AccessibilityBridge.elementFrame(of: origin.element)
+        let caret = source == .ocr ? AccessibilityBridge.caretRect(of: origin.element) : nil
+        let draft = source == .ocr
+            ? String((AccessibilityBridge.stringValue(of: origin.element) ?? "").suffix(2000)) : ""
+        lastOrigin = origin
+        lastCaptureStarted = now
+        captureID &+= 1
+        let id = captureID
 
-        Task.detached(priority: .utility) {
-            if await ContentAccessPolicy.isCurrent(origin), let windowBox,
-               let transcript = TranscriptExtractor.extract(
-                    windowElement: windowBox.element,
-                    excludingSubtreeOf: focusedBox?.element,
-                    columnFrame: columnFrame, budget: transcriptBudget),
-               transcript.count >= 80 {
-                await MainActor.run {
-                    self.capturing = false
-                    guard ContentAccessPolicy.isCurrent(origin) else { return }
-                    self.append(app: frontName, bundleId: frontBid, text: transcript,
-                                windowTitle: frontTitle,
-                                host: frontHost, source: "ax transcript")
-                }
+        captureTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled, await ContentAccessPolicy.isCurrent(origin) else {
+                await self?.finish(id: id, origin: origin, source: source, text: nil)
                 return
             }
-            // Conversation policies use AX only; screenshots remain a separate opt-in.
-            if !tryAXTranscript {
-                let capture = await ScreenContextProvider.captureFocusedWindow(
-                    pid: frontPid, fieldText: fieldText, cropMode: cropMode, caretRect: caretRect,
-                    windowFrame: windowFrame, fieldFrame: ocrField, origin: origin)
-                if let (app, bid, text) = capture, text.count >= 12 {
-                    await MainActor.run {
-                        self.capturing = false
-                        guard ContentAccessPolicy.isCurrent(origin) else { return }
-                        self.append(app: app, bundleId: bid, text: text, windowTitle: frontTitle, host: frontHost)
-                    }
-                    return
+            let text: String?
+            switch source {
+            case .accessibility:
+                text = origin.window.flatMap {
+                    TranscriptExtractor.extract(windowElement: $0, excludingSubtreeOf: origin.element,
+                                                columnFrame: fieldFrame, budget: budget)
                 }
+            case .ocr:
+                let capture = await Self.captureFocusedWindow(pid: origin.pid, fieldText: draft,
+                    cropMode: .caretCropped, caretRect: caret, windowFrame: origin.windowFrame,
+                    fieldFrame: fieldFrame, origin: origin, budget: budget)
+                text = capture?.2
             }
-            await MainActor.run {
-                self.capturing = false
-                Log.shared.debug("screen memory: capture produced no usable text this round")
-            }
+            guard !Task.isCancelled else { return }
+            await self?.finish(id: id, origin: origin, source: source, text: text)
         }
     }
 
-    private func append(app: String, bundleId: String, text: String,
-                        windowTitle: String? = nil, host: String? = nil, source: String = "ocr") {
-        // Normalize away chat-UI jitter (timestamps, presence, "(edited)") BEFORE
-        // storing — the stored snapshot must stay byte-identical between real
-        // messages or every capture invalidates the prompt's KV prefix.
-        let normalized = SecretSanitizer.sanitize(TranscriptNormalizer.normalize(text))
-        guard normalized.count >= 12 else { return }
-        // Meaningful-change gate: a real new message changes the (normalized)
-        // tail; scroll/timestamp jitter doesn't. Same tail + similar length ⇒
-        // keep the EXISTING snapshot so the prompt bytes don't move.
-        if let last = history.last(where: {
-            $0.bundleId == bundleId && $0.host == host && $0.windowTitle == Self.stableTitle(windowTitle)
-        }),
-           !TranscriptNormalizer.isMeaningfulChange(old: last.text, new: normalized) {
+    private func finish(id: UInt64, origin: ContentAccessPolicy.Snapshot, source: Context.Source, text: String?) {
+        guard id == captureID else { return }
+        captureTask = nil
+        guard ContentAccessPolicy.isCurrent(origin), Self.allowedSource(for: origin) == source else {
+            discardHistory()
             return
         }
-        history.append(Entry(time: Date(), app: app, bundleId: bundleId,
-                             text: normalized, host: host, windowTitle: Self.stableTitle(windowTitle)))
 
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        history.removeAll { $0.time < cutoff }
-        if history.count > maxEntries {
-            history.removeFirst(history.count - maxEntries)
+        let reading = SecretSanitizer.sanitize(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date()
+        if reading.isEmpty {
+            Log.shared.debug("screencontextprovider.screen_memory_capture_produced_no_usable_text_this_round")
+            // Give a momentary OCR/AX miss time to recover, but clear context when the view stays empty.
+            if let cached, now.timeIntervalSince(cached.observedAt) > 4 {
+                self.cached = nil
+                onFreshContext?(origin.bundleId)
+            }
+            return
         }
-        Log.shared.debug("screen memory: +\(normalized.count) chars from \(app) (bid=\(bundleId)\(host.map { ", host=\($0)" } ?? ""), \(source)) (entries=\(history.count))")
-        onFreshContext?(bundleId)
+        if cached?.context.text == reading, cached?.context.source == source {
+            cached?.observedAt = now
+            return
+        }
+
+        revision &+= 1
+        cached = CachedContext(origin: origin, context: Context(text: reading, source: source, revision: revision),
+                               observedAt: now)
+        Log.shared.debug("screencontextprovider.screen_memory")
+        onFreshContext?(origin.bundleId)
     }
 
-    /// The freshest OCR snapshot for a specific bundle ID, capped to `cap` characters.
-    /// Only the single most recent entry is used — consecutive snapshots of the same
-    /// window are near-duplicates that would eat the whole budget — and staleness is
-    /// enforced here too (append-time pruning alone lets an old entry linger while
-    /// capture is paused).
-    /// Window title without volatile decorations — unread counts "(3) ", "• ",
-    /// "*" dirty markers — so a new message doesn't look like a different window.
+    /// The remembered context cut to `cap` characters. With `typed`, older lines
+    /// that share words with the typed text may replace some of the newest ones.
+    func context(for origin: ContentAccessPolicy.Snapshot, cap: Int, typed: String? = nil,
+                 extraQuery: [String] = []) -> Context? {
+        guard cap > 0, let cached, Date().timeIntervalSince(cached.observedAt) < maxAge,
+              sameScope(cached.origin, origin), Self.allowedSource(for: origin) == cached.context.source,
+              cached.context.source != .ocr || hasPermission(),
+              ContentAccessPolicy.isCurrent(origin) else { return nil }
+        let text = Self.cut(cached.context.text, cap: cap, typed: typed, extraQuery: extraQuery)
+        guard !text.isEmpty else { return nil }
+        return Context(text: text, source: cached.context.source, revision: cached.context.revision)
+    }
+
+    /// Newest whole lines within `cap`, or — given the typed text — the relevance
+    /// selection, which falls back to exactly the newest-lines cut.
+    nonisolated static func cut(_ text: String, cap: Int, typed: String?, extraQuery: [String] = []) -> String {
+        guard cap > 0 else { return "" }
+        guard let typed, text.count > cap else { return OCRCleaner.recentLines(text, cap: cap) }
+        return ScreenContextSelector.select(text, budget: cap, typedText: typed, extraQuery: extraQuery,
+                                            fallback: { OCRCleaner.recentLines($0, cap: $1) })
+    }
+
+    /// Ignore unread and editing badges when comparing window titles.
     nonisolated static func stableTitle(_ title: String?) -> String? {
         guard var t = title?.trimmingCharacters(in: .whitespaces), !t.isEmpty else { return nil }
         t = t.replacingOccurrences(of: #"^(\(\d+\+?\)|\[\d+\]|[•●*])\s*"#, with: "", options: .regularExpression)
@@ -218,216 +188,120 @@ final class ScreenContextProvider: ObservableObject {
         return t.isEmpty ? nil : t
     }
 
-    func contextText(for bundleId: String?, cap: Int, host: String? = nil,
-                     windowTitle: String? = AccessibilityBridge.focusedWindowTitle()) -> String {
-        guard let access = ContentAccessPolicy.current(), access.bundleId == bundleId,
-              !history.isEmpty, let bundleId else { return "" }
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        // Browsers share one bundle id across tabs — when a host is known, only
-        // same-host entries count as CURRENT context (a previous site's text is
-        // offered separately as previous-app background, never as current).
-        let matching = history.filter {
-            $0.bundleId == bundleId && $0.time >= cutoff
-                && $0.host == access.host
-                && (windowTitle == nil || $0.windowTitle == nil || $0.windowTitle == Self.stableTitle(windowTitle))
-        }
-        Log.shared.debug("screen context requested for bid=\(bundleId)\(host.map { " host=\($0)" } ?? ""), found \(matching.count) fresh entries out of \(history.count) total")
-        guard var text = matching.last?.text else { return "" }
-        if text.count > cap { text = String(text.suffix(cap)) }
-        return text
-    }
-
-    /// One-shot diagnostic: capture the frontmost window, OCR it, and log the result
-    /// at info level so we can confirm the capture+OCR pipeline works on this machine.
+    /// One-shot diagnostic records whether the authorized OCR capture succeeded.
     func selfTest() {
-        guard ContentAccessPolicy.current() != nil, hasPermission() else {
-            Log.shared.info("screen self-test: no Screen Recording permission")
+        guard let origin = ContentAccessPolicy.current(), Self.allowedSource(for: origin) == .ocr,
+              hasPermission() else {
+            Log.shared.info("screencontextprovider.screen_self_test_no_screen_recording_permission")
             return
         }
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let windowFrame = AccessibilityBridge.focusedWindowFrame()
         Task.detached(priority: .utility) {
-            if let (app, _, text) = await ScreenContextProvider.captureFocusedWindow(pid: pid, fieldText: "", cropMode: .caretCropped, caretRect: nil, windowFrame: windowFrame) {
-                Log.shared.info("screen self-test: OCR \(text.count) chars from \(app)")
+            if await Self.captureFocusedWindow(pid: origin.pid, fieldText: "", cropMode: .caretCropped,
+                caretRect: nil, windowFrame: origin.windowFrame, origin: origin) != nil {
+                Log.shared.info("screencontextprovider.screen_self_test_ocr")
             } else {
-                Log.shared.info("screen self-test: no content window captured")
+                Log.shared.info("screencontextprovider.screen_self_test_no_content_window_captured")
             }
         }
     }
 
-    // MARK: Capture + OCR implementation
-
-    /// Apps whose windows are UI chrome, not content — never OCR these.
     nonisolated private static let systemBundleIDs: Set<String> = [
         "com.apple.dock", "com.apple.controlcenter", "com.apple.notificationcenterui",
         "com.apple.WindowManager", "com.apple.systemuiserver", "com.apple.spotlight",
         "com.apple.wallpaper", "app.tabtype.TabType",
     ]
 
-    /// Capture and OCR the **focused** window (the frontmost app's largest window) —
-    /// the context around where the user is typing, like cotabby/KeyType. Strips the
-    /// focused field's own text (`fieldText`) so we don't echo what's being typed.
+    /// Match the screenshot to the authorized AX window by PID and bounds. A missing
+    /// or ambiguous match yields no context.
     nonisolated static func captureFocusedWindow(
-        pid: pid_t?, fieldText: String, cropMode: AppSettings.ScreenCropMode, caretRect: CGRect?, windowFrame: CGRect?,
-        fieldFrame: CGRect? = nil, origin: ContentAccessPolicy.Snapshot? = nil
+        pid: pid_t?, fieldText: String, cropMode: AppSettings.ScreenCropMode, caretRect: CGRect?, windowFrame _: CGRect?,
+        fieldFrame: CGRect? = nil, origin: ContentAccessPolicy.Snapshot? = nil, budget: Int = 1200
     ) async -> (String, String, String)? {
         let authorization: ContentAccessPolicy.Snapshot?
         if let origin { authorization = origin }
         else { authorization = await ContentAccessPolicy.current() }
-        guard let authorization, await screenshotAllowed(for: authorization), pid == authorization.pid,
-              await ContentAccessPolicy.isCurrent(authorization) else { return nil }
+        guard let authorization, pid == authorization.pid, let frame = authorization.windowFrame,
+              await screenshotAllowed(for: authorization) else { return nil }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                true, onScreenWindowsOnly: true)
-            guard await ContentAccessPolicy.isCurrent(authorization),
-                  await screenshotAllowed(for: authorization) else { return nil }
-
-            let candidates = content.windows.filter { w in
-                guard w.isOnScreen, w.frame.width > 120, w.frame.height > 80 else { return false }
-                if let bid = w.owningApplication?.bundleIdentifier,
-                   systemBundleIDs.contains(bid) { return false }
+            let windows = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true).windows
+            guard await screenshotAllowed(for: authorization) else { return nil }
+            let candidates = windows.filter { window in
+                guard window.isOnScreen, window.frame.width > 120, window.frame.height > 80 else { return false }
+                if let bundleId = window.owningApplication?.bundleIdentifier, systemBundleIDs.contains(bundleId) {
+                    return false
+                }
                 return true
             }
-            
-            guard let frame = authorization.windowFrame,
-                  let index = ContentAccessPolicy.windowIndex(pid: authorization.pid, frame: frame,
+            guard let index = ContentAccessPolicy.windowIndex(pid: authorization.pid, frame: frame,
                     windows: candidates.map { ($0.owningApplication?.processID, $0.frame) }) else { return nil }
             let window = candidates[index]
 
-            let config = SCStreamConfiguration()
-            let scale = 2
-            config.width = min(Int(window.frame.width) * scale, 3000)
-            config.height = min(Int(window.frame.height) * scale, 3000)
-            config.showsCursor = false
             let filter = SCContentFilter(desktopIndependentWindow: window)
-            guard await ContentAccessPolicy.isCurrent(authorization),
+            let config = SCStreamConfiguration()
+            let scale = min(max(2, CGFloat(filter.pointPixelScale)), 3600 / max(frame.width, frame.height))
+            config.width = Int((window.frame.width * scale).rounded())
+            config.height = Int((window.frame.height * scale).rounded())
+            config.showsCursor = false
+            config.ignoreShadowsSingleWindow = true
+            guard await screenshotAllowed(for: authorization),
+                  let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
                   await screenshotAllowed(for: authorization) else { return nil }
-            guard var image = try? await SCScreenshotManager.captureImage(
-                contentFilter: filter, configuration: config) else { return nil }
-            guard await ContentAccessPolicy.isCurrent(authorization),
-                  await screenshotAllowed(for: authorization) else { return nil }
-            
-            // Caret cropping: keep only the vertical band around the caret's line.
-            // Crop the height ONLY — text flows horizontally, so a horizontal pixel
-            // crop slices through glyphs and OCRs mid-word fragments ("goDB Atlas
-            // archive cost optimiza"). Column selection happens post-OCR instead,
-            // via each observation's bounding box vs the caret X (see ocr()).
-            // AX caret rects, SCWindow frames, and CGImage crop rects all use a
-            // top-left origin, so no flip.
-            var caretNormX: CGFloat?
-            // Best (Cotypist's region): what's ABOVE the input field — the
-            // conversation or document it belongs to — up to 800pt, in the field's
-            // column ±70pt. The field itself and everything beside it drop out.
-            let scaleX = CGFloat(image.width) / window.frame.width
-            let scaleY = CGFloat(image.height) / window.frame.height
-            if let field = fieldFrame, field.width >= 60 {
-                let top = field.minY - window.frame.minY
-                let height = min(top, 800)
-                let left = max(0, field.minX - 70 - window.frame.minX)
-                let right = min(window.frame.width, field.maxX + 70 - window.frame.minX)
-                let rect = CGRect(x: left * scaleX, y: (top - height) * scaleY,
-                                  width: (right - left) * scaleX, height: height * scaleY)
-                if height >= 20, right - left >= 60, let cropped = image.cropping(to: rect.integral) {
-                    image = cropped
-                    guard let text = ocr(image, excluding: fieldText, cropMode: .caretCropped) else { return nil }
-                    let app = window.owningApplication?.applicationName ?? "Window"
-                    let bid = window.owningApplication?.bundleIdentifier ?? ""
-                    return (app, bid, text)
-                }
-            }
-            if cropMode == .caretCropped, let caret = caretRect {
-                // caret position relative to the window's top-left corner
-                let localY = caret.midY - window.frame.minY
-                let cropHeightPts: CGFloat = 500   // ±250 around the caret line
-                // Inset the boundaries slightly so half-height glyph rows at the
-                // crop edges don't OCR into garbage lines.
-                let edgeInset: CGFloat = 8 * scaleY
-                let cropMinY = max(0, (localY - cropHeightPts / 2) * scaleY + edgeInset)
-                let cropMaxY = min(CGFloat(image.height), (localY + cropHeightPts / 2) * scaleY - edgeInset)
-                let rect = CGRect(x: 0, y: cropMinY,
-                                  width: CGFloat(image.width), height: cropMaxY - cropMinY)
-                if rect.height > 40, let cropped = image.cropping(to: rect) {
-                    image = cropped
-                }
-                caretNormX = min(max((caret.midX - window.frame.minX) / window.frame.width, 0), 1)
-            }
 
-            guard let text = ocr(image, excluding: fieldText, cropMode: cropMode, caretNormX: caretNormX) else { return nil }
-            let app = window.owningApplication?.applicationName ?? "Window"
-            let bid = window.owningApplication?.bundleIdentifier ?? ""
-            return (app, bid, text)
+            let layoutInput = await layoutInput(for: authorization, field: fieldFrame, caret: caretRect,
+                                                caretCropped: cropMode == .caretCropped)
+            guard let layoutInput, !Task.isCancelled else { return nil }
+            let layout = ScreenOCRLayout(window: window.frame, field: layoutInput.field, caret: layoutInput.caret,
+                                         caretCropped: cropMode == .caretCropped)
+            guard let text = ocr(image, window: window.frame, layout: layout, draft: fieldText, cap: budget,
+                                 columnar: cropMode == .columnar),
+                  await screenshotAllowed(for: authorization) else { return nil }
+            return (window.owningApplication?.applicationName ?? "Window", authorization.bundleId, text)
         } catch {
-            Log.shared.info("screen capture failed: \(error.localizedDescription)")
+            Log.shared.info("screencontextprovider.screen_capture_failed")
             return nil
         }
     }
 
     private static func screenshotAllowed(for origin: ContentAccessPolicy.Snapshot) -> Bool {
-        let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
-        return AppSettings.shared.useScreenContext && policy.includesScreenContext && !policy.transcriptViaAX
+        !Task.isCancelled && allowedSource(for: origin) == .ocr && CGPreflightScreenCaptureAccess()
+            && ContentAccessPolicy.isCurrent(origin)
     }
 
-    nonisolated private static func ocr(_ image: CGImage, excluding fieldText: String = "",
-                                        cropMode: AppSettings.ScreenCropMode,
-                                        caretNormX: CGFloat? = nil) -> String? {
+    private static func layoutInput(for origin: ContentAccessPolicy.Snapshot, field: CGRect?, caret: CGRect?,
+                                    caretCropped: Bool) -> (field: CGRect?, caret: CGRect?)? {
+        guard ContentAccessPolicy.isCurrent(origin) else { return nil }
+        guard caretCropped else { return (field, caret) }
+        return (field ?? AccessibilityBridge.elementFrame(of: origin.element),
+                caret ?? AccessibilityBridge.caretRect(of: origin.element))
+    }
+
+    nonisolated private static func ocr(_ image: CGImage, window: CGRect, layout: ScreenOCRLayout,
+                                        draft: String, cap: Int, columnar: Bool) -> String? {
+        // Crop vertically before OCR and constrain horizontal relevance after OCR so that
+        // words near the edge of a writing column are recognized without clipping glyphs.
+        let scaleX = CGFloat(image.width) / window.width
+        let scaleY = CGFloat(image.height) / window.height
+        let pixels = CGRect(x: 0, y: (layout.region.minY - window.minY) * scaleY,
+                            width: CGFloat(image.width), height: layout.region.height * scaleY).integral
+            .intersection(CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height)))
+        guard pixels.height >= 30, let cropped = image.cropping(to: pixels) else { return nil }
+        let imageRegion = CGRect(x: window.minX, y: window.minY + pixels.minY / scaleY,
+                                 width: pixels.width / scaleX, height: pixels.height / scaleY)
+
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = true
-        request.minimumTextHeight = 0.004
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return nil
-        }
-        guard var observations = request.results else { return nil }
+        request.minimumTextHeight = Float(min(0.03, 5 / imageRegion.height))
+        let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
+        do { try handler.perform([request]) } catch { return nil }
 
-        // Caret-column filter: keep only observations whose horizontal span contains
-        // the caret X (with slack). The content column the user is typing under
-        // spans the caret; sidebars and side panels sit entirely to one side of it
-        // and drop out — without any pixel cropping that would slice words.
-        if cropMode == .caretCropped, let cx = caretNormX {
-            // Generous slack: Electron caret X is imprecise and conversation columns
-            // are wide — a tight band discards the whole capture.
-            observations = observations.filter {
-                $0.boundingBox.minX - 0.15 <= cx && cx <= $0.boundingBox.maxX + 0.15
-            }
+        let lines = (request.results ?? []).compactMap { observation -> ScreenOCRLayout.Line? in
+            guard let recognized = observation.topCandidates(1).first else { return nil }
+            return ScreenOCRLayout.Line(text: recognized.string,
+                bounds: ScreenOCRLayout.windowBounds(visionBounds: observation.boundingBox, imageRegion: imageRegion),
+                confidence: recognized.confidence)
         }
-
-        var raw: [String] = []
-        if cropMode == .columnar {
-            // Sort primarily by X (to group columns) and secondarily by Y (top to bottom within column)
-            // Vision's bounding box is normalized 0.0-1.0
-            raw = observations.sorted { a, b in
-                let dx = abs(a.boundingBox.midX - b.boundingBox.midX)
-                // If they are separated horizontally by > 15% of the window, they are in different columns
-                if dx > 0.15 {
-                    return a.boundingBox.midX < b.boundingBox.midX
-                }
-                return a.boundingBox.origin.y > b.boundingBox.origin.y
-            }.compactMap { $0.topCandidates(1).first?.string }
-        } else {
-            // Vision's y origin is bottom-left; sort descending y for top→bottom reading.
-            raw = observations
-                .sorted { $0.boundingBox.origin.y > $1.boundingBox.origin.y }
-                .compactMap { $0.topCandidates(1).first?.string }
-        }
-        // Drop lines that duplicate the text the user is typing. OCR mangles
-        // characters, so compare on a normalized form (lowercased, letters/digits
-        // only) and in both directions: the field containing the line, or the line
-        // containing a long run of the field.
-        let field = OCRCleaner.normalized(fieldText)
-        if !field.isEmpty {
-            raw = raw.filter { line in
-                let t = OCRCleaner.normalized(line)
-                guard t.count >= 4 else { return false }
-                if field.contains(t) { return false }
-                if t.count >= 20 && t.contains(String(field.suffix(20))) { return false }
-                return true
-            }
-        }
-        let text = OCRCleaner.clean(raw)
-        return text.isEmpty ? nil : text
+        return layout.context(from: lines, excluding: draft, cap: cap, columnar: columnar)
     }
 }

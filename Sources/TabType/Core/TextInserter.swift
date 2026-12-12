@@ -2,8 +2,8 @@ import AppKit
 import CoreGraphics
 
 /// Inserts accepted suggestion text into the frontmost app by synthesizing
-/// keyboard events carrying the Unicode string. This avoids touching the
-/// pasteboard, so the user's clipboard is never disturbed.
+/// keyboard events carrying the Unicode string, or an app-specific paste path.
+/// The paste path restores its saved clipboard only if no newer copy replaced it.
 enum TextInserter {
 
     /// Marker written to each synthesized event's user-data field so our own

@@ -7,15 +7,19 @@ public struct CorpusEntry: Codable, Sendable, Equatable {
     public var category: String
     /// The app the text was written in, as a hint for prompting ("Slack", "Mail"…).
     public var app: String?
+    /// Stable identifier for a conversation within this app, when known.
+    public var conversationID: String?
     /// What was on screen around the field (e.g. the conversation so far, newest
     /// last, or an email being replied to). May be empty.
     public var context: String
     /// The author's own text — the thing suggestions are scored against.
     public var text: String
 
-    public init(category: String, app: String? = nil, context: String = "", text: String) {
+    public init(category: String, app: String? = nil, context: String = "", text: String,
+                conversationID: String? = nil) {
         self.category = category
         self.app = app
+        self.conversationID = conversationID
         self.context = context
         self.text = text
     }
@@ -29,26 +33,46 @@ public enum SplitKind: String, Codable, Sendable, CaseIterable {
     case midword
 }
 
+public enum EvalScreenContext: String, Sendable {
+    case focused, unfiltered, none
+}
+
 /// A single evaluation case: the field holds `prefix` with the caret at its end, and
 /// the author actually went on to type `truth`.
 public struct EvalCase: Codable, Sendable, Equatable {
     public var id: String
     public var category: String
     public var app: String?
+    public var conversationID: String?
     public var kind: SplitKind
     public var context: String
+    /// Optional whole-window capture for comparing against the focused context.
+    public var unfilteredContext: String?
     public var prefix: String
     public var truth: String
 
     public init(id: String, category: String, app: String?, kind: SplitKind,
-                context: String, prefix: String, truth: String) {
+                context: String, prefix: String, truth: String,
+                conversationID: String? = nil, unfilteredContext: String? = nil) {
         self.id = id
         self.category = category
         self.app = app
+        self.conversationID = conversationID
         self.kind = kind
         self.context = context
+        self.unfilteredContext = unfilteredContext
         self.prefix = prefix
         self.truth = truth
+    }
+
+    public func usingScreenContext(_ source: EvalScreenContext) -> EvalCase {
+        var selected = self
+        switch source {
+        case .focused: break
+        case .unfiltered: selected.context = unfilteredContext ?? context
+        case .none: selected.context = ""
+        }
+        return selected
     }
 }
 
@@ -64,9 +88,17 @@ public struct CaseResult: Codable, Sendable, Equatable {
     /// The backend's confidence in its first word, when it reports one — lets
     /// `tabtype-eval sweep` tune the show threshold from a single ungated run.
     public var confidence: Double?
+    /// Decoder scores before the show gate. Complete phrase replay requires
+    /// extensionThreshold == 0; older runs leave these fields nil.
+    public var words: [WordScore]?
+    public var followsHint: Bool?
+    public var hintSupport: Int?
+    public var midword: Bool?
 
     public init(id: String, category: String, kind: SplitKind, suggestion: String,
-                truth: String, score: CaseScore, latencyMs: Double, confidence: Double? = nil) {
+                truth: String, score: CaseScore, latencyMs: Double, confidence: Double? = nil,
+                words: [WordScore]? = nil, followsHint: Bool? = nil,
+                hintSupport: Int? = nil, midword: Bool? = nil) {
         self.id = id
         self.category = category
         self.kind = kind
@@ -75,6 +107,10 @@ public struct CaseResult: Codable, Sendable, Equatable {
         self.score = score
         self.latencyMs = latencyMs
         self.confidence = confidence
+        self.words = words
+        self.followsHint = followsHint
+        self.hintSupport = hintSupport
+        self.midword = midword
     }
 }
 
@@ -86,14 +122,17 @@ public struct EvalRun: Codable, Sendable {
     public var date: Date
     public var summary: EvalSummary
     public var results: [CaseResult]
+    /// Effective run parameters, without retrieved private hint text.
+    public var configuration: [String: String]?
 
     public init(backend: String, model: String, date: Date = Date(),
-                summary: EvalSummary, results: [CaseResult]) {
+                summary: EvalSummary, results: [CaseResult], configuration: [String: String]? = nil) {
         self.backend = backend
         self.model = model
         self.date = date
         self.summary = summary
         self.results = results
+        self.configuration = configuration
     }
 }
 

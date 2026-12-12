@@ -1,4 +1,5 @@
 import Foundation
+import TabTypeKit
 
 enum InsertionStrategy {
     case auto        // keystroke, upgrading to paste for long/multiline text
@@ -46,9 +47,14 @@ struct AppPolicy {
     /// Read a conversation using AX only. No screenshot fallback: screenshot
     /// document context is controlled separately by the global opt-in.
     var transcriptViaAX: Bool = false
+    /// Identifies messaging surfaces even when the user disables transcript reading.
+    var isConversationApp: Bool = false
     /// Overrides the default screen-context character budget for this app (nil = use
     /// the global default). Chat apps get a larger budget so more transcript survives.
     var screenContextCap: Int?
+    /// The user picked the small context size for this app: capture reads no more
+    /// than the budget, so nothing beyond it is ever held in screen memory.
+    var userLimitedContext: Bool = false
     var insertionStrategy: InsertionStrategy = .auto
     var insertion = InsertionOptions()
     /// Grey ghost text instead of the app's own text colour.
@@ -79,6 +85,9 @@ struct AppPolicy {
     var autocorrectOverride: Bool?
     /// Extra instructions appended to the model persona for this app.
     var customInstructions: String = ""
+    var predictionStyle: PredictionStyle?
+    /// A resolved app or website preference used with the writing privacy policy.
+    var learnFromWriting: Bool?
     /// Long-form writing apps: the surrounding document is the context that
     /// matters — bigger caret window + document-head anchoring.
     var documentProfile: Bool = false
@@ -114,6 +123,7 @@ extension AppPolicy {
     var summaryLines: [String] {
         guard isEnabled else { return ["Completions are turned off for this app."] }
         var lines: [String] = []
+        if let predictionStyle { lines.append("Prediction style: \(predictionStyle.rawValue.capitalized).") }
         switch profile {
         case .chat:
             lines.append(transcriptViaAX
@@ -186,6 +196,9 @@ struct AppOverride: Codable, Equatable {
     var straightQuotes: Bool?
     /// Grey ghost text instead of the app's own text colour.
     var greySuggestion: Bool?
+    /// Optional string keeps unknown future style values from breaking decoding
+    /// of the whole override (including an explicit app disable).
+    var predictionStyle: String?
 
     var isDefault: Bool {
         enabled == nil && midLineEnabled == nil && autocorrectEnabled == nil
@@ -195,7 +208,7 @@ struct AppOverride: Codable, Equatable {
             && textMirror == nil && ignoreSizeThresholds == nil
             && insertionChunkSize == nil && nonBreakingSpaces == nil && spaceKeyEvents == nil
             && pasteMatchStyle == nil && backspaceAfterPaste == nil && straightQuotes == nil
-            && greySuggestion == nil
+            && greySuggestion == nil && predictionStyle == nil
     }
 }
 
@@ -234,10 +247,11 @@ enum AppPolicyStore {
     ]
     private static let codeEditorBundlePrefixes = ["com.jetbrains."]
 
-    /// Electron/Chromium apps whose AX caret bounds lag the real caret while
+    /// Apps with web/Electron composers whose AX bounds can lag the real caret
     /// typing (observed ~0.5s in Claude Desktop) — inline ghost placement can't be
     /// trusted there; suggestions render as a bubble above the caret instead.
-    private static let electronApps: Set<String> = [
+    private static let laggyCaretApps: Set<String> = [
+        "com.openai.codex", "com.openai.chat",
         "com.anthropic.claudefordesktop", "com.tinyspeck.slackmacgap",
         "com.hnc.Discord", "net.whatsapp.WhatsApp", "notion.id", "md.obsidian",
         "com.microsoft.VSCode", "com.spotify.client", "com.figma.Desktop",
@@ -262,6 +276,16 @@ enum AppPolicyStore {
     nonisolated static let chatContextCap = 1400
     /// Default screen-context budget for everything else.
     nonisolated static let defaultContextCap = 700
+    /// Most characters a capture keeps in screen memory. The prompt still gets at
+    /// most the app's context budget; the extra lets relevant older lines be chosen.
+    nonisolated static let captureLookaheadLimit = 3000
+
+    /// Characters a capture keeps: three times the prompt budget up to
+    /// `captureLookaheadLimit`, or exactly the budget when the user limited it.
+    nonisolated static func captureBudget(cap: Int, userLimited: Bool) -> Int {
+        guard cap > 0 else { return 0 }
+        return userLimited ? cap : max(cap, min(captureLookaheadLimit, cap * 3))
+    }
 
     /// Web chat services: a browser tab on one of these hosts gets the full chat
     /// treatment (AX transcript + always-on context) — the DOM exposes messages
@@ -269,7 +293,7 @@ enum AppPolicyStore {
     static let chatDomains: Set<String> = [
         "claude.ai", "chatgpt.com", "chat.openai.com", "gemini.google.com",
         "web.whatsapp.com", "web.telegram.org", "discord.com", "app.slack.com",
-        "messenger.com", "chat.deepseek.com", "aistudio.google.com",
+        "messenger.com", "teams.microsoft.com", "chat.google.com", "chat.deepseek.com", "aistudio.google.com",
         "poe.com", "perplexity.ai",
     ]
 
@@ -296,6 +320,7 @@ enum AppPolicyStore {
         }
         if pasteApps.contains(id) { policy.insertionStrategy = .paste }
         if chatApps.contains(id) {
+            policy.isConversationApp = true
             policy.forceScreenContext = true
             policy.screenContextCap = chatContextCap
             // Chat transcripts read far cleaner from the AX tree than from OCR.
@@ -308,7 +333,7 @@ enum AppPolicyStore {
         // Electron/web apps: AX caret bounds lag behind the real caret while
         // typing — present only after a typing pause, and never mid-line (the
         // after-text position can't be trusted enough to avoid overlap there).
-        if electronApps.contains(id) {
+        if laggyCaretApps.contains(id) {
             policy.laggyCaret = true
             policy.allowsMidLine = false
         }
@@ -329,6 +354,8 @@ enum AppPolicyStore {
             policy.autocorrectOverride = o.autocorrectEnabled
             if o.improveCompatibility { policy.insertionStrategy = .paste }
             policy.customInstructions = o.customInstructions
+            policy.predictionStyle = o.predictionStyle.flatMap(PredictionStyle.init(rawValue:))
+            policy.learnFromWriting = o.learnFromWriting
             if let scale = o.ghostFontScale { policy.fontFactor *= scale }
             if let offset = o.ghostVerticalOffset { policy.verticalOffset += offset }
             if let mirror = o.textMirror { policy.textMirror = mirror }
@@ -367,10 +394,11 @@ enum AppPolicyStore {
         if let read = o.readConversation {
             policy.transcriptViaAX = read
             policy.forceScreenContext = read
+            policy.isConversationApp = policy.isConversationApp || read
             if read, policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
         }
         switch o.contextSize {
-        case "small": policy.screenContextCap = 300
+        case "small": policy.screenContextCap = 300; policy.userLimitedContext = true
         case "large": policy.screenContextCap = chatContextCap
         default: break
         }
@@ -390,9 +418,11 @@ enum AppPolicyStore {
         // Built-in web-chat services get the full chat treatment (before user
         // domain overrides, which stay the most specific and win last).
         if chatDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
-            policy.forceScreenContext = true
-            policy.transcriptViaAX = true
-            policy.screenContextCap = chatContextCap
+            policy.isConversationApp = true
+            let read = id.flatMap { userOverrides[$0]?.readConversation } ?? true
+            policy.forceScreenContext = read
+            policy.transcriptViaAX = read
+            if policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
         }
         let matches = userOverrides.compactMap { key, value -> (String, String, AppOverride)? in
             guard key.hasPrefix("domain:"),
@@ -408,11 +438,14 @@ enum AppPolicyStore {
         if let (_, _, o) = matches.first {
             if let e = o.enabled { policy.isEnabled = e }
             if let m = o.midLineEnabled { policy.allowsMidLine = m }
+            if let style = o.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) { policy.predictionStyle = style }
+            if let learn = o.learnFromWriting { policy.learnFromWriting = learn }
             if !o.customInstructions.isEmpty {
                 policy.customInstructions = policy.customInstructions.isEmpty
                     ? o.customInstructions
                     : policy.customInstructions + " " + o.customInstructions
             }
+            applyContextOverrides(o, to: &policy)
         }
         return policy
     }

@@ -1,8 +1,9 @@
 import Foundation
+import TabTypeKit
 
 /// A request to complete text at the caret — what `LlamaEngine` turns into a
 /// prompt (see `PromptAssembler`).
-struct CompletionRequest {
+struct CompletionRequest: Equatable {
     /// Text before the caret (the thing to continue).
     var beforeCursor: String
     /// Text after the caret (used to avoid duplicating what already follows).
@@ -15,6 +16,7 @@ struct CompletionRequest {
     var documentStart: String = ""
     /// `screenContext` is a conversation (`Name: message` lines, newest last).
     var screenIsConversation: Bool = false
+    var screenRevision: UInt64? = nil
     /// Generated mid-burst and PARKED for instant serving on the next pause; never
     /// presented directly.
     var speculative: Bool = false
@@ -25,9 +27,19 @@ struct CompletionRequest {
     var appName: String = ""
     var windowTitle: String = ""
     var fieldPlaceholder: String = ""
+    var recipient: String = ""
     var authorName: String = ""
     /// Writing style + global + per-app custom instructions.
     var customInstructions: String = ""
-    /// Per-app opt-in to learning from writing (overrides a global "off").
+    /// Effective per-app choice for collecting and reusing writing, after
+    /// resolving the per-app override against the global preference.
     var learnsFromWriting: Bool = false
+    var writingScope: WritingScope? = nil
+
+    func extends(_ previous: Self) -> Bool {
+        guard beforeCursor != previous.beforeCursor, beforeCursor.hasPrefix(previous.beforeCursor) else { return false }
+        var sameInput = self
+        sameInput.beforeCursor = previous.beforeCursor
+        return sameInput == previous
+    }
 }

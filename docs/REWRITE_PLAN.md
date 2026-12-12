@@ -1,3 +1,5 @@
+> Historical upstream implementation plan. Storage and privacy descriptions below are superseded by the current fork: Keychain-backed learned-writing keys, retention, app/site erasure and event-only diagnostics. See [FORK.md](../FORK.md).
+
 # TabType v2 — Rewrite Plan
 
 Goal: rebuild TabType's suggestion pipeline around the architecture that makes the

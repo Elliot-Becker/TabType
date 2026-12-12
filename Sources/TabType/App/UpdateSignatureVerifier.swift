@@ -16,7 +16,12 @@ enum UpdateSignatureVerifier {
     }
 
     static func verifyUpdate(at candidate: URL, replacing installed: URL) throws {
-        let expected = try identity(at: installed)
+        try verifyUpdate(at: candidate, matching: identity(at: installed))
+    }
+
+    /// Same check against an identity captured earlier, so the installed copy is
+    /// read once and later changes to it can be detected.
+    static func verifyUpdate(at candidate: URL, matching expected: Identity) throws {
         let actual = try identity(at: candidate, requirement: requirement(for: expected))
         guard actual == expected else {
             throw VerificationError(description: "The update has a different signing certificate or app identifier")

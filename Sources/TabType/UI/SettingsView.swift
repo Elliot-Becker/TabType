@@ -1,11 +1,13 @@
 import SwiftUI
 import AppKit
 import Combine
+import TabTypeKit
 
 struct SettingsView: View {
     @AppStorage("settings.lastPane") private var lastPane = SettingsPane.dashboard.rawValue
     @AppStorage("settings.lastPreference") private var lastPreference = SettingsPane.general.rawValue
     @EnvironmentObject private var settings: AppSettings
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var navigator = SettingsNavigator.shared
     @State private var expanded = false
     @State private var search = ""
@@ -79,7 +81,13 @@ struct SettingsView: View {
                 profile
             }
             .frame(width: 224)
-            .background(SettingsSidebarMaterial())
+            .background {
+                if reduceTransparency {
+                    Color(nsColor: .underPageBackgroundColor)
+                } else {
+                    SettingsSidebarMaterial()
+                }
+            }
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 if pane != .dashboard {
@@ -248,6 +256,21 @@ struct GeneralSettingsView: View {
                     }
                     .padding(.vertical, 4)
                 }
+                Picker("Prediction style", selection: $settings.predictionStyle) {
+                    ForEach(PredictionStyle.allCases, id: \.self) { style in
+                        Text(style.rawValue.capitalized).tag(style)
+                    }
+                }
+                Text("Careful offers fewer, shorter suggestions. Frequent offers longer phrases more often. Balanced is the default.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                Picker("Suggestion display", selection: $settings.suggestionDisplayStyle) {
+                    ForEach(SuggestionDisplayStyle.allCases, id: \.self) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .accessibilityIdentifier("settings.suggestionDisplay")
+                Text(settings.suggestionDisplayStyle.explanation)
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 SuggestionPreview().padding(.vertical, 4)
                 Picker("Suggestion length", selection: $settings.completionLength) {
                     Text("Short (1–2 words)").tag("short")
@@ -512,11 +535,20 @@ private struct AppOverrideDetail: View {
                     .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             SettingsSection("Suggestions") {
+                Picker("Prediction style", selection: Binding(
+                    get: { override.predictionStyle.flatMap(PredictionStyle.init(rawValue:))?.rawValue ?? "default" },
+                    set: { override.predictionStyle = $0 == "default" ? nil : $0 }
+                )) {
+                    Text("Default").tag("default")
+                    ForEach(PredictionStyle.allCases, id: \.self) { style in
+                        Text(style.rawValue.capitalized).tag(style.rawValue)
+                    }
+                }
                 TriStatePicker(title: "Mid-line suggestions", value: $override.midLineEnabled)
                 Text("Suggest text even when more text follows the cursor.")
                     .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 TriStatePicker(title: "Autocorrect", value: $override.autocorrectEnabled)
-                TriStatePicker(title: "Learn from my writing", value: $override.learnFromWriting)
+                TriStatePicker(title: "Learn and reuse my writing here", value: $override.learnFromWriting)
                 TriStatePicker(title: "Tab key", value: $override.disableTabKey,
                               onLabel: "Disabled", offLabel: "Enabled")
                 Text("Choose Disabled to reserve Tab for indenting or moving between fields.")
@@ -739,8 +771,11 @@ struct AdvancedSettingsView: View {
         Form {
             SettingsSection("Diagnostics") {
                 Toggle(isOn: $settings.verboseLog) {
-                    SettingDescription(title: "Verbose logging",
-                        detail: "Logs may contain typed text and context. Enable only for troubleshooting. Review logs before sharing.")
+                    SettingDescription(title: "Detailed event diagnostics",
+                        detail: "New logs contain only fixed event names and numbers. They exclude writing, suggestions, clipboard contents, website addresses and screenshots. Older logs may contain text. Delete Logs removes those too.")
+                }
+                if settings.verboseLog {
+                    Button("Turn Off Detailed Diagnostics") { settings.verboseLog = false }
                 }
                 HStack {
                     Button("Open Log in Console") { NSWorkspace.shared.open(Log.fileURL) }

@@ -1,5 +1,5 @@
 import AppKit
-import Carbon.HIToolbox
+import Carbon
 import Combine
 import SwiftUI
 import TabTypeKit
@@ -57,13 +57,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             .sink { [weak self] _ in self?.applyMacOSPredictiveText() }
             .store(in: &cancellables)
 
-        Log.shared.info("TabType launched. model=\(llamaModels.selectedID) ax=\(AccessibilityBridge.isTrusted()) screen=\(ScreenContextProvider.shared.hasPermission()) emoji=\(EmojiMatcher.shared.all.count)")
+        Log.shared.info("appdelegate.tabtype_launched_model")
 
         // Register bundled fonts so ghost text can match fields that use them.
-        Log.shared.info("ghost fonts: \(BundledFonts.families.joined(separator: ", "))")
+        _ = BundledFonts.families
+        Log.shared.info("appdelegate.ghost_fonts")
 
         // The author's own writing (opt-in) → suffix index for personal phrasing.
-        WritingStore.shared.importPendingFile()   // before the index is built
         PersonalIndex.shared.start()
 
         // Start loading the model + spell dictionary right away.
@@ -78,32 +78,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // Autocorrect and the typo gate on suggestions both use it.
         SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage)
 
-        // Ask for Screen Recording up front if screen memory is on (non-blocking).
-        if settings.useScreenContext && !ScreenContextProvider.shared.hasPermission() {
-            ScreenContextProvider.shared.requestPermission()
-        }
-
-        // Gate on Accessibility permission.
-        if AccessibilityBridge.isTrusted() {
-            _ = engine.start()
-            // A deliberate launch opens the workspace. Login items keep typing
-            // assistance in the background without taking focus from another app.
-            let event = NSAppleEventManager.shared().currentAppleEvent
-            let reason = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
-            if reason != AEKeyword(keyAELaunchedAsLogInItem) { openDashboard() }
-        } else {
-            showOnboarding()
-            waitForTrustThenStart()
+        let trusted = AccessibilityBridge.isTrusted()
+        if trusted { _ = engine.start() } else { waitForTrustThenStart() }
+        if !launchedAsLoginItem {
+            if trusted { openDashboard() } else { showOnboarding() }
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !AccessibilityBridge.isTrusted() { showOnboarding() }
-        else if !flag { openDashboard() }
+        let windows = [onboardingWindow, settingsWindow].compactMap { $0 }
+        if !windows.contains(where: { $0.isVisible && !$0.isMiniaturized }),
+           let minimized = windows.first(where: \.isMiniaturized) {
+            presentWindow(minimized)
+        } else if !flag {
+            if AccessibilityBridge.isTrusted() { openDashboard() } else { showOnboarding() }
+        }
         return true
     }
 
-    /// A menu-bar app still needs normal app/edit commands while Settings is open.
+    private var launchedAsLoginItem: Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let property = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))
+        return property?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
+
+    /// A menu-bar app still needs normal commands while a window is open.
     private func setupApplicationMenu() {
         let main = NSMenu()
         let appItem = NSMenuItem()
@@ -131,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         windowItem.submenu = window
         main.addItem(windowItem)
         NSApp.mainMenu = main
+        NSApp.windowsMenu = window
     }
 
     /// The model must be freed before exit: ggml aborts if Metal resources are
@@ -148,7 +148,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "character.cursor.ibeam", accessibilityDescription: "TabType")
+            button.image = Bundle.module.image(forResource: "MenuBarIcon")
+                ?? NSImage(systemSymbolName: "character.cursor.ibeam", accessibilityDescription: "TabType")
                 ?? NSImage(systemSymbolName: "keyboard", accessibilityDescription: "TabType")
             button.image?.isTemplate = true
             updateBadge.attach(to: button)
@@ -307,7 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self.secureInputHolder = holder
                 self.updateStatusDescription(Updater.shared.state.availableRelease)
                 if active {
-                    Log.shared.info("Secure Input active (held by \(holder ?? "unknown app")) — keystroke tap is blind")
+                    Log.shared.info("appdelegate.secure_input_active_held_by")
                 }
             }
         }
@@ -353,13 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.delegate = self
             settingsWindow = window
         }
-        // Give TabType a Dock icon + Cmd-Tab entry while Settings is open — as a
-        // menu-bar-only (.accessory) app, clicking another app would otherwise send
-        // this window behind it with no way back except reopening from the menu bar.
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        if settingsWindow?.isMiniaturized == true { settingsWindow?.deminiaturize(nil) }
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        if let settingsWindow { presentWindow(settingsWindow) }
     }
 
     @objc private func showOnboarding() {
@@ -372,11 +367,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self?.showWorkspace(.setup)
                 }
             ).environmentObject(settings)
-            onboardingWindow = SettingsWindow.welcome(rootView: view)
+            let window = SettingsWindow.welcome(rootView: view)
+            window.delegate = self
+            onboardingWindow = window
         }
-        NSApp.activate(ignoringOtherApps: true)
-        if onboardingWindow?.isMiniaturized == true { onboardingWindow?.deminiaturize(nil) }
-        onboardingWindow?.makeKeyAndOrderFront(nil)
+        if let onboardingWindow { presentWindow(onboardingWindow) }
+    }
+
+    private func presentWindow(_ window: NSWindow) {
+        NSApp.setActivationPolicy(.regular)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
     }
 
     @objc private func openLog() {
@@ -396,9 +398,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // MARK: - NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
-        guard notification.object as? NSWindow === settingsWindow else { return }
-        // Revert to menu-bar-only now that Settings is closed.
-        NSApp.setActivationPolicy(.accessory)
+        guard let closed = notification.object as? NSWindow else { return }
+        if closed === onboardingWindow { onboardingWindow = nil }
+        let otherWindowIsOpen = [onboardingWindow, settingsWindow].compactMap { $0 }.contains {
+            $0 !== closed && ($0.isVisible || $0.isMiniaturized)
+        }
+        if !otherWindowIsOpen { NSApp.setActivationPolicy(.accessory) }
     }
 
     // MARK: - Permission polling

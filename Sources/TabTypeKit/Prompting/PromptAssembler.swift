@@ -8,6 +8,8 @@ public struct PromptContext: Sendable, Equatable {
     public var windowTitle: String?
     /// The field's placeholder ("Message Priya") — often names the recipient.
     public var fieldPlaceholder: String?
+    /// A recipient verified by the focused conversation's accessibility metadata.
+    public var recipient: String?
     /// The writer's name (e.g. from the Mac account) — used as their speaker label
     /// in conversations and as "about me" context.
     public var authorName: String?
@@ -20,13 +22,14 @@ public struct PromptContext: Sendable, Equatable {
     public var clipboard: String?
 
     public init(typedText: String, appName: String? = nil, windowTitle: String? = nil,
-                fieldPlaceholder: String? = nil, authorName: String? = nil,
+                fieldPlaceholder: String? = nil, recipient: String? = nil, authorName: String? = nil,
                 customInstructions: String? = nil, screenText: String? = nil,
                 isConversation: Bool = false, clipboard: String? = nil) {
         self.typedText = typedText
         self.appName = appName
         self.windowTitle = windowTitle
         self.fieldPlaceholder = fieldPlaceholder
+        self.recipient = recipient
         self.authorName = authorName
         self.customInstructions = customInstructions
         self.screenText = screenText
@@ -70,13 +73,17 @@ public struct PromptAssembler: Sendable {
     /// Off by default: with our own delimiters it measured worse on seed-v1
     /// (recall 58.3 → 55.7%); kept for experiments (`tabtype-eval --sections`).
     public var sections: Bool
+    /// How over-budget screen text is cut (base document and chat layouts).
+    public var screenSelection: ScreenSelection
     /// Tokens in a string (the model's tokenizer); nil estimates from UTF-8 bytes.
     public var tokenCount: (@Sendable (String) -> Int)?
 
     public init(template: ModelTemplate, budgets: PromptBudgets = PromptBudgets(),
                 situationHeader: Bool = false, sections: Bool = false,
+                screenSelection: ScreenSelection = .newest,
                 tokenCount: (@Sendable (String) -> Int)? = nil) {
         self.template = template
+        self.screenSelection = screenSelection
         self.budgets = budgets
         self.situationHeader = situationHeader
         self.sections = sections
@@ -210,7 +217,7 @@ public struct PromptAssembler: Sendable {
     /// field placeholder, skipping parts that repeat what's already there.
     private func situation(_ c: PromptContext) -> String? {
         var parts: [String] = []
-        for value in [c.appName, c.windowTitle, c.fieldPlaceholder] {
+        for value in [c.appName, c.windowTitle, c.fieldPlaceholder, c.recipient] {
             guard let v = value.map(strip)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty,
                   !parts.contains(where: { $0.localizedCaseInsensitiveContains(v) || v.localizedCaseInsensitiveContains($0) })
             else { continue }
@@ -240,9 +247,15 @@ public struct PromptAssembler: Sendable {
         guard var text = c.screenText.map(strip)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return nil }
         if text.count > budgets.screenText {
-            // Keep the newest lines.
-            text = String(text.suffix(budgets.screenText))
-            if let newline = text.firstIndex(of: "\n") { text = String(text[text.index(after: newline)...]) }
+            switch screenSelection {
+            case .newest:
+                // Keep the newest lines.
+                text = ScreenContextSelector.newest(text, budget: budgets.screenText)
+            case .relevant:
+                let extra = [c.recipient, c.fieldPlaceholder, c.windowTitle].compactMap { $0 }
+                text = ScreenContextSelector.select(text, budget: budgets.screenText,
+                                                    typedText: strip(c.typedText), extraQuery: extra)
+            }
         }
         return text.isEmpty ? nil : text
     }

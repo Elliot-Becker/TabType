@@ -40,7 +40,10 @@ enum SettingsWindow {
         window.contentMinSize = minimum ?? initial
         window.isReleasedWhenClosed = false
         window.title = title
-        window.center()
+        window.animationBehavior = .documentWindow
+        let name = size == nil ? "TabType.Welcome" : "TabType.Settings"
+        if !window.setFrameUsingName(name) { window.center() }
+        window.setFrameAutosaveName(name)
         return window
     }
 }

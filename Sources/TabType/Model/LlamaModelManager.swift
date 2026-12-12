@@ -88,10 +88,10 @@ final class LlamaModelManager: ObservableObject {
                   FileManager.default.fileExists(atPath: partial.path) {
             // A download of the selected model was interrupted (quit, crash,
             // relaunch): pick it up where it stopped.
-            Log.shared.info("v2 engine: resuming the interrupted download of \(selectedID)")
+            Log.shared.info("model.download_resume")
             download(selectedID)
         } else if case .noModel = status {
-            Log.shared.info("v2 engine: selected model \(selectedID) is not downloaded yet")
+            Log.shared.info("model.download_needed")
         }
     }
 
@@ -120,7 +120,7 @@ final class LlamaModelManager: ObservableObject {
                 self.restoreStatus()
             } catch {
                 self.status = .failed(id: id, message: "Download failed: \(error)")
-                Log.shared.info("v2 engine: download of \(id) failed: \(error)")
+                Log.shared.info("model.download_failed")
             }
         }
     }
@@ -165,11 +165,11 @@ final class LlamaModelManager: ObservableObject {
                 decoderOptions = entry.decoderOptions()
                 loadedID = id
                 status = .ready(id: id)
-                Log.shared.info("v2 engine: loaded \(entry.name) (\(entry.template)) in \(Int(Date().timeIntervalSince(start) * 1000))ms — show bar \(decoderOptions?.showThreshold ?? 0), extend bar \(decoderOptions?.extensionThreshold ?? 0), catalog v\(catalog.version)")
+                Log.shared.info("model.loaded", milliseconds: Int(Date().timeIntervalSince(start) * 1000))
                 await selfTest(entry)
             } catch {
                 status = .failed(id: id, message: "Couldn't load \(entry.name): \(error)")
-                Log.shared.info("v2 engine: load of \(id) failed: \(error)")
+                Log.shared.info("model.load_failed")
             }
         }
     }
@@ -187,7 +187,7 @@ final class LlamaModelManager: ObservableObject {
     func applyPower(onBattery: Bool, useSmallerModel: Bool) {
         let wanted = (onBattery && useSmallerModel) ? (batteryModelID() ?? selectedID) : selectedID
         guard wanted != loadedID, isInstalled(wanted) else { return }
-        Log.shared.info("v2 engine: \(onBattery ? "on battery" : "on mains power") — using \(wanted)")
+        Log.shared.info("model.power_profile_changed")
         load(wanted)
     }
 
@@ -210,9 +210,9 @@ final class LlamaModelManager: ObservableObject {
                                                     requestID: inference.beginRequest())
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         if let result {
-            Log.shared.info("v2 self-test: \"…take a look \" → \"\(result.text)\" (conf \(String(format: "%.2f", result.confidence)), \(ms)ms)")
+            Log.shared.info("model.self_test_completed", milliseconds: ms)
         } else {
-            Log.shared.info("v2 self-test: no result (\(ms)ms)")
+            Log.shared.info("model.self_test_no_result", milliseconds: ms)
         }
     }
 

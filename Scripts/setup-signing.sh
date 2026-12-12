@@ -4,7 +4,7 @@
 # macOS remembers your Accessibility and Screen Recording grants across rebuilds.
 #
 # After running this, do the one manual step it prints (trust the cert for Code
-# Signing in Keychain Access), then build with ./Scripts/build.sh app.
+# Signing in Keychain Access), then build with CONFIG=Release ./Scripts/build.sh install.
 set -euo pipefail
 
 IDENTITY="TabType Dev"
@@ -40,4 +40,4 @@ echo "  1. Open Keychain Access → login → Certificates."
 echo "  2. Double-click \"$IDENTITY\"."
 echo "  3. Expand ▸ Trust, set \"Code Signing\" to \"Always Trust\", close (enter password)."
 echo ""
-echo "Then run: ./Scripts/build.sh app"
+echo "Then run CONFIG=Release ./Scripts/build.sh install"

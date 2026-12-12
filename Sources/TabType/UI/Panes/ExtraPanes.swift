@@ -1,8 +1,11 @@
 import SwiftUI
+import AppKit
 import Combine
+import TabTypeKit
 
 struct ContextPane: View {
     @EnvironmentObject private var settings: AppSettings
+    @State private var screenPermission = ScreenContextProvider.shared.hasPermission()
 
     var body: some View {
         Form {
@@ -20,6 +23,12 @@ struct ContextPane: View {
                     SettingDescription(title: "Match suggestion appearance",
                         detail: "Sample screenshots near the cursor to match text color and position. macOS may show a recording indicator.")
                 }
+                if !screenPermission && (settings.useScreenContext || settings.useScreenshotAppearance) {
+                    Button("Allow Screen Recording…") {
+                        _ = ScreenContextProvider.shared.requestPermission()
+                        screenPermission = ScreenContextProvider.shared.hasPermission()
+                    }
+                }
                 PaneLink(title: "Check Permissions", destination: .setup)
             }
             SettingsSection("Clipboard") {
@@ -30,6 +39,9 @@ struct ContextPane: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            screenPermission = ScreenContextProvider.shared.hasPermission()
+        }
     }
 }
 
@@ -256,14 +268,14 @@ struct SyncSection: View {
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("Sync passphrase")
                     Button("Save") { sync.setPassphrase(passphrase); passphrase = "" }
-                        .disabled(passphrase.count < 8)
+                        .disabled(passphrase.count < 12)
                     Button("Sync Now") { sync.syncNow() }
                 }
                 if !sync.status.isEmpty {
                     Text(sync.status).font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 }
             }
-            Text("Sync encrypts your settings and saved writing. Use the same passphrase of at least eight characters on each Mac. Each Mac keeps it in its local keychain.")
+            Text("Sync encrypts your settings and saved writing. Use the same passphrase of at least 12 characters on each Mac. Each Mac keeps it in its local keychain.")
                 .font(InterfaceFont.secondary).foregroundStyle(.secondary)
         }
     }
@@ -312,8 +324,14 @@ struct PersonalizationPane: View {
             SettingsSection("Saved writing") {
                 Toggle(isOn: $settings.collectTypingHistory) {
                     SettingDescription(title: "Learn from what I write",
-                        detail: "Save encrypted writing on this Mac to reuse familiar phrases across apps and contacts. Filters can miss sensitive details.")
+                        detail: "Save familiar phrases on this Mac. In supported messaging apps, TabType learns from sent messages when it can identify the conversation. Writing is encrypted on this Mac and during optional iCloud Drive sync. Filters can miss sensitive details.")
                 }
+                Picker("Reuse learned phrases from", selection: $settings.personalizationScope) {
+                    Text("This app or website").tag(PersonalizationScope.currentApp)
+                    Text("All apps").tag(PersonalizationScope.allApps)
+                }
+                Text("All apps lets TabType reuse general writing across apps. Messages stay with their conversation in either mode. Turning learning off stops collection and reuse. You can erase saved writing in Writing privacy.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 PaneLink(title: "Manage Learning by App", destination: .apps)
                 Picker("Personalization strength", selection: $settings.personalizationStrength) {
                     Text("Gentle").tag("gentle")
@@ -323,10 +341,11 @@ struct PersonalizationPane: View {
                 .pickerStyle(.segmented)
                 Toggle(isOn: $settings.recordWithoutAccepts) {
                     SettingDescription(title: "Learn even when I accept no suggestion",
-                        detail: "When off, only writing with an accepted suggestion is saved.")
+                        detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion.")
                 }
                 LearnedWritingRow()
             }
+            WritingPrivacyControls()
             SyncSection()
         }
         .formStyle(.grouped)
@@ -450,7 +469,11 @@ struct UpdatesSection: View {
             LabeledContent("Version", value: updater.currentVersion)
             Toggle("Check for updates automatically", isOn: Binding(
                 get: { updater.automatic }, set: { updater.automatic = $0 }))
-            if let release = updater.state.availableRelease {
+                .disabled(updater.isLocalFork)
+            if updater.isLocalFork {
+                Text("This fork uses verified local builds. Upstream updates cannot replace its privacy protections.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+            } else if let release = updater.state.availableRelease {
                 HStack {
                     Text("TabType \(release.version) is available.")
                     Spacer()
@@ -473,9 +496,11 @@ struct UpdatesSection: View {
                 EmptyView()
             }
             Button("Check Now") { Task { await updater.check() } }
-                .disabled(updater.state.isBusy)
-            Text("Checks GitHub Releases. TabType verifies the checksum and signing identity before installation.")
-                .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                .disabled(updater.isLocalFork || updater.state.isBusy)
+            if !updater.isLocalFork {
+                Text("Checks GitHub Releases. TabType verifies the checksum and signing identity before installation.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -492,6 +517,15 @@ struct AboutPane: View {
                             Text("TabType").font(InterfaceFont.title)
                             Text("Open-source autocomplete for macOS.")
                                 .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                            if let forkBuild = Bundle.main.object(forInfoDictionaryKey: "TabTypeForkBuild") as? String {
+                                Text("Fork build \(forkBuild)")
+                                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                                if let revision = Bundle.main.object(forInfoDictionaryKey: "TabTypeSourceRevision") as? String {
+                                    Text("Source \(revision)")
+                                        .font(InterfaceFont.secondary.monospaced()).foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
                         }
                     }
                 }
@@ -500,7 +534,7 @@ struct AboutPane: View {
             SettingsSection("Privacy") {
                 Label("Suggestions run on this Mac without a TabType account.", systemImage: "lock.shield")
                 Label("Optional iCloud sync shares encrypted settings and saved writing.", systemImage: "icloud")
-                Label("Password fields are never autocompleted.",
+                Label("Detected password and credential fields are excluded.",
                       systemImage: "key.slash")
             }
             SettingsSection("Open source") {

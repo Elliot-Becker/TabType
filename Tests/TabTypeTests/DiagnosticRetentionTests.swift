@@ -25,4 +25,29 @@ final class DiagnosticRetentionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("fit").path))
     }
 
+    func testEventLogsUseBoundedMetricsAndOwnerOnlyFiles() throws {
+        let root = try directory()
+        let log = Log(directory: root)
+        log.info("prediction.completed", count: -3, milliseconds: Int.max)
+        log.debug("must.not.appear")
+        log.flush()
+        let file = root.appendingPathComponent("events-v2.log")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(text.contains("prediction.completed count=0 milliseconds=60000"))
+        XCTAssertFalse(text.contains("must.not.appear"))
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
+    func testLoggerRefusesToFollowAnExistingLogSymlink() throws {
+        let root = try directory(), outside = try directory()
+        let target = outside.appendingPathComponent("keep.txt")
+        try Data("keep unchanged".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("events-v2.log"), withDestinationURL: target)
+        let log = Log(directory: root)
+        log.info("harmless.event")
+        log.flush()
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "keep unchanged")
+    }
+
 }

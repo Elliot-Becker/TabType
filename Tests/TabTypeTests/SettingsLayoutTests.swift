@@ -65,6 +65,19 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertLessThan(size.height, 680)
     }
 
+    func testWelcomeAndDashboardUseIndependentNativeWindows() {
+        _ = NSApplication.shared
+        let welcome = SettingsWindow.welcome(rootView: Text("Welcome").frame(width: 520, height: 400))
+        let dashboard = SettingsWindow.make(rootView: Text("Dashboard"))
+        defer { welcome.close(); dashboard.close() }
+        XCTAssertFalse(welcome === dashboard)
+        XCTAssertEqual(welcome.title, "Welcome to TabType")
+        XCTAssertEqual(dashboard.title, "TabType")
+        XCTAssertEqual(welcome.frameAutosaveName, "TabType.Welcome")
+        XCTAssertEqual(dashboard.frameAutosaveName, "TabType.Settings")
+        XCTAssertGreaterThan(dashboard.contentMinSize.width, welcome.contentMinSize.width)
+    }
+
     func testStandardWindowControls() throws {
         _ = NSApplication.shared
         let sample = Text("TabType").frame(width: 520, height: 400)

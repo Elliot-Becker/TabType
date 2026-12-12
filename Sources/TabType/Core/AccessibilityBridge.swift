@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 
 /// Notification-based focus tracking: fires the handler (on the main run loop)
-/// whenever the focused UI element changes within one app — the instant
+/// whenever the focused UI element or window changes within one app — the instant
 /// alternative to noticing a focus change only on the next keystroke.
 final class AXFocusObserver {
     private final class Box {
@@ -22,10 +22,12 @@ final class AXFocusObserver {
         var obs: AXObserver?
         guard AXObserverCreate(pid, callback, &obs) == .success, let obs else { return nil }
         let app = AXUIElementCreateApplication(pid)
-        let result = AXObserverAddNotification(
-            obs, app, kAXFocusedUIElementChangedNotification as CFString,
-            Unmanaged.passUnretained(box).toOpaque())
-        guard result == .success else { return nil }
+        var added = false
+        for name in [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification] {
+            let result = AXObserverAddNotification(obs, app, name as CFString, Unmanaged.passUnretained(box).toOpaque())
+            if result == .success { added = true }
+        }
+        guard added else { return nil }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
         observer = obs
     }
@@ -42,20 +44,20 @@ final class AXFocusObserver {
 /// of only on its next poll (how Cotypist tracks the field).
 final class AXFieldObserver {
     private final class Box {
-        let handler: () -> Void
-        init(_ handler: @escaping () -> Void) { self.handler = handler }
+        let handler: (String) -> Void
+        init(_ handler: @escaping (String) -> Void) { self.handler = handler }
     }
 
     let element: AXUIElement
     private let box: Box
     private var observer: AXObserver?
 
-    init?(pid: pid_t, element: AXUIElement, handler: @escaping () -> Void) {
+    init?(pid: pid_t, element: AXUIElement, handler: @escaping (String) -> Void) {
         self.element = element
         box = Box(handler)
-        let callback: AXObserverCallback = { _, _, _, refcon in
+        let callback: AXObserverCallback = { _, _, name, refcon in
             guard let refcon else { return }
-            Unmanaged<Box>.fromOpaque(refcon).takeUnretainedValue().handler()
+            Unmanaged<Box>.fromOpaque(refcon).takeUnretainedValue().handler(name as String)
         }
         var obs: AXObserver?
         guard AXObserverCreate(pid, callback, &obs) == .success, let obs else { return nil }
@@ -134,6 +136,9 @@ enum AccessibilityBridge {
         "login", "log in", "sign in", "signin", "account number", "iban",
         "phone", "mobile number", "otp", "one-time", "one time code",
         "verification code", "security code", "2fa", "passcode", "pin",
+        // Revealed credentials can have an ordinary text-field role.
+        "password", "passphrase", "pass phrase", "mot de passe", "contrasena",
+        "senha", "passwort", "kennwort", "wachtwoord", "密码", "密碼",
         "card number", "cvv", "cvc", "ssn", "social security", "passport",
     ]
 
@@ -143,13 +148,9 @@ enum AccessibilityBridge {
     /// autocompleting is at best noise and at worst leaks context. Reads only the
     /// element's own descriptive attributes — a handful of bounded AX round-trips.
     static func isCredentialField(_ element: AXUIElement) -> Bool {
-        var labels: [String] = []
-        for attr in [kAXPlaceholderValueAttribute, kAXTitleAttribute,
-                     kAXDescriptionAttribute, kAXRoleDescriptionAttribute] {
-            var ref: CFTypeRef?
-            AXUIElementCopyAttributeValue(element, attr as CFString, &ref)
-            if let s = ref as? String, !s.isEmpty { labels.append(s) }
-        }
+        let attributes = [kAXPlaceholderValueAttribute, kAXTitleAttribute,
+                          kAXDescriptionAttribute, kAXRoleDescriptionAttribute].map { $0 as String }
+        var labels = stringAttributes(attributes, of: element).compactMap { $0 }
         // A visible label element associated with the field ("Email address").
         var titleRef: CFTypeRef?
         AXUIElementCopyAttributeValue(element, kAXTitleUIElementAttribute as CFString, &titleRef)
@@ -157,8 +158,14 @@ enum AccessibilityBridge {
            let s = stringValue(of: titleRef as! AXUIElement), !s.isEmpty {
             labels.append(s)
         }
+        return isCredentialMetadata(labels)
+    }
+
+    /// Metadata only: never pass a field's value into the credential classifier.
+    static func isCredentialMetadata(_ labels: [String]) -> Bool {
         guard !labels.isEmpty else { return false }
-        let haystack = labels.joined(separator: " ").lowercased()
+        let haystack = labels.joined(separator: " ").folding(
+            options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
         return credentialFieldKeywords.contains { haystack.contains($0) }
     }
 
@@ -171,25 +178,49 @@ enum AccessibilityBridge {
     /// The field's selection, when one is active: the selected text and the text
     /// before it (both UTF-16-correct).
     static func selection(of element: AXUIElement) -> (selected: String, before: String, after: String)? {
-        var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeRef else { return nil }
-        var range = CFRange()
-        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.length > 0,
+        guard let range = selectedTextRange(of: element), range.length > 0,
               let full = stringValue(of: element) else { return nil }
         let ns = full as NSString
-        guard range.location >= 0, range.location + range.length <= ns.length else { return nil }
-        return (ns.substring(with: NSRange(location: range.location, length: range.length)),
-                ns.substring(to: range.location),
-                ns.substring(from: range.location + range.length))
+        guard NSMaxRange(range) <= ns.length else { return nil }
+        return (ns.substring(with: range), ns.substring(to: range.location),
+                ns.substring(from: NSMaxRange(range)))
     }
 
     /// A string attribute, or nil.
     static func stringAttribute(_ name: String, of element: AXUIElement) -> String? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &ref) == .success else { return nil }
-        let s = (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s?.isEmpty == false ? s : nil
+        return nonemptyString(ref)
+    }
+
+    /// Read a known set of metadata in one cross-process call. Unsupported
+    /// attributes occupy their original slot and produce nil.
+    static func stringAttributes(_ names: [String], of element: AXUIElement) -> [String?] {
+        var values: CFArray?
+        let options = AXCopyMultipleAttributeOptions(rawValue: 0)
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, options, &values) == .success,
+              let entries = values as? [Any], entries.count == names.count else {
+            return names.map { stringAttribute($0, of: element) }
+        }
+        return entries.map(nonemptyString)
+    }
+
+    private static func nonemptyString(_ value: Any?) -> String? {
+        let string = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return string?.isEmpty == false ? string : nil
+    }
+
+    static func elementAttribute(_ name: String, of element: AXUIElement) -> AXUIElement? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success,
+              let result, CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
+        return (result as! AXUIElement)
+    }
+
+    static func elementsAttribute(_ name: String, of element: AXUIElement) -> [AXUIElement]? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value as? [AXUIElement]
     }
 
     /// The URL of the web page containing `element`: AXURL on the element itself, or
@@ -204,10 +235,9 @@ enum AccessibilityBridge {
                 if let s = ref as? String, let url = URL(string: s) { return url }
             }
             if role(of: el) == (kAXWindowRole as String) { break }
-            var parent: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parent) == .success,
-                  let parent else { break }
-            current = (parent as! AXUIElement)
+            guard let parent = elementAttribute(kAXParentAttribute as String, of: el),
+                  !CFEqual(el, parent) else { break }
+            current = parent
         }
         return nil
     }
@@ -220,37 +250,55 @@ enum AccessibilityBridge {
         return value as? String
     }
 
-    /// The caret position as a character offset. Uses the selected text range's
-    /// location (caret == zero-length selection).
-    /// Length of the field's text in UTF-16 units — `AXNumberOfCharacters` (cheap,
-    /// no copy of the text), else the value's length.
-    static func textLength(of element: AXUIElement) -> Int? {
+    /// The reported UTF-16 length, without copying the field's text.
+    static func characterCount(of element: AXUIElement) -> Int? {
         var value: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &value) == .success,
-           let n = value as? Int {
-            return n
-        }
-        return stringValue(of: element)?.utf16.count
+        guard AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &value) == .success,
+              let count = value as? Int, count >= 0, count != NSNotFound else { return nil }
+        return count
+    }
+
+    static func textLength(of element: AXUIElement) -> Int? {
+        characterCount(of: element) ?? stringValue(of: element)?.utf16.count
+    }
+
+    /// AX ranges are UTF-16 offsets. Treat invalid/unavailable ranges as unknown.
+    static func selectedTextRange(of element: AXUIElement) -> NSRange? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(value as! AXValue, .cfRange, &range),
+              range.location >= 0, range.location != NSNotFound,
+              range.length >= 0, range.length <= Int.max - range.location else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
+
+    /// A range read can work for text editors that do not publish the entire
+    /// document as an AXValue, and avoids copying long documents on every key.
+    static func string(in range: NSRange, of element: AXUIElement) -> String? {
+        guard range.length > 0 else { return "" }
+        var value = CFRange(location: range.location, length: range.length)
+        guard let parameter = AXValueCreate(.cfRange, &value) else { return nil }
+        var result: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+                                                          parameter, &result) == .success,
+              let string = result as? String, string.utf16.count == range.length else { return nil }
+        return string
     }
 
     static func caretOffset(of element: AXUIElement) -> Int? {
-        var value: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value)
-        guard err == .success, let value else { return nil }
-        var range = CFRange()
-        guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
-        return range.location
+        selectedTextRange(of: element)?.location
+    }
+
+    static func selectedRange(of element: AXUIElement) -> CFRange? {
+        selectedTextRange(of: element).map { CFRange(location: $0.location, length: $0.length) }
     }
 
     /// Destructive inline replacement requires a proven insertion point, rather
     /// than treating a selection's start (or an unavailable range) as a caret.
     static func hasCollapsedCaret(of element: AXUIElement) -> Bool {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return false }
-        var range = CFRange()
-        return AXValueGetValue(value as! AXValue, .cfRange, &range)
-            && range.location >= 0 && range.length == 0
+        selectedTextRange(of: element)?.length == 0
     }
 
     /// Whether there's text after the caret (rough proxy for "mid-line": the caret
@@ -262,10 +310,7 @@ enum AccessibilityBridge {
 
     /// Children of an element (kAXChildren), or [] when unavailable.
     static func children(of element: AXUIElement) -> [AXUIElement] {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value) == .success,
-              let array = value as? [AXUIElement] else { return [] }
-        return array
+        elementsAttribute(kAXChildrenAttribute as String, of: element) ?? []
     }
 
     /// The element's AX role, or nil.
@@ -281,15 +326,11 @@ enum AccessibilityBridge {
     /// not enough — read-only static text and web areas expose it too (anything
     /// selectable does). Editability = a text-input role, or a settable value.
     static func isTextInput(_ element: AXUIElement) -> Bool {
-        var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String {
-            let textRoles: Set<String> = [
-                kAXTextFieldRole as String, kAXTextAreaRole as String,
-                kAXComboBoxRole as String, "AXSearchField",
-            ]
-            if textRoles.contains(role) { return true }
-        }
+        isTextInput(element, role: role(of: element))
+    }
+
+    static func isTextInput(_ element: AXUIElement, role: String?) -> Bool {
+        if let role, ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) { return true }
         var settable = DarwinBoolean(false)
         let err = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
         return err == .success && settable.boolValue
@@ -299,8 +340,31 @@ enum AccessibilityBridge {
     /// field's text. Unreadable AX (common in Electron) returns false — callers use
     /// this to gate rendering that would overlap any text after the caret.
     static func caretConfirmedAtEnd(of element: AXUIElement) -> Bool {
-        guard let full = stringValue(of: element), let caret = caretOffset(of: element) else { return false }
-        return caret >= (full as NSString).length
+        guard let full = stringValue(of: element), let range = selectedRange(of: element) else { return false }
+        return caretIsAtEnd(textUTF16Length: (full as NSString).length,
+                            selectionLocation: range.location, selectionLength: range.length)
+    }
+
+    nonisolated static func caretIsAtEnd(textUTF16Length: Int, selectionLocation: Int,
+                                         selectionLength: Int) -> Bool {
+        textUTF16Length >= 0 && selectionLocation == textUTF16Length && selectionLength == 0
+    }
+
+    /// A trailing blank line is clear space, not existing writing. A period or
+    /// any other non-whitespace text anywhere after the caret requires a preview
+    /// off the typing line. Invalid or unreadable ranges never grant inline paint.
+    static func caretHasNoTextAhead(of element: AXUIElement) -> Bool {
+        guard let full = stringValue(of: element), let range = selectedRange(of: element) else { return false }
+        return caretHasNoTextAhead(text: full, selectionLocation: range.location, selectionLength: range.length)
+    }
+
+    nonisolated static func caretHasNoTextAhead(text: String, selectionLocation: Int,
+                                               selectionLength: Int) -> Bool {
+        let length = text.utf16.count
+        guard selectionLength == 0, selectionLocation >= 0, selectionLocation <= length,
+              let tail = Range(NSRange(location: selectionLocation, length: length - selectionLocation),
+                               in: text) else { return false }
+        return text[tail].allSatisfy(\.isWhitespace)
     }
 
     /// Text immediately preceding the caret, capped at `maxChars`.
@@ -646,11 +710,13 @@ enum AccessibilityBridge {
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posRef, let sizeRef else { return nil }
+              let posRef, let sizeRef, CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
         var origin = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(posRef as! AXValue, .cgPoint, &origin),
               AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
+        guard origin.x.isFinite, origin.y.isFinite, size.width.isFinite, size.height.isFinite else { return nil }
         let rect = CGRect(origin: origin, size: size)
         return rect.width > 0 && rect.height > 0 ? rect : nil
     }

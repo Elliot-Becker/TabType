@@ -12,17 +12,18 @@ final class FakeModel: TokenModel {
     private let byteBase: Int
     private let rules: [(suffix: String, logits: [String: Float])]
     private let defaultLogits: [String: Float]
-    private(set) var sequenceText: [Int: String] = [:]
+    private var sequences: [Int: [UInt8]] = [:]
     private var buffers: [UnsafeMutableBufferPointer<Float>] = []
 
     /// Sequences other than 0 still holding state.
-    var liveCandidateSequences: [Int] { sequenceText.keys.filter { $0 > 0 }.sorted() }
+    var liveCandidateSequences: [Int] { sequences.keys.filter { $0 > 0 }.sorted() }
 
     init(pieces: [String], endOfGeneration: Set<String> = ["<eos>"],
-         rules: [String: [String: Float]], defaultLogits: [String: Float] = ["<eos>": 5]) {
+         rules: [String: [String: Float]], defaultLogits: [String: Float] = ["<eos>": 5],
+         rawPieces: [String: [UInt8]] = [:]) {
         names = pieces
         byteBase = pieces.count
-        var allPieces = pieces.map { Array($0.utf8) }
+        var allPieces = pieces.map { rawPieces[$0] ?? Array($0.utf8) }
         var blocked = pieces.map { endOfGeneration.contains($0) }
         var eog = blocked
         for b in 0..<256 {
@@ -42,26 +43,25 @@ final class FakeModel: TokenModel {
     }
 
     func evaluatePrompt(_ tokens: [TokenID]) throws -> Logits {
-        let text = String(decoding: tokens.flatMap { vocab.pieces[Int($0)] }, as: UTF8.self)
-        sequenceText[0] = text
+        let bytes = tokens.flatMap { vocab.pieces[Int($0)] }
+        sequences[0] = bytes
         releaseBuffers()
-        return logits(for: text)
+        return logits(for: String(decoding: bytes, as: UTF8.self))
     }
 
-    func fork(to sequence: Int) { sequenceText[sequence] = sequenceText[0] }
+    func fork(to sequence: Int) { sequences[sequence] = sequences[0] }
 
-    func copy(sequence source: Int, to target: Int) { sequenceText[target] = sequenceText[source] }
+    func copy(sequence source: Int, to target: Int) { sequences[target] = sequences[source] }
 
     func decode(_ entries: [BatchEntry]) throws -> [Logits] {
         releaseBuffers()
         return entries.map { entry in
-            let piece = String(decoding: vocab.pieces[Int(entry.token)], as: UTF8.self)
-            sequenceText[entry.sequence, default: ""] += piece
-            return logits(for: sequenceText[entry.sequence]!)
+            sequences[entry.sequence, default: []] += vocab.pieces[Int(entry.token)]
+            return logits(for: String(decoding: sequences[entry.sequence]!, as: UTF8.self))
         }
     }
 
-    func drop(sequence: Int) { if sequence > 0 { sequenceText[sequence] = nil } }
+    func drop(sequence: Int) { if sequence > 0 { sequences[sequence] = nil } }
 
     private func logits(for text: String) -> Logits {
         let table = rules.first { text.hasSuffix($0.suffix) }?.logits ?? defaultLogits

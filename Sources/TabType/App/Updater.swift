@@ -1,12 +1,22 @@
 import AppKit
 import Combine
-import CryptoKit
 
-/// Checks only fetch release metadata. The user starts the download in About.
+/// In-app updates from GitHub Releases (Cotypist auto-updates with Sparkle;
+/// TabType has no notarization or appcast signing key, so it does the same job
+/// itself): check the release feed, and on request download the DMG, verify it
+/// (the SHA-256 published in the release notes, the same signing identity as
+/// the running app, and the signed version and feed inside it), swap the app in
+/// place and relaunch. When the app can't be replaced in place, the verified
+/// DMG is opened instead.
+///
+/// The feed is the signed Info.plist key TabTypeUpdateRepo ("owner/name") when
+/// present; otherwise the original project, and only for unlabelled builds.
+/// Only the bundle app.tabtype.TabType ever updates. See UpdateFeed.
 @MainActor
 final class Updater: ObservableObject {
     static let shared = Updater()
-    typealias Release = UpdateRelease
+
+    typealias Release = UpdateFeed.Release
 
     enum State: Equatable {
         case idle, upToDate
@@ -35,12 +45,12 @@ final class Updater: ObservableObject {
     @Published private(set) var state: State = .idle
     private let history: UpdateHistory
     private var automaticCheck: Task<Void, Never>?
-    private let fetch: @MainActor () async throws -> Data
+    private let fetch: @MainActor (URL) async throws -> Data
 
     var automatic: Bool {
         get { history.automatic }
         set {
-            guard newValue != automatic else { return }
+            guard !isLocalFork, newValue != automatic else { return }
             objectWillChange.send()
             history.automatic = newValue
             if newValue {
@@ -58,22 +68,39 @@ final class Updater: ObservableObject {
 
     var currentVersion: String { history.currentVersion }
 
-    init(defaults: UserDefaults = .standard,
-         currentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
-         fetch: @escaping @MainActor () async throws -> Data = Updater.fetchReleases) {
-        history = UpdateHistory(defaults: defaults, currentVersion: currentVersion)
+    private convenience init() {
+        let bundle = Bundle.main
+        let channel = UpdateFeed.channel(bundleID: bundle.bundleIdentifier,
+            forkBuild: bundle.object(forInfoDictionaryKey: "TabTypeForkBuild") as? String,
+            updateRepo: bundle.object(forInfoDictionaryKey: "TabTypeUpdateRepo") as? String)
+        self.init(defaults: .standard,
+                  currentVersion: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
+                  channel: channel)
+    }
+
+    init(defaults: UserDefaults, currentVersion: String, channel: UpdateFeed.Channel?,
+         fetch: @escaping @MainActor (URL) async throws -> Data = Updater.fetchReleases) {
+        history = UpdateHistory(defaults: defaults, currentVersion: currentVersion, channel: channel)
         self.fetch = fetch
         if let release = history.available { state = .available(release) }
     }
 
-    private static func fetchReleases() async throws -> Data {
-        var request = URLRequest(url: Release.feed, cachePolicy: .reloadIgnoringLocalCacheData)
+    private static func fetchReleases(from url: URL) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 30)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
-        }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return data
+    }
+
+    /// Nil for builds whose signed metadata does not allow updates.
+    var channel: UpdateFeed.Channel? { history.channel }
+
+    var isLocalFork: Bool { channel == nil }
+
+    nonisolated static func permitsReleaseUpdates(forkBuild: String?, updateRepo: String? = nil,
+                                                  bundleID: String? = UpdateFeed.productionBundleID) -> Bool {
+        UpdateFeed.channel(bundleID: bundleID, forkBuild: forkBuild, updateRepo: updateRepo) != nil
     }
 
     /// At launch and daily, when automatic checks are on.
@@ -90,111 +117,81 @@ final class Updater: ObservableObject {
 
     func check() async {
         guard !state.isBusy, !Task.isCancelled else { return }
+        guard let channel else {
+            state = .failed("This fork uses verified local builds. Upstream updates cannot replace it.", nil)
+            return
+        }
         let last = state.availableRelease
         state = .checking(last)
         do {
-            let data = try await fetch()
+            let data = try await fetch(UpdateFeed.releasesAPI(for: channel))
             guard !Task.isCancelled else { return }
-            let release = try Release.latest(in: data)
-            if let release, Self.isNewer(release.version, than: currentVersion) {
-                history.record(release)
-                state = .available(release)
-            } else {
-                history.record(nil)
-                state = .upToDate
+            guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                throw URLError(.cannotParseResponse)
             }
+            switch UpdateFeed.select(from: list, channel: channel, currentVersion: currentVersion) {
+            case .available(let release): state = .available(release)
+            case .upToDate: state = .upToDate
+            case .noRelease: state = .failed("No release found", nil)
+            }
+            history.record(state.availableRelease)
+            Log.shared.info("updater.updates_latest")
         } catch {
             guard !Task.isCancelled else { return }
-            state = .failed("Couldn’t check for updates. Try again later.", last)
-            Log.shared.info("updates: check failed: \(error)")
+            state = .failed("Couldn't check for updates", last)
+            Log.shared.info("updater.updates_check_failed")
         }
     }
 
-    nonisolated static func isNewer(_ a: String, than b: String) -> Bool {
-        Release.isNewer(a, than: b)
-    }
+    /// "1.10.0" > "1.9.2"; pre-release suffixes are ignored.
+    nonisolated static func isNewer(_ a: String, than b: String) -> Bool { UpdateFeed.isNewer(a, than: b) }
 
-    nonisolated static func sha256(inNotes notes: String) -> String? {
-        Release.sha256(inNotes: notes)
-    }
+    /// The release notes' "**SHA-256** `…`" line.
+    nonisolated static func sha256(inNotes notes: String) -> String? { UpdateFeed.sha256(inNotes: notes) }
 
     func install(_ release: Release) {
+        guard let channel else { state = .failed("Install a verified fork build to keep its privacy protections.", nil); return }
         guard !state.isBusy, state.availableRelease == release else { return }
         state = .installing("Downloading \(release.version)…")
+        let request = UpdateInstaller.Request(release: release, channel: channel, installed: Bundle.main.bundleURL)
         Task {
             do {
-                let (tmp, _) = try await URLSession.shared.download(from: release.dmg)
-                let dmg = FileManager.default.temporaryDirectory.appendingPathComponent("TabType-\(UUID().uuidString).dmg")
-                try FileManager.default.moveItem(at: tmp, to: dmg)
-
-                state = .installing("Verifying…")
-                let digest = try await Task.detached {
-                    SHA256.hash(data: try Data(contentsOf: dmg)).map { String(format: "%02x", $0) }.joined()
-                }.value
-                guard digest == release.sha256 else { throw UpdateError("Checksum mismatch — download discarded") }
-
-                let mount = FileManager.default.temporaryDirectory.appendingPathComponent("TabType-update-\(UUID().uuidString)")
-                try await Self.background { try Self.run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-readonly", "-mountpoint", mount.path]) }
-                defer { try? Self.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
-                let newApp = mount.appendingPathComponent("TabType.app")
-                let bundlePath = Bundle.main.bundlePath
-                try await Self.background {
-                    try UpdateSignatureVerifier.verifyUpdate(at: newApp, replacing: URL(fileURLWithPath: bundlePath))
+                let installed = try await UpdateInstaller.install(request) { step in self.state = .installing(step) }
+                Log.shared.info("updater.updates_installed")
+                guard Self.relaunch(installed) else {
+                    state = .failed("TabType \(release.version) is installed. Quit and reopen TabType to finish.", nil)
+                    return
                 }
-
-                state = .installing("Installing…")
-                let current = URL(fileURLWithPath: Bundle.main.bundlePath)
-                let staged = current.deletingLastPathComponent().appendingPathComponent(".TabType-update.app")
-                do {
-                    try? FileManager.default.removeItem(at: staged)
-                    try await Self.background { try Self.run("/usr/bin/ditto", [newApp.path, staged.path]) }
-                    try await Self.background {
-                        try UpdateSignatureVerifier.verifyUpdate(at: staged, replacing: current)
-                    }
-                    _ = try FileManager.default.replaceItemAt(current, withItemAt: staged)
-                } catch {
-                    // Can't write next to the app (e.g. admin-owned folder): hand the
-                    // verified DMG to the user.
-                    NSWorkspace.shared.open(dmg)
-                    throw UpdateError("Couldn't replace the app — drag the new TabType from the opened disk image")
-                }
-                Log.shared.info("updates: installed \(release.version), relaunching")
-                let path = current.path
-                try Self.run("/bin/sh", ["-c", "(sleep 1; /usr/bin/open \"$1\") >/dev/null 2>&1 &", "TabType", path])
-                NSApp.terminate(nil)
+                state = .installing("Restarting…")
+                Self.outsideMainQueue { NSApp.terminate(nil) }
+            } catch let manual as UpdateInstaller.NeedsManualInstall {
+                state = .failed(NSWorkspace.shared.open(manual.dmg)
+                                ? manual.description
+                                : "Couldn't replace the app. The verified update is at \(manual.dmg.path)", release)
+                Log.shared.info("updater.updates_install_failed")
             } catch {
                 state = .failed("\(error)", release)
-                Log.shared.info("updates: install failed: \(error)")
+                Log.shared.info("updater.updates_install_failed")
             }
         }
     }
 
-    // MARK: Helpers
-
-    struct UpdateError: Error, CustomStringConvertible {
-        let description: String
-        init(_ d: String) { description = d }
+    /// Run `body` from the main run loop itself rather than from a main-queue
+    /// job. NSApp.terminate waits in a nested run loop for the app delegate's
+    /// main-actor shutdown task; called from a task on the main actor it holds
+    /// the main queue, that task never runs, and the app hangs while quitting.
+    nonisolated static func outsideMainQueue(_ body: @escaping @MainActor () -> Void) {
+        let loop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { MainActor.assumeIsolated(body) }
+        CFRunLoopWakeUp(loop)
     }
 
-    /// Run blocking work (disk images, codesign, copying) off the main thread.
-    @discardableResult
-    nonisolated private static func background<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await Task.detached(priority: .userInitiated) { try work() }.value
+    /// Open the new copy once this process has actually exited. The helper
+    /// gives up after a minute, so a cancelled quit leaves nothing behind.
+    /// False when the helper couldn't be started; then don't quit.
+    private static func relaunch(_ app: URL) -> Bool {
+        let pid = String(ProcessInfo.processInfo.processIdentifier)
+        let script = #"(i=0; while /bin/kill -0 "$1" 2>/dev/null; do i=$((i+1)); [ "$i" -gt 300 ] && exit 0; /bin/sleep 0.2; done; /usr/bin/open "$2") >/dev/null 2>&1 &"#
+        return (try? UpdateInstaller.run("/bin/sh", ["-c", script, "sh", pid, app.path])) != nil
     }
-
-    @discardableResult
-    nonisolated private static func run(_ tool: String, _ args: [String]) throws -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: tool)
-        p.arguments = args
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = out
-        try p.run()
-        p.waitUntilExit()
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        guard p.terminationStatus == 0 else { throw UpdateError("\(URL(fileURLWithPath: tool).lastPathComponent) failed: \(text)") }
-        return text
-    }
-
 }

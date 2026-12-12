@@ -76,61 +76,79 @@ final class DecoderBackend: CompletionBackend {
     private let runtime: LlamaRuntime
     private let options: DecoderOptions
     private let threshold: Double
+    private let style: PredictionStyle?
     /// nil: the Phase 0/2 document prompt (`EvalPrompt`), kept for comparison.
     private let assembler: PromptAssembler?
     private let authorName: String?
-    /// Leave-one-out personal history: each case retrieves only from OTHER corpus
-    /// entries (case ids start with their entry index).
-    private let history: [CorpusEntry]?
+    private let history: EvalHistory?
+    private let appGates: Bool
     private let hintFactor: Double
     private let noisy: Bool
     private let conversations: Bool
-    private var indexes: [Int: SuffixIndex] = [:]
     private(set) var hintsOffered = 0
     private(set) var hintsUsed = 0
     private(set) var lastConfidence: Double?
+    private(set) var lastWords: [WordScore]?
+    private(set) var lastFollowsHint = false
+    private(set) var lastHintSupport = 0
 
     init(runtime: LlamaRuntime, options: DecoderOptions, threshold: Double,
          template: ModelTemplate?, templateName: String, authorName: String?, situationHeader: Bool = false,
          noisy: Bool = false, sections: Bool = false, conversations: Bool = true,
-         history: [CorpusEntry]? = nil, hintFactor: Double = 0.5) {
+         history: EvalHistory? = nil, hintFactor: Double = 0.5, style: PredictionStyle? = nil,
+         appGates: Bool = false, screenSelection: ScreenSelection = .newest) {
         self.noisy = noisy
         self.conversations = conversations
         self.history = history
+        self.appGates = appGates
         self.hintFactor = hintFactor
         self.runtime = runtime
         self.options = options
         self.threshold = threshold
+        self.style = style
         let counter: @Sendable (String) -> Int = { [runtime] in runtime.tokenize($0, addSpecial: false, parseSpecial: false).count }
         self.assembler = template.map { PromptAssembler(template: $0, situationHeader: situationHeader,
-                                                        sections: sections, tokenCount: sections ? counter : nil) }
+                                                        sections: sections, screenSelection: screenSelection,
+                                                        tokenCount: sections ? counter : nil) }
         self.authorName = authorName
-        name = "llama-decoder/\(templateName)" + (history == nil ? "" : "+history")
+        let historyLabel = history.map { $0.scope.usesScopedRanking ? "+history-\($0.scope.rawValue)" : "+history" } ?? ""
+        name = "llama-decoder/\(templateName)" + historyLabel
         model = URL(fileURLWithPath: runtime.modelPath).deletingPathExtension().lastPathComponent
     }
 
     func complete(_ evalCase: EvalCase) async throws -> String? {
+        if appGates && !PredictionEligibility.shouldPredict(evalCase.prefix) {
+            lastConfidence = 0; lastWords = []; lastFollowsHint = false; lastHintSupport = 0
+            return nil
+        }
         let text = assembler?.assemble(evalCase.promptContext(authorName: authorName, noisy: noisy,
                                                                conversations: conversations))
             ?? EvalPrompt.document(for: evalCase)
         var options = self.options
+        let hint = history?.hint(for: evalCase)
         var support = 0
-        if let history, let entry = Int(evalCase.id.split(separator: "-").first ?? "") {
-            let index = indexes[entry] ?? SuffixIndex(documents: history.enumerated()
-                .filter { $0.offset != entry }.map(\.element.text))
-            indexes[entry] = index
-            if let hint = index.continuation(after: evalCase.prefix) {
-                options.hint = Array(hint.text.utf8)
-                support = hint.support
-                hintsOffered += 1
-            }
+        if let history, let hint {
+            options.hint = Array(hint.text.utf8)
+            if history.scope.usesScopedRanking { options.hintBonus *= hint.agreement }
+            if !history.scope.usesScopedRanking || hint.agreement >= 2.0 / 3.0 { support = hint.support }
+            hintsOffered += 1
         }
         let result = try CompletionDecoder.complete(text, model: runtime, options: options)
-        if result?.followsHint == true { hintsUsed += 1 }
         lastConfidence = result?.confidence ?? 0
-        let gate = (result?.followsHint == true && support >= 2) ? threshold * hintFactor : threshold
-        guard let result, result.confidence >= gate else { return nil }
-        return result.text
+        lastWords = result?.words ?? []
+        lastFollowsHint = result?.followsHint ?? false
+        lastHintSupport = support
+        guard let result else { return nil }
+        if result.followsHint { hintsUsed += 1 }
+        let gate = style?.threshold(base: threshold, midword: PredictionStyle.isMidword(evalCase.prefix),
+            followsHint: result.followsHint, hintSupport: support, repeatedPhraseFactor: hintFactor)
+            ?? ((result.followsHint && support >= 2) ? threshold * hintFactor : threshold)
+        if result.confidence >= gate { return result.text }
+        guard let history, history.scope.usesScopedRanking,
+              let fallback = hint?.reliableFallback(maxWords: options.maxWords) else { return nil }
+        if !result.followsHint { hintsUsed += 1 }
+        lastConfidence = nil  // A repeated-history fallback has no model probability.
+        return fallback
     }
 }
 

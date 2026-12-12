@@ -1,0 +1,52 @@
+name: Mac release checks
+
+on:
+  push:
+    branches:
+      - 'release/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tabtype-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Test and package on Apple silicon
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check the toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+      - name: Verify signing fixtures
+        run: |
+          # Use Apple's OpenSSL and Keychain tools together, as on the release Mac.
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          openssl version
+          bash Scripts/test-update-signatures.sh
+      - name: Run the Swift suite
+        run: swift test
+      - name: Exercise a local update with disposable test apps
+        run: |
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          bash Scripts/test-update-install.sh
+      - name: Check a local test build
+        env:
+          CONFIG: Release
+          SIGN_IDENTITY: '-'
+          TABTYPE_FORK_BUILD: ci
+          TABTYPE_ARCHIVE_ONLY: '1'
+        run: |
+          bash Scripts/build.sh app
+          ditto -x -k dist/TabType.zip "$RUNNER_TEMP/unpacked"
+          codesign --verify --deep --strict "$RUNNER_TEMP/unpacked/TabType.app"

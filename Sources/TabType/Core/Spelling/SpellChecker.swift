@@ -169,11 +169,11 @@ final class SpellChecker: @unchecked Sendable {
             if let text = try? String(contentsOf: url, encoding: .utf8) {
                 let sym = SymSpell(maxEditDistance: 2, prefixLength: 7)
                 sym.load(contents: text)
-                Log.shared.info("SpellChecker ready [\(lang)]")
+                Log.shared.info("spellchecker.spellchecker_ready")
                 return sym
             }
         }
-        Log.shared.info("SpellChecker: dictionary not found for \(lang)")
+        Log.shared.info("spellchecker.spellchecker_dictionary_not_found_for")
         return nil
     }
 

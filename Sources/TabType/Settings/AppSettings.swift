@@ -1,5 +1,31 @@
 import Foundation
 import Combine
+import TabTypeKit
+
+enum SuggestionDisplayStyle: String, CaseIterable, Codable {
+    case automatic
+    case inlinePreferred = "inline"
+    case separatePreview = "separate"
+
+    var title: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .inlinePreferred: return "Inline when possible"
+        case .separatePreview: return "Separate preview"
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .automatic:
+            return "Uses inline text in supported apps and a separate preview in apps with less reliable caret positions."
+        case .inlinePreferred:
+            return "Shows inline text when nothing but blank space follows the caret, including in ChatGPT. Switches to a preview above the text when existing writing follows or the position is uncertain."
+        case .separatePreview:
+            return "Shows suggestions in a separate preview near the caret, keeping them off the typing line."
+        }
+    }
+}
 
 /// User-configurable settings, persisted in `UserDefaults`.
 /// Observable so SwiftUI views and the engine react to changes live.
@@ -13,14 +39,20 @@ final class AppSettings: ObservableObject {
 
     static let shared = AppSettings()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     // MARK: General
     @Published var isEnabled: Bool { didSet { defaults.set(isEnabled, forKey: Keys.isEnabled) } }
+    @Published var predictionStyle: PredictionStyle {
+        didSet { defaults.set(predictionStyle.rawValue, forKey: Keys.predictionStyle) }
+    }
     /// Max words shown per suggestion (display cap — the main "length" knob).
     @Published var maxWords: Int { didSet { defaults.set(maxWords, forKey: Keys.maxWords) } }
     /// Ghost-text opacity, 0.15–1.0.
     @Published var ghostOpacity: Double { didSet { defaults.set(ghostOpacity, forKey: Keys.ghostOpacity) } }
+    @Published var suggestionDisplayStyle: SuggestionDisplayStyle {
+        didSet { defaults.set(suggestionDisplayStyle.rawValue, forKey: Keys.suggestionDisplayStyle) }
+    }
 
 
     // MARK: Shortcuts
@@ -104,13 +136,13 @@ final class AppSettings: ObservableObject {
     }
 
     // MARK: Personalization
+    @Published var personalizationScope: PersonalizationScope {
+        didSet { defaults.set(personalizationScope.rawValue, forKey: Keys.personalizationScope) }
+    }
     @Published var authorName: String { didSet { defaults.set(authorName, forKey: Keys.authorName) } }
     @Published var writingStyle: String { didSet { defaults.set(writingStyle, forKey: Keys.writingStyle) } }
     @Published var customInstructions: String { didSet { defaults.set(customInstructions, forKey: Keys.customInstructions) } }
 
-    /// Local, encrypted typing-history collection for personalization (off by
-    /// default — matches Cotypist's own default). Nothing collected here ever
-    /// leaves the Mac; see `TypingHistoryStore`.
     /// Labs (Cotypist's): the alternatives picker / synonyms for a selected word
     /// appear by themselves after `labsDelay` seconds, not only on the shortcut.
     @Published var alternativesAfterDelay: Bool {
@@ -138,8 +170,17 @@ final class AppSettings: ObservableObject {
         default: return (log(3), 0.5)
         }
     }
+    /// Opt-in writing history, encrypted with a Keychain-backed key and optionally synced via iCloud.
     @Published var collectTypingHistory: Bool {
         didSet { defaults.set(collectTypingHistory, forKey: Keys.collectTypingHistory) }
+    }
+    /// Existing installations retain their chosen data until an owner selects an
+    /// expiry policy. Fresh installations default to 30 days.
+    @Published var historyRetentionDays: Int {
+        didSet { defaults.set(historyRetentionDays, forKey: Keys.historyRetentionDays) }
+    }
+    @Published var disabledLearningDomains: Set<String> {
+        didSet { defaults.set(Array(disabledLearningDomains), forKey: Keys.disabledLearningDomains) }
     }
 
     /// Browser domains where suggestions are disabled (bare hosts, e.g. "mail.google.com").
@@ -165,11 +206,15 @@ final class AppSettings: ObservableObject {
 
     // MARK: Apps (per-app enable/disable by bundle identifier)
 
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         isEnabled = defaults.object(forKey: Keys.isEnabled) as? Bool ?? true
+        predictionStyle = defaults.string(forKey: Keys.predictionStyle).flatMap(PredictionStyle.init(rawValue:)) ?? .balanced
         // The length setting is the source of truth (older builds stored 8 here).
         maxWords = AppSettings.words(for: defaults.string(forKey: Keys.completionLength) ?? "medium")
         ghostOpacity = defaults.object(forKey: Keys.ghostOpacity) as? Double ?? 0.45
+        suggestionDisplayStyle = defaults.string(forKey: Keys.suggestionDisplayStyle)
+            .flatMap(SuggestionDisplayStyle.init(rawValue:)) ?? .automatic
         batteryOnDemandOnly = defaults.object(forKey: Keys.batteryOnDemandOnly) as? Bool ?? false
         batteryShorterCompletions = defaults.object(forKey: Keys.batteryShorterCompletions) as? Bool ?? false
         batterySmallerModel = defaults.object(forKey: Keys.batterySmallerModel) as? Bool ?? false
@@ -190,6 +235,11 @@ final class AppSettings: ObservableObject {
         writingStyle = defaults.string(forKey: Keys.writingStyle) ?? ""
         customInstructions = defaults.string(forKey: Keys.customInstructions) ?? ""
         collectTypingHistory = defaults.object(forKey: Keys.collectTypingHistory) as? Bool ?? false
+        let retention = defaults.object(forKey: Keys.historyRetentionDays) as? Int
+            ?? (defaults.object(forKey: Keys.collectTypingHistory) == nil ? 30 : 0)
+        historyRetentionDays = [0, 7, 30, 90, 365].contains(retention) ? retention : 30
+        disabledLearningDomains = Set(defaults.stringArray(forKey: Keys.disabledLearningDomains) ?? [])
+        personalizationScope = defaults.string(forKey: Keys.personalizationScope).flatMap(PersonalizationScope.init(rawValue:)) ?? .currentApp
         personalizationStrength = defaults.string(forKey: Keys.personalizationStrength) ?? "balanced"
         alternativesAfterDelay = defaults.object(forKey: Keys.alternativesAfterDelay) as? Bool ?? false
         synonymsAfterDelay = defaults.object(forKey: Keys.synonymsAfterDelay) as? Bool ?? false
@@ -218,13 +268,13 @@ final class AppSettings: ObservableObject {
         let sysLang = Locale.current.language.languageCode?.identifier ?? "en"
         autocorrectLanguage = defaults.string(forKey: Keys.autocorrectLanguage)
             ?? (SpellChecker.supported.contains(sysLang) ? sysLang : "en")
-        acceptWordKey = AppSettings.loadBinding(Keys.acceptWordKey, default: .tab)
-        acceptAllKey = AppSettings.loadBinding(Keys.acceptAllKey, default: .shiftTab)
-        dismissKey = AppSettings.loadBinding(Keys.dismissKey, default: .escape)
-        toggleKey = AppSettings.loadBinding(Keys.toggleKey, default: .unset)
-        forceActivateKey = AppSettings.loadBinding(Keys.forceActivateKey, default: .controlBacktick)
-        appPauseKey = AppSettings.loadBinding(Keys.appPauseKey, default: .controlOptionCommandP)
-        wordAlternativesKey = AppSettings.loadBinding(Keys.wordAlternativesKey, default: .controlOptionSpace)
+        acceptWordKey = AppSettings.loadBinding(Keys.acceptWordKey, default: .tab, from: defaults)
+        acceptAllKey = AppSettings.loadBinding(Keys.acceptAllKey, default: .shiftTab, from: defaults)
+        dismissKey = AppSettings.loadBinding(Keys.dismissKey, default: .escape, from: defaults)
+        toggleKey = AppSettings.loadBinding(Keys.toggleKey, default: .unset, from: defaults)
+        forceActivateKey = AppSettings.loadBinding(Keys.forceActivateKey, default: .controlBacktick, from: defaults)
+        appPauseKey = AppSettings.loadBinding(Keys.appPauseKey, default: .controlOptionCommandP, from: defaults)
+        wordAlternativesKey = AppSettings.loadBinding(Keys.wordAlternativesKey, default: .controlOptionSpace, from: defaults)
 
         Log.shared.verbose = verboseLog
         AppPolicyStore.userOverrides = appOverrides
@@ -233,8 +283,8 @@ final class AppSettings: ObservableObject {
     private func saveBinding(_ b: KeyBinding, _ key: String) {
         if let data = try? JSONEncoder().encode(b) { defaults.set(data, forKey: key) }
     }
-    private static func loadBinding(_ key: String, default def: KeyBinding) -> KeyBinding {
-        guard let data = UserDefaults.standard.data(forKey: key),
+    private static func loadBinding(_ key: String, default def: KeyBinding, from defaults: UserDefaults) -> KeyBinding {
+        guard let data = defaults.data(forKey: key),
               let b = try? JSONDecoder().decode(KeyBinding.self, from: data) else { return def }
         return b
     }
@@ -254,6 +304,7 @@ final class AppSettings: ObservableObject {
                                 "debounceMs", "continuousGeneration", "contextChars", "screenCropMode",
                                 "textMirroring", "batteryUseDebounce", "llamaAdapter", "acceptWholeLine"]
         static let ghostOpacity = "ghostOpacity"
+        static let suggestionDisplayStyle = "suggestionDisplayStyle"
         static let batteryOnDemandOnly = "batteryOnDemandOnly"
         static let batteryShorterCompletions = "batteryShorterCompletions"
         static let batterySmallerModel = "batterySmallerModel"
@@ -264,12 +315,16 @@ final class AppSettings: ObservableObject {
         static let showMenuBarIcon = "showMenuBarIcon"
         static let showAccessoryButton = "showAccessoryButton"
         static let completionLength = "completionLength"
+        static let predictionStyle = "predictionStyle"
         static let disableMacOSPredictiveText = "disableMacOSPredictiveText"
         static let authorName = "authorName"
         static let writingStyle = "writingStyle"
         static let customInstructions = "customInstructions"
         static let collectTypingHistory = "collectTypingHistory"
+        static let historyRetentionDays = "historyRetentionDays"
+        static let disabledLearningDomains = "disabledLearningDomains"
         static let personalizationStrength = "personalizationStrength"
+        static let personalizationScope = "personalizationScope"
         static let alternativesAfterDelay = "alternativesAfterDelay"
         static let synonymsAfterDelay = "synonymsAfterDelay"
         static let labsDelay = "labsDelay"

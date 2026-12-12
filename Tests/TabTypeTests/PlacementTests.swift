@@ -5,6 +5,85 @@ import AppKit
 
 final class PlacementTests: XCTestCase {
 
+    func testInlineOnlyWithConfirmedEndAndReliableCaret() {
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
+            hasSelection: false, laggyCaret: false), .inline)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: false,
+            hasSelection: false, laggyCaret: false), .bubble)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
+            hasSelection: false, laggyCaret: true), .bubble)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: false, noTextAhead: false,
+            hasSelection: false, laggyCaret: false), .hud)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
+            hasSelection: true, laggyCaret: false), .hidden)
+    }
+
+    func testDisplayChoiceAllowsInlineInLaggyAppsOrKeepsPreviewSeparate() {
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
+            hasSelection: false, laggyCaret: true, style: .inlinePreferred), .inline)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
+            hasSelection: false, laggyCaret: false, style: .separatePreview), .bubble)
+        XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
+            hasSelection: false, laggyCaret: true, style: .automatic), .bubble)
+    }
+
+    func testEveryDisplayChoiceProtectsExistingTextSelectionAndMissingCaret() {
+        for style in SuggestionDisplayStyle.allCases {
+            for laggy in [false, true] {
+                XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: false,
+                    hasSelection: false, laggyCaret: laggy, style: style), .bubble, style.rawValue)
+                XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
+                    hasSelection: true, laggyCaret: laggy, style: style), .hidden, style.rawValue)
+                XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: false, noTextAhead: true,
+                    hasSelection: false, laggyCaret: laggy, style: style), .hud, style.rawValue)
+            }
+        }
+    }
+
+    func testInlineChoiceAdaptsToBlankTailAndExistingWriting() {
+        let cases: [(String, Int, SuggestionOverlay.PresentationMode)] = [
+            ("hello", 5, .inline),
+            ("hello \n\t\n", 5, .inline),
+            ("hello.", 5, .bubble),
+            ("hello world", 5, .bubble),
+            ("hello\n\nnext paragraph", 5, .bubble),
+            ("hello\u{200B}", 5, .bubble),
+        ]
+        for (text, offset, expected) in cases {
+            let clear = AccessibilityBridge.caretHasNoTextAhead(text: text,
+                selectionLocation: offset, selectionLength: 0)
+            XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: clear,
+                hasSelection: false, laggyCaret: true, style: .inlinePreferred), expected, text)
+        }
+    }
+
+    func testClearTailProofRejectsSelectionsInvalidOffsetsAndSplitUnicode() {
+        let text = "A👍🏽é"
+        XCTAssertTrue(AccessibilityBridge.caretHasNoTextAhead(text: text + " \n",
+            selectionLocation: text.utf16.count, selectionLength: 0))
+        for offset in [-1, 2, text.utf16.count + 1] {
+            XCTAssertFalse(AccessibilityBridge.caretHasNoTextAhead(text: text,
+                selectionLocation: offset, selectionLength: 0))
+        }
+        XCTAssertFalse(AccessibilityBridge.caretHasNoTextAhead(text: text,
+            selectionLocation: text.utf16.count, selectionLength: 1))
+        XCTAssertFalse(AccessibilityBridge.caretHasNoTextAhead(text: text,
+            selectionLocation: text.utf16.count, selectionLength: -1))
+    }
+
+    func testEndProofRejectsInvalidAndSelectedRanges() {
+        XCTAssertTrue(AccessibilityBridge.caretIsAtEnd(textUTF16Length: 8, selectionLocation: 8, selectionLength: 0))
+        XCTAssertFalse(AccessibilityBridge.caretIsAtEnd(textUTF16Length: 8, selectionLocation: 3, selectionLength: 0))
+        XCTAssertFalse(AccessibilityBridge.caretIsAtEnd(textUTF16Length: 8, selectionLocation: 9, selectionLength: 0))
+        XCTAssertFalse(AccessibilityBridge.caretIsAtEnd(textUTF16Length: 8, selectionLocation: 8, selectionLength: 1))
+        XCTAssertFalse(AccessibilityBridge.caretIsAtEnd(textUTF16Length: -1, selectionLocation: 0, selectionLength: 0))
+        let text = "A👍🏽é"
+        XCTAssertTrue(AccessibilityBridge.caretIsAtEnd(textUTF16Length: text.utf16.count,
+            selectionLocation: text.utf16.count, selectionLength: 0))
+        XCTAssertFalse(AccessibilityBridge.caretIsAtEnd(textUTF16Length: text.utf16.count,
+            selectionLocation: text.count, selectionLength: 0))
+    }
+
     // MARK: - Font from AX
 
     func testInstalledFaceResolvesByName() {

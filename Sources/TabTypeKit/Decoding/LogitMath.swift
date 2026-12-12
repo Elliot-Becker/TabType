@@ -40,13 +40,15 @@ public enum LogitMath {
 
     /// The `k` highest-logit tokens among `candidates` (or the whole unblocked
     /// vocabulary when nil), best first.
-    public static func topK(_ logits: Logits, k: Int, candidates: [TokenID]?, blocked: [Bool]) -> [TokenID] {
+    public static func topK(_ logits: Logits, k: Int, candidates: [TokenID]?, blocked: [Bool],
+                            matching: (TokenID) -> Bool = { _ in true }) -> [TokenID] {
         guard k > 0 else { return [] }
         var best: [(TokenID, Float)] = []
         best.reserveCapacity(k + 1)
         func consider(_ id: Int) {
             let v = logits.values[id]
             if best.count == k, let last = best.last, v <= last.1 { return }
+            guard matching(TokenID(id)) else { return }
             let insertAt = best.firstIndex { v > $0.1 } ?? best.count
             best.insert((TokenID(id), v), at: insertAt)
             if best.count > k { best.removeLast() }

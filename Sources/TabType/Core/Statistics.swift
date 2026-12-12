@@ -21,6 +21,9 @@ final class Statistics: ObservableObject {
         case discardedStale               // input changed while the model was generating
         case heldForRemainder             // prediction held while Tabbing through a suggestion
         case occupiedFallback             // inline spot had pixels — shown as HUD pill instead
+        case separatePreview              // unsafe inline position — use an off-line preview
+        case discardedStalePaint          // deferred drawing belongs to an older placement/edit
+        case suppressedSelection          // a selection is not an insertion point
 
         var label: String {
             switch self {
@@ -31,7 +34,10 @@ final class Statistics: ObservableObject {
             case .rejectedRepeatAccepted: return "Repeated an accepted suggestion"
             case .discardedStale: return "Arrived after the text changed"
             case .heldForRemainder: return "Held while accepting one word at a time"
-            case .occupiedFallback: return "Shown in a floating preview"
+            case .occupiedFallback: return "Shown in a floating preview to avoid covering text"
+            case .separatePreview: return "Preview moved off the typing line"
+            case .discardedStalePaint: return "Outdated previews blocked"
+            case .suppressedSelection: return "Skipped while text was selected"
             }
         }
     }
@@ -120,7 +126,7 @@ final class Statistics: ObservableObject {
         // Periodic funnel summary so a non-verbose run still leaves evidence of
         // WHERE suggestions die.
         if event == .requested, let n = funnel[.requested], n % 50 == 0 {
-            Log.shared.info("funnel: \(summaryLine())")
+            Log.shared.info("statistics.funnel")
         }
     }
 

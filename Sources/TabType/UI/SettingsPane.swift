@@ -67,10 +67,10 @@ enum SettingsPane: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .dashboard: return "home overview trends activity today week month chart"
         case .setup: return "permissions accessibility screen recording start clipboard download enable"
-        case .general: return "battery launch login completion length opacity appearance enabled predictive predictions menu bar floating accessory button ghost text"
+        case .general: return "accuracy confidence careful frequent quality inline separate preview bubble display placement battery launch login completion length opacity appearance enabled predictive predictions menu bar floating accessory button ghost text"
         case .engine: return "download gguf ram memory custom files folder local model"
         case .context: return "privacy screenshots clipboard screen recording accessibility conversation chats appearance"
-        case .personalization: return "privacy history learning erase delete sync iCloud voice name instructions passphrase"
+        case .personalization: return "scope reuse phrases app privacy history learning erase delete sync iCloud voice name instructions passphrase"
         case .textTools: return "autocorrect spelling languages macros alternatives synonyms delay typos"
         case .emoji: return "skin tone gender shortcode emoticons"
         case .shortcuts: return "keyboard hotkey accept tab escape dismiss pause punctuation trailing space"
