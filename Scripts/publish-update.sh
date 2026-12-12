@@ -62,10 +62,14 @@ newer "$VERSION" "$INSTALLED_VERSION" || fail "$VERSION is not newer than the in
 git diff --quiet HEAD -- Sources Resources Scripts Package.swift Package.resolved ||
     fail "Commit your changes first, so the release tag matches what was built."
 
-# 2) Version and build.
-CURRENT_BUILD="$(plutil -extract CFBundleVersion raw "$PLIST" 2>/dev/null || echo 0)"
-plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
-plutil -replace CFBundleVersion -string "$(( CURRENT_BUILD + 1 ))" "$PLIST"
+# 2) A release branch can already carry the exact version and build tested in CI.
+SOURCE_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST")"
+if [[ "$SOURCE_VERSION" != "$VERSION" ]]; then
+    newer "$VERSION" "$SOURCE_VERSION" || fail "$VERSION is older than the source version $SOURCE_VERSION."
+    CURRENT_BUILD="$(plutil -extract CFBundleVersion raw -o - "$PLIST")"
+    plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
+    plutil -replace CFBundleVersion -string "$(( CURRENT_BUILD + 1 ))" "$PLIST"
+fi
 CONFIG=Release SIGN_IDENTITY="$LEAF" TABTYPE_REQUIRE_STABLE_SIGNING=1 TABTYPE_UPDATE_REPO="$REPO" \
     TABTYPE_ARCHIVE_ONLY=1 ./Scripts/build.sh app
 # A loose bundle in a synced folder can pick up Finder attributes that break its
@@ -90,6 +94,7 @@ ditto "$APP" "$STAGE/TabType.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 hdiutil create -quiet -volname "TabType $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+hdiutil verify "$DMG"
 hdiutil attach "$DMG" -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" >/dev/null
 MOUNTED=1
 check_app "$MOUNT/TabType.app"
@@ -101,8 +106,12 @@ SIZE="$(stat -f %z "$DMG")"
 SHA="$(shasum -a 256 "$DMG" | awk '{print $1}')"
 
 # 4) Release notes with the checksum line the updater reads.
-cat > "$NOTES" <<EOF
-TabType $VERSION
+if [[ -f "docs/releases/$VERSION.md" ]]; then
+    cp "docs/releases/$VERSION.md" "$NOTES"
+else
+    printf 'TabType %s\n' "$VERSION" > "$NOTES"
+fi
+cat >> "$NOTES" <<EOF
 
 **SHA-256** \`$SHA\`
 
@@ -121,11 +130,8 @@ Built and verified:
   SHA-256 $SHA
   Notes   $NOTES
 
-Nothing has been published. When you're ready, commit the version bump and
-push, so the tag points at exactly the source you built:
-
-  git commit -m "TabType $VERSION" -- Resources/Info.plist && git push
-
+Nothing has been published. If the version changed, commit Resources/Info.plist
+and push before creating the draft. The tag must match the build.
   gh release create v$VERSION "$DMG" --repo $REPO --target "\$(git rev-parse HEAD)" \\
       --title "TabType $VERSION" --notes-file "$NOTES" --draft
 

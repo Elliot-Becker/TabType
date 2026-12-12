@@ -7,7 +7,7 @@ import Combine
 /// overlay → Tab-to-accept. Runs entirely on the main actor (the event tap is
 /// serviced on the main run loop).
 @MainActor
-final class Engine {
+final class Engine: ObservableObject {
     private let settings: AppSettings
     private let router: EngineRouter
     private let monitor = KeystrokeMonitor()
@@ -57,7 +57,7 @@ final class Engine {
     private var debounceWork: DispatchWorkItem?
     private var lastFocusedPID: pid_t = 0
     private var lastPredictedRequest: CompletionRequest?
-    private(set) var pausedUntil: Date?
+    @Published private(set) var pausedUntil: Date?
     private var scheduleToken = 0
     /// AX text length captured at keydown (before the app processes the key), so we
     /// can poll until the keystroke actually lands in the field ("host publish").
@@ -271,7 +271,7 @@ final class Engine {
     private var clipboardChangeCount = -1
     private var clipboardFirstSeen = Date.distantPast
 
-    private(set) var isRunning = false
+    @Published private(set) var isRunning = false
 
     init(settings: AppSettings = .shared) {
         self.settings = settings
@@ -1857,7 +1857,8 @@ final class Engine {
                 overlay.showMirror(typedTail: line, suggestion: suggestion, fieldRect: anchor,
                                    opacity: settings.ghostOpacity)
             } else {
-                overlay.showHUD(text: suggestion, windowRect: windowRect)
+                overlay.showHUD(text: suggestion, windowRect: windowRect,
+                                shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
             }
             return
         }
@@ -1940,8 +1941,12 @@ final class Engine {
                 guard freshMode == .inline, let freshAnchor, Self.sameCaret(freshAnchor, rect) else {
                     Statistics.shared.record(.separatePreview)
                     self.lastPaintedCaret = nil
-                    if let freshCaret { self.overlay.showBubble(text: suggestion, above: freshCaret) }
-                    else { self.overlay.showHUD(text: suggestion, windowRect: windowRect) }
+                    if let freshCaret {
+                        self.overlay.showBubble(text: suggestion, above: freshCaret)
+                    } else {
+                        self.overlay.showHUD(text: suggestion, windowRect: windowRect,
+                                             shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
+                    }
                     return
                 }
                 let probe = GhostAppearanceProbe.shared
@@ -1955,7 +1960,8 @@ final class Engine {
                     baseline: baseline)
                 if !shown {
                     // No room for even a couple of characters inline — HUD pill.
-                    self.overlay.showHUD(text: suggestion, windowRect: windowRect)
+                    self.overlay.showHUD(text: suggestion, windowRect: windowRect,
+                                         shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
                 } else if style?.color == nil, sample == nil, self.settings.useScreenshotAppearance {
                     Task { [weak self] in
                         guard canPaint(), let sample = await probe.refresh(
@@ -2034,7 +2040,8 @@ final class Engine {
                         // anchored to the window, so it can't overlap the text.
                         Log.shared.debug("engine.placement_strip_still_occupied_showing_hud_pill_instead")
                         Statistics.shared.record(.occupiedFallback)
-                        self.overlay.showHUD(text: suggestion, windowRect: windowRect)
+                        self.overlay.showHUD(text: suggestion, windowRect: windowRect,
+                                             shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
                         return
                     }
                 }
@@ -2118,7 +2125,8 @@ final class Engine {
                 paint(target, useFont, probedBaseline)
             }
         } else {
-            overlay.showHUD(text: suggestion, windowRect: windowRect)
+            overlay.showHUD(text: suggestion, windowRect: windowRect,
+                            shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
         }
     }
 

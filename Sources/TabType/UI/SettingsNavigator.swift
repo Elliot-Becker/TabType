@@ -1,12 +1,9 @@
-import CoreGraphics
-import Foundation
+import Combine
 
-/// Lets the menu bar (or other UI outside the Settings window) jump straight to a
-/// specific settings section when Settings opens and update the native window title.
+/// Shared by menu items and in-window links, including when the window is closed.
 @MainActor
 final class SettingsNavigator: ObservableObject {
     static let shared = SettingsNavigator()
-    @Published var title = "Setup"
-    @Published var pendingSection: SettingsView.Section?
+    @Published var pendingSection: SettingsPane?
     private init() {}
 }

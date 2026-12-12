@@ -49,6 +49,15 @@ struct KeyBinding: Codable, Hashable {
         return s
     }
 
+    /// Spell out Tab in hints so first-time users can recognize the key.
+    var hint: String {
+        displayString.replacingOccurrences(of: "⇥", with: "Tab")
+    }
+
+    static func acceptHint(word: Self, all: Self, tabDisabled: Bool) -> String? {
+        [word, all].first { $0.isSet && !(tabDisabled && $0.keyCode == tab.keyCode) }?.hint
+    }
+
     static func keyName(_ code: Int) -> String {
         switch code {
         case 48: return "⇥"
@@ -67,8 +76,15 @@ struct KeyBinding: Codable, Hashable {
         let map: [Int: String] = [
             0:"a",1:"s",2:"d",3:"f",4:"h",5:"g",6:"z",7:"x",8:"c",9:"v",11:"b",
             12:"q",13:"w",14:"e",15:"r",16:"y",17:"t",31:"o",32:"u",34:"i",35:"p",
-            37:"l",38:"j",40:"k",45:"n",46:"m",
+            37:"l",38:"j",40:"k",45:"n",46:"m",50:"`",
         ]
         return map[keyCode]
+    }
+}
+
+extension AppSettings {
+    /// Mirror the accept keys that the engine can use in this application.
+    func acceptHint(tabDisabled: Bool) -> String? {
+        KeyBinding.acceptHint(word: acceptWordKey, all: acceptAllKey, tabDisabled: tabDisabled)
     }
 }

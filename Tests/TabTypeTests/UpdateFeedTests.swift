@@ -159,6 +159,182 @@ final class UpdateFeedTests: XCTestCase {
         wrong = good; wrong.updateRepo = nil
         XCTAssertThrowsError(try UpdateFeed.checkCandidate(wrong, release: release, installedVersion: "2.2.0", channel: forkChannel))
     }
+
+    // MARK: Menu notifications and daily checks
+
+    private func feed(_ entries: [[String: Any]]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: entries)
+    }
+
+    func testBadgeRequiresAReleaseOnTheSignedFeed() throws {
+        let missingHash = release("v3.0", notes: "No published checksum")
+        let data = [
+            release("v4.0", draft: true), release("v3.3", prerelease: true),
+            release("v3.2", assets: []), release("v3.1", repo: "someone/TabType"),
+            missingHash, release("v2.9"), release("v2.10"), release("v2.4")
+        ]
+        guard case .available(let release) = UpdateFeed.select(from: data, channel: forkChannel, currentVersion: "2.2.2") else {
+            return XCTFail("Expected the newest published build on this feed")
+        }
+        XCTAssertEqual(release.menuTitle, "Update Available · 2.10…")
+        XCTAssertEqual(release.sha256, checksum)
+    }
+
+    @MainActor
+    func testDisabledChannelNeverReadsTheCacheOrChecksForAnUpdate() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let candidate = try XCTUnwrap(UpdateFeed.release(from: release("v2.3.0"), repo: fork))
+        UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).record(candidate)
+        let updater = Updater(defaults: defaults, currentVersion: "2.2.2", channel: nil) { _ in
+            XCTFail("A disabled build must never contact any feed")
+            return Data()
+        }
+        XCTAssertTrue(updater.isLocalFork)
+        updater.automatic = true
+        XCTAssertFalse(updater.automatic)
+        XCTAssertNil(updater.state.availableRelease)
+        XCTAssertNil(updater.checkIfDue())
+        await updater.check()
+        guard case .failed = updater.state else { return XCTFail("Expected local-build guidance") }
+        XCTAssertNil(updater.state.availableRelease)
+    }
+
+    func testCacheCannotCrossChannelsOrSkipReleaseChecks() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let history = UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel)
+        var candidate = try XCTUnwrap(UpdateFeed.release(from: release("v2.3.0"), repo: fork))
+        history.record(candidate)
+        for other in [UpdateFeed.Channel(repo: fork, configured: false), .init(repo: "another/TabType", configured: true)] {
+            let changed = UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: other)
+            XCTAssertNil(changed.available)
+            XCTAssertTrue(changed.isDue())
+        }
+        candidate.size = 0
+        history.record(candidate)
+        XCTAssertNil(history.available)
+        XCTAssertTrue(history.isDue())
+    }
+
+    @MainActor
+    func testWithdrawnReleaseClearsTheBadge() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var replies = try [feed([release("v2.3.0")]), feed([])]
+        let updater = Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel) { _ in replies.removeFirst() }
+        await updater.check()
+        XCTAssertNotNil(updater.state.availableRelease)
+        await updater.check()
+        XCTAssertNil(updater.state.availableRelease)
+        XCTAssertNil(UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).available)
+    }
+
+    func testSuccessfulCheckAndOptOutAcrossLaunches() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date()
+        let release = try XCTUnwrap(UpdateFeed.release(from: release("v2.3.0"), repo: fork))
+        let history = UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel)
+        XCTAssertTrue(history.isDue(at: now))
+        history.record(release, at: now)
+        XCTAssertFalse(history.isDue(at: now.addingTimeInterval(3600)))
+        XCTAssertTrue(history.isDue(at: now.addingTimeInterval(24 * 3600)))
+        XCTAssertEqual(UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).available, release)
+        XCTAssertNil(UpdateHistory(defaults: defaults, currentVersion: "2.3.0", channel: forkChannel).available)
+        history.automatic = false
+        XCTAssertFalse(history.isDue(at: now.addingTimeInterval(24 * 3600)))
+        history.record(release, at: now)
+        history.automatic = true
+        XCTAssertNil(history.available)
+        XCTAssertTrue(history.isDue(at: now))
+    }
+
+    @MainActor
+    func testRefreshPreservesKnownUpdateUntilSuperseded() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let newer = try feed([release("v2.3.0")])
+        let older = try feed([release("v2.0.0")])
+        var replies = [newer, Data("invalid".utf8), older]
+        let updater = Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel) { _ in replies.removeFirst() }
+        await updater.check()
+        let release = try XCTUnwrap(updater.state.availableRelease)
+        XCTAssertEqual(release.version, "2.3.0")
+        XCTAssertEqual(Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).state, .available(release))
+        await updater.check()
+        guard case .failed = updater.state else { return XCTFail("Expected an invalid response") }
+        XCTAssertEqual(updater.state.availableRelease, release)
+        await updater.check()
+        XCTAssertEqual(updater.state, .upToDate)
+        XCTAssertNil(Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).state.availableRelease)
+    }
+
+    @MainActor
+    func testAutomaticCheckPublishesAndRestoresBadgeWithoutAnotherRequest() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let newer = try feed([release("v2.3.0")])
+        let expected = UpdateFeed.releasesAPI(for: forkChannel)
+        let updater = Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel) { url in
+            XCTAssertEqual(url, expected)
+            return newer
+        }
+        let request = try XCTUnwrap(updater.checkIfDue())
+        await request.value
+        let release = try XCTUnwrap(updater.state.availableRelease)
+        XCTAssertEqual(release.menuTitle, "Update Available · 2.3.0…")
+        let relaunched = Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel) { _ in
+            XCTFail("A recent check should be reused")
+            return Data()
+        }
+        XCTAssertEqual(relaunched.state.availableRelease, release)
+        XCTAssertNil(relaunched.checkIfDue())
+        relaunched.automatic = false
+        XCTAssertNil(relaunched.state.availableRelease)
+    }
+
+    @MainActor
+    func testAutomaticCheckRespectsOptOutDuringFetch() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let newer = try feed([release("v2.3.0")])
+        weak var controller: Updater?
+        let updater = Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel) { _ in
+            controller?.automatic = false
+            return newer
+        }
+        controller = updater
+        let request = try XCTUnwrap(updater.checkIfDue())
+        XCTAssertNil(updater.checkIfDue())
+        await request.value
+        XCTAssertTrue(request.isCancelled)
+        XCTAssertFalse(updater.automatic)
+        XCTAssertEqual(updater.state, .idle)
+        XCTAssertNil(updater.checkIfDue())
+    }
+
+    @MainActor
+    func testManualCheckWorksWithAutomaticChecksDisabled() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let newer = try feed([release("v2.3.0")])
+        let updater = Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel) { _ in newer }
+        updater.automatic = false
+        XCTAssertNil(updater.checkIfDue())
+        XCTAssertEqual(updater.state, .idle)
+        await updater.check()
+        XCTAssertEqual(updater.state.availableRelease?.version, "2.3.0")
+        XCTAssertNil(Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).state.availableRelease)
+    }
 }
 
 /// The swap and rollback steps, with failures forced by missing files.

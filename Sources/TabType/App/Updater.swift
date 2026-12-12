@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// In-app updates from GitHub Releases (Cotypist auto-updates with Sparkle;
 /// TabType has no notarization or appcast signing key, so it does the same job
@@ -18,34 +19,82 @@ final class Updater: ObservableObject {
     typealias Release = UpdateFeed.Release
 
     enum State: Equatable {
-        case idle, checking, upToDate
+        case idle, upToDate
+        case checking(Release?)
         case available(Release)
         case installing(String)
-        case failed(String)
+        case failed(String, Release?)
+
+        /// A refresh or intermittent connection shouldn't hide a known update.
+        var availableRelease: Release? {
+            switch self {
+            case .checking(let last), .failed(_, let last): return last
+            case .available(let release): return release
+            case .idle, .upToDate, .installing: return nil
+            }
+        }
+
+        var isBusy: Bool {
+            switch self {
+            case .checking, .installing: return true
+            default: return false
+            }
+        }
     }
 
     @Published private(set) var state: State = .idle
-    private let defaults = UserDefaults.standard
-    private static let autoKey = "checkForUpdates"
-    private static let lastCheckKey = "lastUpdateCheck"
+    private let history: UpdateHistory
+    private var automaticCheck: Task<Void, Never>?
+    private let fetch: @MainActor (URL) async throws -> Data
 
     var automatic: Bool {
-        get { !isLocalFork && (defaults.object(forKey: Self.autoKey) as? Bool ?? true) }
-        set { defaults.set(newValue, forKey: Self.autoKey); objectWillChange.send() }
+        get { history.automatic }
+        set {
+            guard !isLocalFork, newValue != automatic else { return }
+            objectWillChange.send()
+            history.automatic = newValue
+            if newValue {
+                checkIfDue()
+            } else {
+                // A preference change must never interrupt an explicit install.
+                if case .installing = state { return }
+                if case .checking = state, automaticCheck == nil { return }
+                automaticCheck?.cancel()
+                automaticCheck = nil
+                state = .idle
+            }
+        }
     }
 
-    var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    var currentVersion: String { history.currentVersion }
+
+    private convenience init() {
+        let bundle = Bundle.main
+        let channel = UpdateFeed.channel(bundleID: bundle.bundleIdentifier,
+            forkBuild: bundle.object(forInfoDictionaryKey: "TabTypeForkBuild") as? String,
+            updateRepo: bundle.object(forInfoDictionaryKey: "TabTypeUpdateRepo") as? String)
+        self.init(defaults: .standard,
+                  currentVersion: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
+                  channel: channel)
     }
 
-    private init() {}
-
-    /// Where this copy gets updates from, or nil when it must not update itself.
-    var channel: UpdateFeed.Channel? {
-        UpdateFeed.channel(bundleID: Bundle.main.bundleIdentifier,
-                           forkBuild: Bundle.main.object(forInfoDictionaryKey: "TabTypeForkBuild") as? String,
-                           updateRepo: Bundle.main.object(forInfoDictionaryKey: "TabTypeUpdateRepo") as? String)
+    init(defaults: UserDefaults, currentVersion: String, channel: UpdateFeed.Channel?,
+         fetch: @escaping @MainActor (URL) async throws -> Data = Updater.fetchReleases) {
+        history = UpdateHistory(defaults: defaults, currentVersion: currentVersion, channel: channel)
+        self.fetch = fetch
+        if let release = history.available { state = .available(release) }
     }
+
+    private static func fetchReleases(from url: URL) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    /// Nil for builds whose signed metadata does not allow updates.
+    var channel: UpdateFeed.Channel? { history.channel }
 
     var isLocalFork: Bool { channel == nil }
 
@@ -55,35 +104,41 @@ final class Updater: ObservableObject {
     }
 
     /// At launch and daily, when automatic checks are on.
-    func checkIfDue() {
-        guard automatic else { return }
-        let last = defaults.object(forKey: Self.lastCheckKey) as? Date ?? .distantPast
-        guard Date().timeIntervalSince(last) > 20 * 3600 else { return }
-        Task { await check() }
+    @discardableResult
+    func checkIfDue() -> Task<Void, Never>? {
+        guard automaticCheck == nil, !state.isBusy, history.isDue() else { return nil }
+        automaticCheck = Task {
+            await check()
+            // Opting out clears the handle and may already have started a new check.
+            if !Task.isCancelled { automaticCheck = nil }
+        }
+        return automaticCheck
     }
 
     func check() async {
+        guard !state.isBusy, !Task.isCancelled else { return }
         guard let channel else {
-            state = .failed("This fork uses verified local builds. Upstream updates cannot replace it.")
+            state = .failed("This fork uses verified local builds. Upstream updates cannot replace it.", nil)
             return
         }
-        if case .installing = state { return }
-        state = .checking
-        defaults.set(Date(), forKey: Self.lastCheckKey)
+        let last = state.availableRelease
+        state = .checking(last)
         do {
-            var request = URLRequest(url: UpdateFeed.releasesAPI(for: channel), timeoutInterval: 30)
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateInstaller.Failure("HTTP") }
-            let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+            let data = try await fetch(UpdateFeed.releasesAPI(for: channel))
+            guard !Task.isCancelled else { return }
+            guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                throw URLError(.cannotParseResponse)
+            }
             switch UpdateFeed.select(from: list, channel: channel, currentVersion: currentVersion) {
             case .available(let release): state = .available(release)
             case .upToDate: state = .upToDate
-            case .noRelease: state = .failed("No release found")
+            case .noRelease: state = .failed("No release found", nil)
             }
+            history.record(state.availableRelease)
             Log.shared.info("updater.updates_latest")
         } catch {
-            state = .failed("Couldn't check for updates")
+            guard !Task.isCancelled else { return }
+            state = .failed("Couldn't check for updates", last)
             Log.shared.info("updater.updates_check_failed")
         }
     }
@@ -95,8 +150,8 @@ final class Updater: ObservableObject {
     nonisolated static func sha256(inNotes notes: String) -> String? { UpdateFeed.sha256(inNotes: notes) }
 
     func install(_ release: Release) {
-        guard let channel else { state = .failed("Install a verified fork build to keep its privacy protections."); return }
-        if case .installing = state { return }
+        guard let channel else { state = .failed("Install a verified fork build to keep its privacy protections.", nil); return }
+        guard !state.isBusy, state.availableRelease == release else { return }
         state = .installing("Downloading \(release.version)…")
         let request = UpdateInstaller.Request(release: release, channel: channel, installed: Bundle.main.bundleURL)
         Task {
@@ -104,7 +159,7 @@ final class Updater: ObservableObject {
                 let installed = try await UpdateInstaller.install(request) { step in self.state = .installing(step) }
                 Log.shared.info("updater.updates_installed")
                 guard Self.relaunch(installed) else {
-                    state = .failed("TabType \(release.version) is installed. Quit and reopen TabType to finish.")
+                    state = .failed("TabType \(release.version) is installed. Quit and reopen TabType to finish.", nil)
                     return
                 }
                 state = .installing("Restarting…")
@@ -112,10 +167,10 @@ final class Updater: ObservableObject {
             } catch let manual as UpdateInstaller.NeedsManualInstall {
                 state = .failed(NSWorkspace.shared.open(manual.dmg)
                                 ? manual.description
-                                : "Couldn't replace the app. The verified update is at \(manual.dmg.path)")
+                                : "Couldn't replace the app. The verified update is at \(manual.dmg.path)", release)
                 Log.shared.info("updater.updates_install_failed")
             } catch {
-                state = .failed("\(error)")
+                state = .failed("\(error)", release)
                 Log.shared.info("updater.updates_install_failed")
             }
         }

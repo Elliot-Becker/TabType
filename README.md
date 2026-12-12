@@ -81,7 +81,8 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - Inline `/macros` (`/date`, `/uuid`, `/10km->mi`, `/2+2*3`), `:emoji` (skin tone, gender preference), and local autocorrect (incl. 6 Indian languages)
 - **On battery power**: on-demand only, shorter suggestions, or a smaller model
 - **Sync between Macs** via iCloud Drive, end-to-end encrypted with your passphrase
-- Eligible official builds verify release checksums and signing identity before installing updates. Fork-labelled builds disable release checks and installation; use a verified local build
+- **Dashboard** shows your completed words, how often you accepted suggestions and how long they took to appear. Compare 7 or 30 days and pause or resume suggestions from the same window.
+- **In-app updates** for this fork appear as a dot on the menu bar icon. Choose **Update Available** to see the version in About. You decide when to download it. TabType checks the file checksum and app signature before installation.
 
 ## 🔬 What changed in v2.1 — and why
 
@@ -198,8 +199,12 @@ There are a few other open-source macOS autocomplete projects — each great in 
 2. Open the DMG and **drag TabType to Applications**.
 3. Launch it. macOS says *"TabType cannot be opened because Apple cannot check it for malicious software."* Click **Done** (not Move to Trash).
 4. Open **System Settings ▸ Privacy & Security**, scroll down, and click **"Open Anyway"** next to TabType. Confirm.
-5. Grant **Accessibility** when prompted (required — it's how TabType reads the text field and inserts completions). **Screen Recording** is strongly recommended: it's how TabType reads the conversation or document you're writing in, and measures fonts apps don't report.
-6. Choose and download a model in Settings → Model. Already installed models load at launch, and interrupted downloads resume. Suggestions require a ready model and Accessibility permission.
+5. Grant **Accessibility** so TabType can read the text field and insert completions. **Screen Recording** is optional and lets TabType match the text appearance or use visible document context.
+6. Choose **Continue to Setup → Download** for the suggested model, or **Manage Models** to choose a different one. A model is the file TabType uses to predict your next words on your Mac. Once it’s ready, try **Accept Suggestion** in Setup, then choose **Open Dashboard**.
+
+Open **TabType → Dashboard** from the menu bar to see your activity. Each press to accept text counts once, even when you take one suggestion word by word. The daily chart keeps up to 30 days of counts on this Mac without saving what you wrote. It starts with your first suggestion in this version. Your earlier totals stay at the top. **Statistics → Reset Statistics** clears both. Press **⌘,** to return to the last settings pane you used.
+
+Already on this project’s 2.2.2 release? Open **Settings → About → Check Now**. Earlier builds that follow the original project need one manual installation from [this fork’s releases](https://github.com/Elliot-Becker/TabType/releases).
 
 **Requirements:** Apple Silicon Mac (M1 or later), macOS 14+.
 

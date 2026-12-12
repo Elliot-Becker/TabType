@@ -6,14 +6,14 @@ import TabTypeKit
 /// can be chosen; the prompt still gets at most the app's budget.
 @MainActor
 final class RelevantCaptureTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        AppPolicyStore.userOverrides = [:]
+    nonisolated override func setUp() async throws {
+        try await super.setUp()
+        await MainActor.run { AppPolicyStore.userOverrides = [:] }
     }
 
-    override func tearDown() {
-        AppPolicyStore.userOverrides = [:]
-        super.tearDown()
+    nonisolated override func tearDown() async throws {
+        await MainActor.run { AppPolicyStore.userOverrides = [:] }
+        try await super.tearDown()
     }
 
     func testCaptureBudgetLooksAheadButRespectsSmallChoice() {

@@ -4,9 +4,9 @@ import XCTest
 @MainActor
 final class AppPolicyTests: XCTestCase {
 
-    override func setUp() {
-        super.setUp()
-        AppPolicyStore.userOverrides = [:]
+    nonisolated override func setUp() async throws {
+        try await super.setUp()
+        await MainActor.run { AppPolicyStore.userOverrides = [:] }
     }
 
     func testOpenAIComposersUseConservativeCaretPolicy() {

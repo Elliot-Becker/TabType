@@ -12,12 +12,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
+    private let updateBadge = UpdateBadgeView()
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var trustTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        SettingsPane.migratePreference(in: .standard)
         setupStatusItem()
         setupApplicationMenu()
         startSecureInputWatch()
@@ -25,14 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Updater.shared.checkIfDue()
         SyncManager.shared.start()   // no-op unless sync between Macs is on
         Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in
-            MainActor.assumeIsolated { Updater.shared.checkIfDue() }
+            MainActor.assumeIsolated { _ = Updater.shared.checkIfDue() }
         }
 
-        // Rebuild the menu whenever model state or enablement changes.
+        // Keep the icon current even when the menu is closed.
         settings.$isEnabled
             .receive(on: RunLoop.main)
             .sink { [weak self] enabled in
-                self?.rebuildMenu()
                 // Visibly dim the menu-bar glyph while disabled — a silently-off
                 // engine has repeatedly read as "the app is broken".
                 self?.statusItem.button?.appearsDisabled = !enabled
@@ -59,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Log.shared.info("appdelegate.tabtype_launched_model")
 
         // Register bundled fonts so ghost text can match fields that use them.
+        _ = BundledFonts.families
         Log.shared.info("appdelegate.ghost_fonts")
 
         // The author's own writing (opt-in) → suffix index for personal phrasing.
@@ -69,7 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         llamaModels.$status
             .receive(on: RunLoop.main)
             .sink { [weak self] status in
-                self?.rebuildMenu()
                 // Cache the static prompt head as soon as the model is ready.
                 if case .ready = status { self?.engine.warmUpModel() }
             }
@@ -77,13 +78,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // Autocorrect and the typo gate on suggestions both use it.
         SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage)
 
-        // Gate on Accessibility permission.
-        if AccessibilityBridge.isTrusted() {
-            _ = engine.start()
-        } else {
-            waitForTrustThenStart()
+        let trusted = AccessibilityBridge.isTrusted()
+        if trusted { _ = engine.start() } else { waitForTrustThenStart() }
+        if !launchedAsLoginItem {
+            if trusted { openDashboard() } else { showOnboarding() }
         }
-        if !launchedAsLoginItem { showOnboarding() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -92,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
            let minimized = windows.first(where: \.isMiniaturized) {
             presentWindow(minimized)
         } else if !flag {
-            showOnboarding()
+            if AccessibilityBridge.isTrusted() { openDashboard() } else { showOnboarding() }
         }
         return true
     }
@@ -108,10 +107,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let main = NSMenu()
         let appItem = NSMenuItem()
         let app = NSMenu(title: "TabType")
-        app.addItem(item("About TabType", icon: "info.circle", action: #selector(openAbout)))
+        app.addItem(item("About TabType", pane: .about, action: #selector(openAbout)))
         app.addItem(.separator())
-        app.addItem(item("Open TabType", icon: "macwindow", action: #selector(showOnboarding)))
-        app.addItem(item("Settings…", icon: "gearshape", action: #selector(openSettings), key: ","))
+        app.addItem(item("Dashboard", pane: .dashboard, action: #selector(openDashboard)))
+        app.addItem(item("Settings…", pane: .general, action: #selector(openSettings), key: ","))
         app.addItem(.separator())
         app.addItem(item("Quit TabType", icon: "power", action: #selector(quit), key: "q"))
         appItem.submenu = app
@@ -151,9 +150,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let button = statusItem.button {
             button.image = Bundle.module.image(forResource: "MenuBarIcon")
                 ?? NSImage(systemSymbolName: "character.cursor.ibeam", accessibilityDescription: "TabType")
+                ?? NSImage(systemSymbolName: "keyboard", accessibilityDescription: "TabType")
             button.image?.isTemplate = true
-            button.setAccessibilityLabel("TabType")
+            updateBadge.attach(to: button)
         }
+        // Only change the closed icon here. Mutating menu items while AppKit
+        // tracks the pointer or keyboard would move the current selection.
+        Updater.shared.$state.map(\.availableRelease).removeDuplicates()
+            .sink { [weak self] release in self?.updateStatusDescription(release) }
+            .store(in: &cancellables)
         statusItem.isVisible = settings.showMenuBarIcon
         statusMenu.delegate = self
         // Honor the isEnabled we set in item(...) — with auto-enable on, AppKit
@@ -163,9 +168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         rebuildMenu()
     }
 
-    /// Rebuild right before the menu is shown, so a time-limited pause that expired
-    /// while the menu was closed is reflected immediately.
-    func menuWillOpen(_ menu: NSMenu) {
+    /// Refresh the commands at open, including pauses that expired while closed.
+    /// Only the header observes download progress, keeping keyboard selection stable.
+    func menuNeedsUpdate(_ menu: NSMenu) {
         rebuildMenu()
     }
 
@@ -173,80 +178,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let menu = statusMenu
         menu.removeAllItems()
 
-        menu.addItem(item(statusLine(), icon: engineIconName(), enabled: false))
-        if secureInputActive {
-            menu.addItem(item(secureInputHolder.map { "Secure Input is held by \($0) — suggestions paused" }
-                              ?? "Secure Input is on — suggestions paused",
-                              icon: "lock.fill", enabled: false))
+        let trusted = AccessibilityBridge.isTrusted()
+        let appPause = engine.frontmostAppPause()
+        let app = NSWorkspace.shared.frontmostApplication
+        let appEnabled = AppPolicyStore.policy(forBundleId: app?.bundleIdentifier).isEnabled
+        let restriction: String?
+        if !trusted { restriction = "Accessibility required" }
+        else if secureInputActive { restriction = "Paused for Secure Input" }
+        else if !settings.isEnabled { restriction = "Suggestions off" }
+        else if engine.isPaused { restriction = "Suggestions paused" }
+        else if appPause != nil { restriction = "Paused in this app" }
+        else if !appEnabled { restriction = "Off in this app" }
+        else { restriction = nil }
+
+        let header = NSMenuItem()
+        let host = NSHostingView(rootView: MenuStatusView(models: llamaModels, restriction: restriction))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 260, height: 54)
+        host.autoresizingMask = [.width]
+        header.view = host
+        header.isEnabled = false
+        menu.addItem(header)
+        if let release = Updater.shared.state.availableRelease {
+            // Show notes and an explicit install button in About.
+            menu.addItem(item(release.menuTitle, icon: "arrow.down.circle", action: #selector(openAbout)))
         }
-        if let pause = engine.frontmostAppPause() {
-            let mins = max(1, Int(pause.until.timeIntervalSinceNow / 60))
-            menu.addItem(item("Paused in this app (\(mins)m left) — Resume",
-                              icon: "pause.circle", action: #selector(resumeAppPause)))
+        if !trusted {
+            menu.addItem(item("Allow Accessibility…", icon: "accessibility", action: #selector(showOnboarding)))
+        }
+        if secureInputActive, let holder = secureInputHolder {
+            menu.addItem(item("Secure Input in " + holder, icon: "lock.fill", enabled: false))
         }
         menu.addItem(.separator())
 
-        menu.addItem(item("Open TabType", icon: "macwindow", action: #selector(showOnboarding)))
-
-        if engine.isPaused {
-            let resumeTitle = settings.isEnabled ? "Resume TabType" : "Enable TabType"
-            menu.addItem(item(resumeTitle, icon: "play.circle", action: #selector(resumeNow)))
+        if engine.isPaused || !settings.isEnabled {
+            var title = settings.isEnabled ? "Resume TabType" : "Enable TabType"
+            if settings.isEnabled, let until = engine.pausedUntil, until != .distantFuture {
+                title += " (\(minutesLeft(until)) min left)"
+            }
+            menu.addItem(item(title, icon: "play.circle", action: #selector(resumeNow)))
         } else {
-            let toggle = item(settings.isEnabled ? "Pause TabType" : "Enable TabType",
-                              icon: settings.isEnabled ? "pause.circle" : "power",
-                              action: #selector(toggleEnabled))
-            menu.addItem(toggle)
+            menu.addItem(item("Pause TabType", icon: "pause.circle", action: #selector(toggleEnabled)))
 
             let pauseMenu = NSMenu()
             pauseMenu.autoenablesItems = false
             pauseMenu.addItem(item("For 15 Minutes", icon: "timer", action: #selector(pause15)))
             pauseMenu.addItem(item("For 1 Hour", icon: "timer", action: #selector(pause60)))
             pauseMenu.addItem(item("Until I Turn It Back On", icon: "moon.zzz", action: #selector(pauseIndefinitely)))
-            if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier,
+            if appEnabled, appPause == nil, let app, app.bundleIdentifier != Bundle.main.bundleIdentifier,
                let name = app.localizedName {
                 pauseMenu.addItem(.separator())
                 pauseMenu.addItem(item("In \(name) for 1 Hour", icon: "app.badge", action: #selector(pauseAppHour)))
             }
-            let pauseItem = item("Pause For…", icon: "pause.circle")
+            let pauseItem = item("Pause For", icon: "timer")
             pauseItem.submenu = pauseMenu
             menu.addItem(pauseItem)
         }
 
-        menu.addItem(.separator())
-
-        menu.addItem(item("Settings…", icon: "gearshape", action: #selector(openSettings), key: ","))
-        menu.addItem(item("Statistics", icon: "chart.bar", action: #selector(openStatistics)))
-        if !AccessibilityBridge.isTrusted() {
-            menu.addItem(item("Grant Accessibility Permission…", icon: "hand.raised", action: #selector(showOnboarding)))
+        if let pause = appPause {
+            let name = app?.localizedName ?? "This App"
+            menu.addItem(item("Resume in \(name) (\(minutesLeft(pause.until)) min left)",
+                              icon: "play.circle", action: #selector(resumeAppPause)))
         }
 
         menu.addItem(.separator())
+        menu.addItem(item("Dashboard", pane: .dashboard, action: #selector(openDashboard)))
+        menu.addItem(item("Settings…", pane: .general, action: #selector(openSettings), key: ","))
+        menu.addItem(item("Manage Models…", pane: .engine, action: #selector(openModel)))
+        menu.addItem(item("Apps and Websites…", pane: .apps, action: #selector(openApps)))
+        menu.addItem(item("Statistics", pane: .statistics, action: #selector(openStatistics)))
+        menu.addItem(.separator())
         menu.addItem(item("Open Log", icon: "doc.text.magnifyingglass", action: #selector(openLog)))
-        menu.addItem(item("About TabType", icon: "info.circle", action: #selector(openAbout)))
+        menu.addItem(item("About TabType", pane: .about, action: #selector(openAbout)))
 
         menu.addItem(.separator())
         menu.addItem(item("Quit TabType", icon: "power", action: #selector(quit), key: "q"))
     }
 
-    /// Build an `NSMenuItem` with an SF Symbol icon.
+    private func item(_ title: String, pane: SettingsPane, action: Selector, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.image = pane.menuImage()
+        item.target = self
+        return item
+    }
+
     private func item(_ title: String, icon: String, action: Selector? = nil,
                       key: String = "", enabled: Bool = true) -> NSMenuItem {
         let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        menuItem.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+        let config = NSImage.SymbolConfiguration(pointSize: InterfaceFont.menu.pointSize, weight: .regular)
+        menuItem.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
         if action != nil { menuItem.target = self }
         // Submenu parents legitimately have no action — don't disable them.
         menuItem.isEnabled = enabled
         return menuItem
-    }
-
-    private func engineIconName() -> String {
-        switch llamaModels.status {
-        case .ready: return "cpu"
-        case .downloading: return "arrow.down.circle"
-        case .loading: return "gearshape.2"
-        case .failed: return "exclamationmark.triangle"
-        case .noModel: return "circle.dashed"
-        }
     }
 
     /// Another app holding macOS Secure Input silently blinds the keystroke tap —
@@ -265,6 +290,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     private var secureInputTimer: Timer?
 
+    private func updateStatusDescription(_ release: UpdateRelease?) {
+        let warning = secureInputActive
+            ? "\(secureInputHolder ?? "Another app") has Secure Input on. TabType can’t see keystrokes until it turns off."
+            : nil
+        updateBadge.show(version: release?.version, warning: warning)
+    }
+
     func startSecureInputWatch() {
         secureInputTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -274,10 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 guard active != self.secureInputActive || holder != self.secureInputHolder else { return }
                 self.secureInputActive = active
                 self.secureInputHolder = holder
-                self.statusItem.button?.toolTip = active
-                    ? "\(holder ?? "Another app") has Secure Input on — TabType can't see keystrokes until it releases it."
-                    : nil
-                self.rebuildMenu()
+                self.updateStatusDescription(Updater.shared.state.availableRelease)
                 if active {
                     Log.shared.info("appdelegate.secure_input_active_held_by")
                 }
@@ -285,54 +314,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
-    private func statusLine() -> String {
-        let name = { (id: String) in self.llamaModels.entry(id: id)?.name ?? id }
-        switch llamaModels.status {
-        case .noModel: return "No model yet — choose one in Settings ▸ Model"
-        case .downloading(let id, let f): return "Downloading \(name(id))… \(Int(f * 100))%"
-        case .loading(let id): return "Loading \(name(id))…"
-        case .ready(let id): return "Model: \(name(id))"
-        case .failed(_, let message): return message
-        }
-    }
-
-    private func shortModelName(_ id: String) -> String {
-        id.split(separator: "/").last.map(String.init) ?? id
+    private func minutesLeft(_ date: Date) -> Int {
+        max(1, Int(ceil(date.timeIntervalSinceNow / 60)))
     }
 
     // MARK: - Actions
 
     @objc private func toggleEnabled() {
         settings.isEnabled.toggle()
-        rebuildMenu()
     }
 
-    @objc private func pause15() { engine.pause(minutes: 15); rebuildMenu() }
-    @objc private func pause60() { engine.pause(minutes: 60); rebuildMenu() }
-    @objc private func pauseIndefinitely() { engine.pause(minutes: nil); rebuildMenu() }
-    @objc private func resumeNow() { engine.resume(); rebuildMenu() }
-    @objc private func resumeAppPause() { engine.resumeFrontmostAppPause(); rebuildMenu() }
-    @objc private func pauseAppHour() { engine.pauseFrontmostApp(minutes: 60); rebuildMenu() }
-
-    @objc private func openStatistics() {
-        SettingsNavigator.shared.pendingSection = .statistics
-        openSettings()
+    @objc private func pause15() { engine.pause(minutes: 15) }
+    @objc private func pause60() { engine.pause(minutes: 60) }
+    @objc private func pauseIndefinitely() { engine.pause(minutes: nil) }
+    @objc private func resumeNow() {
+        engine.resume()
+        if !settings.isEnabled { settings.isEnabled = true }
     }
+    @objc private func resumeAppPause() { engine.resumeFrontmostAppPause() }
+    @objc private func pauseAppHour() { engine.pauseFrontmostApp(minutes: 60) }
 
-    @objc private func openAbout() {
-        SettingsNavigator.shared.pendingSection = .about
-        openSettings()
-    }
+    @objc private func openDashboard() { showWorkspace(.dashboard) }
+    @objc private func openModel() { showWorkspace(.engine) }
+    @objc private func openApps() { showWorkspace(.apps) }
+    @objc private func openStatistics() { showWorkspace(.statistics) }
+    @objc private func openAbout() { showWorkspace(.about) }
 
     @objc private func openSettings() {
+        let saved = UserDefaults.standard.string(forKey: "settings.lastPreference")
+        showWorkspace(SettingsPane.preference(for: saved))
+    }
+
+    private func showWorkspace(_ pane: SettingsPane) {
+        SettingsNavigator.shared.pendingSection = pane
         if settingsWindow == nil {
             let view = SettingsView().environmentObject(settings).environmentObject(llamaModels)
+                .environmentObject(engine)
             let window = SettingsWindow.make(rootView: view)
             window.delegate = self
             settingsWindow = window
-            SettingsNavigator.shared.$title.removeDuplicates()
-                .sink { [weak self] title in self?.settingsWindow?.title = "\(title) — TabType Settings" }
-                .store(in: &cancellables)
         }
         if let settingsWindow { presentWindow(settingsWindow) }
     }
@@ -341,16 +361,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if onboardingWindow == nil {
             let view = OnboardingView(
                 onGrant: { AccessibilityBridge.requestTrust() },
-                onOpenSettings: { [weak self] section in
-                    if let section { SettingsNavigator.shared.pendingSection = section }
-                    self?.openSettings()
-                },
-                onDone: { [weak self] in self?.onboardingWindow?.close() },
-                isTemporarilyPaused: { [weak self] in self?.engine.isPaused ?? false }
-            )
-            .environmentObject(settings)
-            .environmentObject(llamaModels)
-            let window = WelcomeWindow.make(rootView: view)
+                onGrantScreen: { _ = ScreenContextProvider.shared.requestPermission() },
+                onDone: { [weak self] in
+                    self?.onboardingWindow?.close()
+                    self?.showWorkspace(.setup)
+                }
+            ).environmentObject(settings)
+            let window = SettingsWindow.welcome(rootView: view)
             window.delegate = self
             onboardingWindow = window
         }
@@ -400,7 +417,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self.trustTimer?.invalidate()
                     self.trustTimer = nil
                     _ = self.engine.start()
-                    self.rebuildMenu()
                 }
             }
         }

@@ -5,52 +5,128 @@ import XCTest
 
 @MainActor
 final class SettingsLayoutTests: XCTestCase {
-    /// Exercise the real hosted Settings tree without ordering a test window on screen.
+    /// Exercise the real hosted tree, including in-window jumps from the menu bar.
     func testSearchStaysInsideContentAtMinimumAndNormalSizes() throws {
         _ = NSApplication.shared
         let defaults = UserDefaults.standard
         let previousPane = defaults.object(forKey: "settings.lastPane")
-        defer { defaults.set(previousPane, forKey: "settings.lastPane") }
+        let previousPreference = defaults.object(forKey: "settings.lastPreference")
+        let previousPolicy = ContentAccessPolicy.engineAllowsContent
+        let engine = Engine()
+        let navigator = SettingsNavigator.shared
+        let previousRequest = navigator.pendingSection
+        defer {
+            navigator.pendingSection = previousRequest
+            defaults.set(previousPane, forKey: "settings.lastPane")
+            defaults.set(previousPreference, forKey: "settings.lastPreference")
+            ContentAccessPolicy.engineAllowsContent = previousPolicy
+        }
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            for size in [SettingsWindow.minimumContentSize, NSSize(width: 860, height: 620)] {
-                SettingsNavigator.shared.pendingSection = .general
+            for size in [SettingsWindow.minimumContentSize, NSSize(width: 860, height: 620), SettingsWindow.normalContentSize] {
+                navigator.pendingSection = .general
                 let view = SettingsView().environmentObject(AppSettings.shared)
                     .environmentObject(LlamaModelManager.shared)
+                    .environmentObject(engine)
                 let window = SettingsWindow.make(rootView: view)
                 defer { window.close() }
                 window.appearance = NSAppearance(named: appearance)
                 window.setContentSize(size)
-                for _ in 0..<5 {
-                    window.contentView?.layoutSubtreeIfNeeded()
-                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+                for pane in [SettingsPane.general] + SettingsPane.allCases.filter({ $0 != .general }) {
+                    navigator.pendingSection = pane
+                    for _ in 0..<5 {
+                        window.contentView?.layoutSubtreeIfNeeded()
+                        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+                    }
+                    let context = "\(pane.rawValue) at \(size) / \(appearance)"
+                    XCTAssertNil(navigator.pendingSection, context)
+                    XCTAssertEqual(defaults.string(forKey: "settings.lastPane"), pane.rawValue, context)
+                    let content = window.contentLayoutRect
+                    let root = try XCTUnwrap(window.contentView)
+                    let field = try XCTUnwrap(findSearch(in: root), "Native settings search field in " + context)
+                    let frame = field.convert(field.bounds, to: nil)
+                    XCTAssertGreaterThan(frame.width, 0)
+                    XCTAssertGreaterThan(frame.height, 0)
+                    XCTAssertTrue(content.insetBy(dx: -1, dy: -1).contains(frame),
+                        "Search \(frame) exceeds \(content) in \(context)")
                 }
-                let content = window.contentLayoutRect
-                let root = try XCTUnwrap(window.contentView)
-                let field = try XCTUnwrap(findSearch(in: root), "Native settings search field")
-                XCTAssertTrue(field is NSSearchField)
-                let frame = field.convert(field.bounds, to: nil)
-                XCTAssertGreaterThan(frame.width, 0)
-                XCTAssertGreaterThan(frame.height, 0)
-                XCTAssertTrue(content.insetBy(dx: -1, dy: -1).contains(frame),
-                    "Search \(frame) exceeds \(content) at \(size) / \(appearance)")
             }
         }
     }
 
-    func testWelcomeAndSettingsUseIndependentNativeWindows() {
+    func testWelcomeUsesItsContentSize() {
         _ = NSApplication.shared
-        let welcome = WelcomeWindow.make(rootView: Text("Welcome"))
-        let settings = SettingsWindow.make(rootView: Text("Settings"))
-        defer { welcome.close(); settings.close() }
+        let welcome = OnboardingView(onGrant: {}, onGrantScreen: {}, onDone: {})
+            .environmentObject(AppSettings.shared)
+        let window = SettingsWindow.welcome(rootView: welcome)
+        defer { window.close() }
+        let size = window.contentMinSize
+        XCTAssertEqual(size.width, 520, accuracy: 1)
+        XCTAssertGreaterThan(size.height, 300)
+        XCTAssertLessThan(size.height, 680)
+    }
 
-        XCTAssertFalse(welcome === settings)
-        XCTAssertEqual(welcome.title, "TabType")
-        XCTAssertEqual(settings.title, "TabType Settings")
+    func testWelcomeAndDashboardUseIndependentNativeWindows() {
+        _ = NSApplication.shared
+        let welcome = SettingsWindow.welcome(rootView: Text("Welcome").frame(width: 520, height: 400))
+        let dashboard = SettingsWindow.make(rootView: Text("Dashboard"))
+        defer { welcome.close(); dashboard.close() }
+        XCTAssertFalse(welcome === dashboard)
+        XCTAssertEqual(welcome.title, "Welcome to TabType")
+        XCTAssertEqual(dashboard.title, "TabType")
         XCTAssertEqual(welcome.frameAutosaveName, "TabType.Welcome")
-        XCTAssertEqual(settings.frameAutosaveName, "TabType.Settings")
-        XCTAssertGreaterThan(settings.contentMinSize.width, welcome.contentMinSize.width)
-        for window in [welcome, settings] {
-            XCTAssertTrue(window.styleMask.contains([.titled, .closable, .resizable]))
+        XCTAssertEqual(dashboard.frameAutosaveName, "TabType.Settings")
+        XCTAssertGreaterThan(dashboard.contentMinSize.width, welcome.contentMinSize.width)
+    }
+
+    func testStandardWindowControls() throws {
+        _ = NSApplication.shared
+        let sample = Text("TabType").frame(width: 520, height: 400)
+        for window in [SettingsWindow.make(rootView: sample), SettingsWindow.welcome(rootView: sample)] {
+            defer { window.close() }
+            window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertTrue(window.styleMask.contains([.titled, .closable, .miniaturizable, .resizable]))
+            for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                let button = try XCTUnwrap(window.standardWindowButton(type))
+                XCTAssertFalse(button.isHidden)
+                XCTAssertGreaterThan(button.frame.width, 0)
+            }
+        }
+    }
+
+    func testUpdateBadgeSharesItsButtonAndPreservesOtherWarnings() {
+        _ = NSApplication.shared
+        let button = NSButton(frame: NSRect(x: 0, y: 0, width: 30, height: 22))
+        let badge = UpdateBadgeView()
+        badge.attach(to: button)
+        XCTAssertTrue(badge.isHidden)
+        badge.show(version: "2.2.0", warning: "Paused")
+        button.layoutSubtreeIfNeeded()
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertTrue(button.bounds.contains(badge.frame))
+        XCTAssertEqual(badge.frame.width, 8, accuracy: 0.01)
+        XCTAssertNil(badge.hitTest(NSPoint(x: badge.frame.midX, y: badge.frame.midY)))
+        XCTAssertEqual(button.accessibilityLabel(), "TabType 2.2.0 update available")
+        XCTAssertEqual(button.toolTip, "TabType 2.2.0 update available\nPaused")
+        badge.show(version: nil, warning: "Paused")
+        XCTAssertTrue(badge.isHidden)
+        XCTAssertEqual(button.accessibilityLabel(), "TabType")
+        XCTAssertEqual(button.toolTip, "Paused")
+        badge.show(version: nil, warning: nil)
+        XCTAssertNil(button.toolTip)
+    }
+
+    func testMenuTypographyAndTemplateArtwork() {
+        _ = NSApplication.shared
+        XCTAssertEqual(InterfaceFont.menu, NSFont.menuFont(ofSize: 0))
+        XCTAssertGreaterThanOrEqual(InterfaceFont.detail.pointSize, 12)
+        for pane in SettingsPane.allCases {
+            let image = pane.menuImage()
+            XCTAssertTrue(image.isTemplate, pane.rawValue)
+            XCTAssertEqual(image.size, NSSize(width: 17, height: 17))
+            let rect = CGRect(origin: .zero, size: image.size)
+            let bounds = pane.iconPath(in: rect).boundingBoxOfPath
+            XCTAssertFalse(bounds.isEmpty, pane.rawValue)
+            XCTAssertTrue(rect.contains(bounds), pane.rawValue)
         }
     }
 

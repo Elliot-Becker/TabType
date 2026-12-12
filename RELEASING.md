@@ -1,6 +1,6 @@
 # Releasing TabType
 
-This fork is currently prepared as a verified local build. New upstream PRs and public releases are paused for owner review.
+A source push alone does not publish a Mac update. Keep the signing identity on the release Mac. Test the versioned build and publish its verified disk image on this fork’s GitHub Releases page.
 
 ## Local review builds
 

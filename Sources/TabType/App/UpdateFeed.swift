@@ -18,19 +18,30 @@ enum UpdateFeed {
         "github-releases.githubusercontent.com",
     ]
 
-    struct Channel: Equatable, Sendable {
+    struct Channel: Codable, Equatable, Sendable {
         let repo: String
         /// From the signed TabTypeUpdateRepo key rather than the upstream default.
         let configured: Bool
     }
 
-    struct Release: Equatable, Sendable {
+    struct Release: Codable, Equatable, Sendable {
         var version: String
         var tag: String
         var page: URL
         var dmg: URL
         var size: Int64
         var sha256: String
+
+        var menuTitle: String { "Update Available · \(version)…" }
+
+        /// Apply the same constraints to fresh releases and restored badge metadata.
+        func isValid(for repo: String) -> Bool {
+            UpdateFeed.version(fromTag: tag) == version &&
+                page.scheme == "https" && page.host?.lowercased() == "github.com" &&
+                UpdateFeed.isAllowedAssetURL(dmg, repo: repo, tag: tag, version: version) &&
+                size > 0 && size <= UpdateFeed.maxDownloadBytes &&
+                sha256.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil
+        }
     }
 
     enum Selection: Equatable {
@@ -121,17 +132,16 @@ enum UpdateFeed {
     static func release(from json: [String: Any], repo: String) -> Release? {
         guard let tag = json["tag_name"] as? String, let version = version(fromTag: tag),
               let page = (json["html_url"] as? String).flatMap(URL.init(string:)),
-              page.scheme == "https", page.host?.lowercased() == "github.com",
               let assets = json["assets"] as? [[String: Any]],
               let sha256 = sha256(inNotes: json["body"] as? String ?? "")
         else { return nil }
         let matching = assets.filter { ($0["name"] as? String) == assetName(for: version) }
         guard matching.count == 1, let asset = matching.first,
               let dmg = (asset["browser_download_url"] as? String).flatMap(URL.init(string:)),
-              isAllowedAssetURL(dmg, repo: repo, tag: tag, version: version),
-              let size = (asset["size"] as? Int).map(Int64.init), size > 0, size <= maxDownloadBytes
+              let size = (asset["size"] as? Int).map(Int64.init)
         else { return nil }
-        return Release(version: version, tag: tag, page: page, dmg: dmg, size: size, sha256: sha256)
+        let release = Release(version: version, tag: tag, page: page, dmg: dmg, size: size, sha256: sha256)
+        return release.isValid(for: repo) ? release : nil
     }
 
     /// "1.10.0" > "1.9.2"; pre-release suffixes are ignored.
@@ -187,5 +197,58 @@ enum UpdateFeed {
         guard Self.channel(for: candidate) == channel else {
             throw CandidateError(description: "The update would follow a different release feed")
         }
+    }
+}
+
+typealias UpdateRelease = UpdateFeed.Release
+
+/// Store the last successful check and its result together, so relaunching during
+/// the daily check interval keeps the menu badge. No update binary is cached.
+struct UpdateHistory {
+    let defaults: UserDefaults
+    let currentVersion: String
+    let channel: UpdateFeed.Channel?
+
+    private struct Check: Codable {
+        let channel: UpdateFeed.Channel
+        let date: Date
+        let available: UpdateRelease?
+    }
+    private static let key = "updates.lastSuccessfulCheck"
+    private static let autoKey = "checkForUpdates"
+
+    var automatic: Bool {
+        get { channel != nil && (defaults.object(forKey: Self.autoKey) as? Bool ?? true) }
+        nonmutating set {
+            guard channel != nil else { return }
+            defaults.set(newValue, forKey: Self.autoKey)
+            if !newValue { defaults.removeObject(forKey: Self.key) }
+        }
+    }
+
+    private var last: Check? {
+        guard automatic, let channel, let data = defaults.data(forKey: Self.key),
+              let check = try? JSONDecoder().decode(Check.self, from: data),
+              check.channel == channel, check.available?.isValid(for: channel.repo) != false else { return nil }
+        return check
+    }
+
+    var available: UpdateRelease? {
+        guard let release = last?.available, UpdateFeed.isNewer(release.version, than: currentVersion) else {
+            return nil
+        }
+        return release
+    }
+
+    func isDue(at now: Date = Date()) -> Bool {
+        guard automatic else { return false }
+        guard let last else { return true }
+        let elapsed = now.timeIntervalSince(last.date)
+        return elapsed < 0 || elapsed >= 20 * 3600
+    }
+
+    func record(_ release: UpdateRelease?, at date: Date = Date()) {
+        guard automatic, let channel else { return }
+        defaults.set(try? JSONEncoder().encode(Check(channel: channel, date: date, available: release)), forKey: Self.key)
     }
 }
