@@ -2,57 +2,141 @@ import AppKit
 import SwiftUI
 import TabTypeKit
 
-/// Settings sections for the v2 (llama.cpp) engine: status, the model catalog with
-/// download/use/delete, custom models, and the models folder.
-struct LlamaModelSections: View {
-    @EnvironmentObject var models: LlamaModelManager
+/// Setup and Model report the actual loaded ID, including a battery fallback.
+struct ModelStatusRow: View {
+    @EnvironmentObject private var models: LlamaModelManager
 
     var body: some View {
-        Section("Model") {
-            HStack {
-                statusIcon
-                Text(statusText).foregroundStyle(.secondary).lineLimit(2)
-                Spacer()
-                if case .downloading(_, let f) = models.status {
-                    ProgressView(value: f).frame(width: 120)
-                    Text("\(Int(f * 100))%").font(.caption).foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
-                    Button("Cancel") { models.cancelDownload() }
+        HStack(alignment: .top, spacing: 12) {
+            PaneIcon(pane: .engine)
+                .frame(width: 22).foregroundStyle(.secondary)
+            switch models.status {
+            case .noModel:
+                if let entry = models.entry(id: models.selectedID) {
+                    let installed = models.isInstalled(entry.id)
+                    let size = ByteCountFormatter.string(fromByteCount: entry.sizeBytes, countStyle: .file)
+                    let fit = models.fit(entry)
+                    VStack(alignment: .leading, spacing: 4) {
+                        SettingDescription(title: entry.name,
+                            detail: installed ? "Installed on this Mac" : "\(size) download · Runs on this Mac")
+                        ModelWarning(fit: fit)
+                    }
+                    Spacer(minLength: 0)
+                    Button(installed ? "Load" : "Download") { models.select(entry.id) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(fit.needsSpace)
+                } else {
+                    SettingDescription(title: "Choose a model",
+                        detail: "Open Model to choose a download.")
                 }
-                if case .loading = models.status { ProgressView().controlSize(.small) }
-                if case .failed(let id?, _) = models.status {
+            case .downloading(let id, let fraction):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Downloading \(name(id))").fontWeight(.medium)
+                        Spacer()
+                        Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                    }
+                    ProgressView(value: fraction).accessibilityLabel("Model download")
+                }
+                Button("Cancel") { models.cancelDownload() }
+            case .loading(let id):
+                Text("Loading \(name(id))…")
+                Spacer()
+                ProgressView().controlSize(.small)
+            case .ready(let id):
+                SettingDescription(title: name(id), detail: "Loaded on this Mac")
+                Spacer()
+                Label("Ready", systemImage: "checkmark.circle.fill")
+                    .font(InterfaceFont.secondary.weight(.medium)).foregroundStyle(.tint)
+                    .fixedSize()
+            case .failed(let id, let message):
+                SettingDescription(title: "Model unavailable", detail: message)
+                Spacer(minLength: 0)
+                if let id, models.entry(id: id) != nil {
                     Button("Retry") { models.select(id) }
                 }
             }
         }
+        .padding(.vertical, 3)
+    }
 
-        Section {
-            ForEach(models.entries.filter { !$0.id.hasPrefix("custom:") }, id: \.id) { entry in
-                row(entry)
-            }
-        } header: {
-            Text("Models")
-        } footer: {
-            Text("Base models continue your writing directly and are the most accurate. Instruct models follow custom instructions more closely but suggest less often. Everything runs on this Mac.")
-                .font(.caption)
+    private func name(_ id: String) -> String { models.entry(id: id)?.name ?? id }
+}
+
+private extension ModelFit {
+    var needsSpace: Bool {
+        if case .insufficientDisk = self { return true }
+        return false
+    }
+}
+
+private struct ModelWarning: View {
+    let fit: ModelFit
+
+    var body: some View {
+        if let message {
+            Label(message, systemImage: "exclamationmark.triangle")
+                .font(InterfaceFont.secondary).foregroundStyle(.secondary)
         }
+    }
 
-        let custom = models.entries.filter { $0.id.hasPrefix("custom:") }
-        Section {
-            ForEach(custom, id: \.id) { row($0) }
-            HStack {
-                Text(custom.isEmpty ? "Drop any .gguf file into the models folder to use it here."
-                                    : "Custom models are continued as plain text.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Open Models Folder") {
-                    try? FileManager.default.createDirectory(at: models.store.directory,
-                                                             withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(models.store.directory)
-                }
+    private var message: String? {
+        switch fit {
+        case .good: return nil
+        case .heavyMemory(let p): return "Uses about \(p)% of this Mac’s memory."
+        case .tooLarge(let p): return "May be too large for this Mac (\(p)% of memory)."
+        case .insufficientDisk(let need, let free):
+            return "Needs \(ByteCountFormatter.string(fromByteCount: need, countStyle: .file)) free. Only \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) available."
+        }
+    }
+}
+
+struct ModelSettingsView: View {
+    @EnvironmentObject var models: LlamaModelManager
+    @State private var deleting: TabTypeKit.ModelCatalog.Entry?
+
+    var body: some View {
+        Form {
+            SettingsSection("Current model") {
+                ModelStatusRow()
             }
-        } header: {
-            Text("Custom models")
+
+            Section {
+                ForEach(models.entries.filter { !$0.id.hasPrefix("custom:") }, id: \.id) { entry in
+                    row(entry)
+                }
+            } header: {
+                Text("Available models").font(InterfaceFont.heading)
+            } footer: {
+                Text("Base models continue your text. Instruct models follow directions more closely but suggest less often.")
+                    .font(InterfaceFont.secondary)
+            }
+
+            let custom = models.entries.filter { $0.id.hasPrefix("custom:") }
+            Section {
+                ForEach(custom, id: \.id) { row($0) }
+                HStack {
+                    Text(custom.isEmpty ? "Add a trusted .gguf file to the models folder."
+                                        : "Custom models use plain text completion.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Open Models Folder") {
+                        try? FileManager.default.createDirectory(at: models.store.directory,
+                                                                 withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(models.store.directory)
+                    }
+                }
+            } header: {
+                Text("Custom models").font(InterfaceFont.heading)
+            }
+        }
+        .formStyle(.grouped)
+        .confirmationDialog("Delete downloaded model?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { entry in
+            Button("Delete " + entry.name, role: .destructive) { models.delete(entry.id) }
+        } message: { _ in
+            Text("You’ll need to download the model again to use it.")
         }
     }
 
@@ -68,71 +152,34 @@ struct LlamaModelSections: View {
                 HStack(spacing: 6) {
                     Text(entry.name).fontWeight(.medium)
                     if entry.id == models.recommendedID {
-                        Text("Recommended").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                        Text("Recommended").font(InterfaceFont.secondary).padding(.horizontal, 5).padding(.vertical, 1)
                             .background(Color.accentColor.opacity(0.15), in: Capsule())
                     }
                 }
                 Text("\(entry.summary) · \(ByteCountFormatter.string(fromByteCount: entry.sizeBytes, countStyle: .file))")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let warning = warning(fit) {
-                    Text(warning).font(.caption).foregroundStyle(.orange)
-                }
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                ModelWarning(fit: fit)
             }
             Spacer()
             if installed {
-                if !selected || !models.isLoaded {
+                if !selected || models.loadedID != entry.id {
                     Button("Use") { models.select(entry.id) }
                 }
                 if !entry.id.hasPrefix("custom:") {
-                    Button(role: .destructive) { models.delete(entry.id) } label: {
+                    Button(role: .destructive) { deleting = entry } label: {
                         Image(systemName: "trash")
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Delete " + entry.name)
                     .help("Delete the downloaded file")
                 }
             } else if case .downloading(entry.id, _) = models.status {
                 EmptyView()
             } else {
                 Button("Download") { models.select(entry.id) }
-                    .disabled(isBlocking(fit))
+                    .disabled(fit.needsSpace)
             }
         }
         .padding(.vertical, 2)
-    }
-
-    private func warning(_ fit: ModelFit) -> String? {
-        switch fit {
-        case .good: return nil
-        case .heavyMemory(let p): return "Uses about \(p)% of this Mac's memory."
-        case .tooLarge(let p): return "Needs about \(p)% of this Mac's memory — likely too large."
-        case .insufficientDisk(let need, let free):
-            return "Needs \(ByteCountFormatter.string(fromByteCount: need, countStyle: .file)) free; \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) available."
-        }
-    }
-
-    private func isBlocking(_ fit: ModelFit) -> Bool {
-        if case .insufficientDisk = fit { return true }
-        return false
-    }
-
-    @ViewBuilder private var statusIcon: some View {
-        switch models.status {
-        case .ready: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-        case .downloading: Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
-        case .loading: Image(systemName: "gearshape.2").foregroundStyle(.secondary)
-        case .noModel: Image(systemName: "circle.dashed").foregroundStyle(.secondary)
-        }
-    }
-
-    private var statusText: String {
-        let name = { (id: String) in models.entry(id: id)?.name ?? id }
-        switch models.status {
-        case .noModel: return "No model loaded — download one below."
-        case .downloading(let id, _): return "Downloading \(name(id))…"
-        case .loading(let id): return "Loading \(name(id)) into memory…"
-        case .ready(let id): return "\(name(id)) is ready."
-        case .failed(_, let message): return message
-        }
     }
 }

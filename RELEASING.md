@@ -22,6 +22,8 @@ Then:
 2. Create a GitHub Release for the tag; upload `dist/TabType-0.1.0.dmg`.
 3. Paste the install notes below into the release description.
 
+This fork checks [Elliot-Becker/TabType releases](https://github.com/Elliot-Becker/TabType/releases). The menu badge appears for a newer public release with an uploaded DMG and a SHA-256 checksum. GitHub supplies an asset digest for recent uploads. You can also paste the `SHA-256` line printed by the packaging script into the release description. A source-only release leaves the badge off. Choosing the update in the menu opens About for review before download.
+
 ## Release-notes install snippet (paste into every release)
 
 ```markdown

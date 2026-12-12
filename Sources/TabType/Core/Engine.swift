@@ -7,7 +7,7 @@ import Combine
 /// overlay → Tab-to-accept. Runs entirely on the main actor (the event tap is
 /// serviced on the main run loop).
 @MainActor
-final class Engine {
+final class Engine: ObservableObject {
     private let settings: AppSettings
     private let router: EngineRouter
     private let monitor = KeystrokeMonitor()
@@ -48,7 +48,7 @@ final class Engine {
     private var debounceWork: DispatchWorkItem?
     private var lastFocusedPID: pid_t = 0
     private var lastPredictedPrompt: String = ""
-    private(set) var pausedUntil: Date?
+    @Published private(set) var pausedUntil: Date?
     private var scheduleToken = 0
     /// AX text length captured at keydown (before the app processes the key), so we
     /// can poll until the keystroke actually lands in the field ("host publish").
@@ -219,7 +219,7 @@ final class Engine {
     private var clipboardChangeCount = -1
     private var clipboardFirstSeen = Date.distantPast
 
-    private(set) var isRunning = false
+    @Published private(set) var isRunning = false
 
     init(settings: AppSettings = .shared) {
         self.settings = settings
@@ -1838,7 +1838,8 @@ final class Engine {
                 overlay.showMirror(typedTail: line, suggestion: suggestion, fieldRect: anchor,
                                    opacity: settings.ghostOpacity)
             } else {
-                overlay.showHUD(text: suggestion, windowRect: windowRect)
+                overlay.showHUD(text: suggestion, windowRect: windowRect,
+                                shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
             }
             return
         }
@@ -1908,7 +1909,8 @@ final class Engine {
                     baseline: baseline)
                 if !shown {
                     // No room for even a couple of characters inline — HUD pill.
-                    self.overlay.showHUD(text: suggestion, windowRect: windowRect)
+                    self.overlay.showHUD(text: suggestion, windowRect: windowRect,
+                                         shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
                 }
                 self.lastPaintedCaret = rect
                 Log.shared.debug("ghost painted \(Int(Date().timeIntervalSince(self.lastKeystrokeAt) * 1000))ms after the last edit")
@@ -1978,7 +1980,8 @@ final class Engine {
                         // anchored to the window, so it can't overlap the text.
                         Log.shared.debug("placement: strip still occupied — showing HUD pill instead")
                         Statistics.shared.record(.occupiedFallback)
-                        self.overlay.showHUD(text: suggestion, windowRect: windowRect)
+                        self.overlay.showHUD(text: suggestion, windowRect: windowRect,
+                                             shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
                         return
                     }
                 }
@@ -2061,7 +2064,8 @@ final class Engine {
                 paint(target, useFont, nil, probedBaseline)
             }
         } else {
-            overlay.showHUD(text: suggestion, windowRect: windowRect)
+            overlay.showHUD(text: suggestion, windowRect: windowRect,
+                            shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
         }
     }
 

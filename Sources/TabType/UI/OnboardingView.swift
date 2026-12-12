@@ -10,67 +10,68 @@ struct OnboardingView: View {
     private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "text.cursor")
-                .font(.system(size: 40))
-                .foregroundStyle(.tint)
-                .padding(.top, 4)
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Welcome to TabType").font(InterfaceFont.title)
+                Text("TabType suggests words and phrases as you type. Suggestions run on your Mac.")
+                    .foregroundStyle(.secondary)
+            }
+            SuggestionPreview()
 
-            Text("Welcome to TabType").font(.title).bold()
+            VStack(spacing: 14) {
+                PermissionRow(screen: false, granted: trusted, action: onGrant)
+                Divider()
+                PermissionRow(screen: true, granted: screenOK, action: onGrantScreen)
+            }
 
-            Text("On-device autocomplete for macOS. TabType suggests your next words — press Tab to accept. Optional encrypted iCloud sync can share saved writing between your Macs.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal)
-
-            Divider().padding(.horizontal)
-
-            permissionRow(
-                ok: trusted,
-                title: "Accessibility (required)",
-                detail: "Lets TabType read the field you're typing in and insert accepted suggestions.",
-                buttonTitle: "Grant Accessibility",
-                action: onGrant)
-
-            permissionRow(
-                ok: screenOK,
-                title: "Screen Recording (recommended)",
-                detail: "Optional screenshot context reads the focused window on this Mac. Chat conversation reading uses Accessibility instead.",
-                buttonTitle: "Grant Screen Recording",
-                action: onGrantScreen)
-
-            Button("Get Started") { onDone() }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!trusted)
-                .padding(.top, 4)
-                .padding(.bottom, 8)
+            Divider()
+            HStack(spacing: 16) {
+                Text(trusted ? "Next, choose a model." : "Allow Accessibility in System Settings to continue.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Continue to Setup", action: onDone)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!trusted)
+            }
         }
-        .frame(width: 460)
-        .padding()
+        .font(InterfaceFont.body)
+        .padding(24)
+        .frame(width: 520)
+        .fixedSize(horizontal: false, vertical: true)
         .onReceive(poll) { _ in
             trusted = AccessibilityBridge.isTrusted()
             screenOK = ScreenContextProvider.shared.hasPermission()
         }
     }
+}
 
-    @ViewBuilder
-    private func permissionRow(ok: Bool, title: String, detail: String,
-                               buttonTitle: String, action: @escaping () -> Void) -> some View {
+struct PermissionRow: View {
+    let screen: Bool
+    let granted: Bool
+    let action: () -> Void
+
+    private var name: String { screen ? "Screen Recording" : "Accessibility" }
+
+    var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle")
-                .foregroundStyle(ok ? .green : .orange)
-                .font(.title3)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).fontWeight(.medium)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !ok {
-                    Button(buttonTitle, action: action).padding(.top, 2)
-                }
+            Image(systemName: screen ? "macwindow" : "accessibility")
+                .font(.title3).frame(width: 22).foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            SettingDescription(title: name + (screen ? " (optional)" : " (required)"),
+                detail: screen
+                    ? "Use local screenshots to match text or read document context. Chat context uses Accessibility."
+                    : "Read the active text field and insert accepted suggestions.")
+            Spacer(minLength: 0)
+            if granted {
+                Label("Allowed", systemImage: "checkmark.circle.fill")
+                    .font(InterfaceFont.secondary.weight(.medium)).foregroundStyle(.tint)
+                    .fixedSize()
+            } else {
+                Button("Allow…", action: action)
+                    .accessibilityLabel("Allow " + name)
+                    .frame(minWidth: 70)
             }
-            Spacer()
         }
-        .padding(.horizontal)
     }
 }

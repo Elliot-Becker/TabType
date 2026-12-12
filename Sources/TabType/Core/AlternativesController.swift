@@ -47,10 +47,7 @@ final class AlternativesController {
     }
 
     private func render(caretRect: CGRect?) {
-        let line = candidates.enumerated()
-            .map { "\($0.offset + 1) \($0.element)" }
-            .joined(separator: "    ")
-        panel.show(text: line, caretRect: caretRect)
+        panel.showAlternatives(candidates, caretRect: caretRect)
     }
 
     static let placeholder = "…"

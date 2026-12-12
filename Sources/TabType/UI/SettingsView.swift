@@ -3,151 +3,210 @@ import AppKit
 import Combine
 
 struct SettingsView: View {
-    enum Section: String, CaseIterable, Identifiable {
-        case setup = "Setup"
-        case general = "General"
-        case engine = "Model"
-        case context = "Context"
-        case personalization = "Personalization"
-        case textTools = "Text Tools"
-        case emoji = "Emoji"
-        case shortcuts = "Shortcuts"
-        case apps = "Apps"
-        case advanced = "Advanced"
-        case statistics = "Statistics"
-        case about = "About"
-
-        var keywords: String {
-            switch self {
-            case .setup: return "permissions accessibility recording start"
-            case .general: return "battery launch login completion length opacity appearance enable predictions"
-            case .engine: return "download gguf RAM memory local model"
-            case .context: return "privacy screenshots clipboard screen recording accessibility"
-            case .personalization: return "privacy history learning writing erase delete sync iCloud voice name instructions"
-            case .textTools: return "autocorrect spelling language macros alternatives synonyms delay"
-            case .emoji: return "skin tone gender shortcode"
-            case .shortcuts: return "keyboard hotkey accept tab escape"
-            case .apps: return "privacy websites domains exclusion overrides saved applications"
-            case .advanced: return "privacy diagnostics logs delete verbose"
-            case .statistics: return "usage accepted shown words saved latency"
-            case .about: return "version update license acknowledgments"
-            }
-        }
-        var summary: String {
-            switch self {
-            case .setup: return "Check permissions, choose a model, and start writing."
-            case .general: return "Choose when suggestions appear and how they behave."
-            case .engine: return "Manage the model that runs on your Mac."
-            case .context: return "Control screenshots, Accessibility conversation reads, and clipboard context."
-            case .personalization: return "Shape your voice and manage learned writing and sync."
-            case .textTools: return "Fine-tune corrections, alternatives, and inline macros."
-            case .emoji: return "Choose your preferred emoji and shortcuts."
-            case .shortcuts: return "Keep common actions a keystroke away."
-            case .apps: return "Set privacy and writing preferences for each app and website."
-            case .advanced: return "Manage diagnostics and optional performance controls."
-            case .statistics: return "See how suggestions help your writing."
-            case .about: return "Version, updates, and the open-source tools behind TabType."
-            }
-        }
-        var id: String { rawValue }
-        var icon: String {
-            switch self {
-            case .setup: return "checkmark.seal"
-            case .general: return "gearshape"
-            case .engine: return "cpu"
-            case .context: return "doc.text.magnifyingglass"
-            case .personalization: return "person.crop.circle"
-            case .textTools: return "character.cursor.ibeam"
-            case .emoji: return "face.smiling"
-            case .shortcuts: return "keyboard"
-            case .apps: return "app.badge"
-            case .advanced: return "slider.horizontal.3"
-            case .statistics: return "chart.bar"
-            case .about: return "info.circle"
-            }
-        }
-    }
-
-    @State private var selection: Section? = .setup
-    @State private var search = ""
-    @AppStorage("settings.lastPane") private var lastPane = Section.setup.rawValue
+    @AppStorage("settings.lastPane") private var lastPane = SettingsPane.dashboard.rawValue
+    @AppStorage("settings.lastPreference") private var lastPreference = SettingsPane.general.rawValue
+    @EnvironmentObject private var settings: AppSettings
     @ObservedObject private var navigator = SettingsNavigator.shared
+    @State private var expanded = false
+    @State private var search = ""
+    @FocusState private var finding: Bool
 
-    private let groups: [(String, [Section])] = [
-        ("Get started", [.setup, .general]),
-        ("Writing", [.engine, .personalization, .textTools, .emoji, .shortcuts]),
-        ("Privacy & context", [.context, .apps]),
-        ("TabType", [.advanced, .statistics, .about]),
-    ]
+    private var pane: SettingsPane { SettingsPane(rawValue: lastPane) ?? .dashboard }
+    private var results: [(String, [SettingsPane])] { SettingsPane.results(for: search) }
 
-    private func matches(_ section: Section) -> Bool {
-        search.isEmpty || (section.rawValue + " " + section.summary + " " + section.keywords).localizedCaseInsensitiveContains(search)
+    // A filter can temporarily remove the selected row. Keep the open detail and
+    // saved pane until the user actually chooses another destination.
+    private var selection: Binding<SettingsPane?> {
+        Binding(get: { pane }, set: { if let value = $0 { select(value) } })
     }
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                TextField("Find a setting", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Find a setting")
-                    .padding(12)
-                    .accessibilityIdentifier("settings.search")
-                List(selection: $selection) {
-                    ForEach(groups, id: \.0) { group in
-                        let visible = group.1.filter(matches)
-                        if !visible.isEmpty {
-                            SwiftUI.Section(group.0) {
-                                ForEach(visible) { section in
-                                    Label(section.rawValue, systemImage: section.icon)
-                                        .padding(.vertical, 3)
-                                        .tag(section)
-                                }
+                Button { open(.dashboard) } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "character.cursor.ibeam")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 9))
+                        Text("TabType").font(InterfaceFont.title)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Dashboard")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18).padding(.top, 15)
+                searchField
+                List(selection: selection) {
+                    rows(results.flatMap(\.1).filter(\.isOverview))
+                    if search.isEmpty {
+                        Button {
+                            expanded.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                PaneRow(pane: .general, selected: false, title: "Settings")
+                                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                    }
+                    if expanded || !search.isEmpty {
+                        ForEach(results.filter { $0.1.first?.isOverview == false }, id: \.0) { group in
+                            Section {
+                                rows(group.1)
+                            } header: {
+                                Text(group.0).font(InterfaceFont.secondary.weight(.semibold))
                             }
                         }
                     }
-                    if !Section.allCases.contains(where: matches) {
-                        Text("No matching settings").foregroundStyle(.secondary)
-                    }
                 }
                 .listStyle(.sidebar)
-                    .frame(minHeight: 0, maxHeight: .infinity)
+                .scrollContentBackground(.hidden)
+                .overlay {
+                    if results.isEmpty {
+                        VStack(spacing: 8) {
+                            Text("No matching settings").font(InterfaceFont.heading)
+                            Button("Clear Search") { search = ""; finding = true }
+                        }
+                    }
+                }
+                .frame(minHeight: 0, maxHeight: .infinity)
+                if !expanded && search.isEmpty { quickKeys }
+                Divider().padding(.horizontal, 16)
+                profile
             }
             .frame(width: 224)
-            .frame(minHeight: 0, maxHeight: .infinity)
+            .background(SettingsSidebarMaterial())
             Divider()
             VStack(alignment: .leading, spacing: 0) {
-                Text((selection ?? .setup).summary)
-                    .accessibilityIdentifier("settings.summary")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if pane != .dashboard {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(pane.rawValue).font(InterfaceFont.title)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(pane.summary)
+                            .accessibilityIdentifier("settings.summary")
+                            .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24).padding(.vertical, 14)
-                Divider()
+                    .padding(.horizontal, 22).padding(.vertical, 14)
+                    Divider()
+                }
                 detail.frame(minWidth: 530, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .font(InterfaceFont.body)
         .frame(minWidth: 780, minHeight: 540)
-        .onAppear {
-            if let pending = navigator.pendingSection {
-                selection = pending
-                navigator.pendingSection = nil
-            } else { selection = Section(rawValue: lastPane) ?? .setup }
-            navigator.title = (selection ?? .setup).rawValue
-        }
-        .onChange(of: navigator.pendingSection) { _, pending in
+        .onAppear { expanded = !pane.isOverview }
+        .onChange(of: navigator.pendingSection, initial: true) { _, pending in
             guard let pending else { return }
-            selection = pending
+            open(pending)
             navigator.pendingSection = nil
-        }
-        .onChange(of: selection) { _, newValue in
-            lastPane = (newValue ?? .setup).rawValue
-            navigator.title = lastPane
         }
     }
 
+    private func rows(_ panes: [SettingsPane]) -> some View {
+        ForEach(panes) { item in
+            PaneRow(pane: item, selected: item == pane).tag(item)
+        }
+    }
+
+    private var quickKeys: some View {
+        Button { open(.shortcuts) } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Text("Shortcuts").font(InterfaceFont.body.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                }
+                KeyHint(key: settings.acceptWordKey, action: "Accept word")
+                KeyHint(key: settings.acceptAllKey, action: "Accept all")
+                KeyHint(key: settings.dismissKey, action: "Dismiss")
+            }
+            .padding(13)
+            .modifier(SettingsGlass(radius: 15))
+        }
+        .buttonStyle(.plain)
+        .help("Edit Shortcuts")
+        .padding(14)
+    }
+
+    private var profile: some View {
+        let name = settings.authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initials = name.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first)
+        return Button { open(.personalization) } label: {
+            HStack(spacing: 10) {
+                Text(initials.isEmpty ? "T" : String(initials).uppercased())
+                    .font(InterfaceFont.secondary.weight(.semibold))
+                    .frame(width: 32, height: 32)
+                    .background(Color.accentColor.opacity(0.14), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name.isEmpty ? "Writing profile" : name).lineLimit(1)
+                    Text("Personalization").font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 18).padding(.vertical, 14)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Button { finding = true } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .accessibilityLabel("Focus settings search")
+            .help("Find a setting (⌘F)")
+            TextField("Find a setting", text: $search)
+                .font(InterfaceFont.body)
+                .textFieldStyle(.plain)
+                .focused($finding)
+                .accessibilityLabel("Find a setting")
+                .accessibilityIdentifier("settings.search")
+                .onSubmit {
+                    if let destination = SettingsPane.destination(for: search) { open(destination) }
+                }
+                .onExitCommand {
+                    if search.isEmpty { finding = false } else { search = "" }
+                }
+            if !search.isEmpty {
+                Button { search = ""; finding = true } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .modifier(SettingsGlass(radius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12)
+            .strokeBorder(finding ? Color.accentColor : .clear, lineWidth: 2))
+        .padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 6)
+    }
+
+    private func open(_ destination: SettingsPane) {
+        search = ""
+        finding = false
+        select(destination)
+    }
+
+    private func select(_ destination: SettingsPane) {
+        expanded = !destination.isOverview
+        if destination != .dashboard { lastPreference = destination.rawValue }
+        lastPane = destination.rawValue
+    }
+
     @ViewBuilder private var detail: some View {
-        switch selection ?? .setup {
+        switch pane {
+        case .dashboard: DashboardView()
         case .setup: SetupPane()
         case .general: GeneralSettingsView()
         case .engine: ModelSettingsView()
@@ -161,24 +220,6 @@ struct SettingsView: View {
         case .statistics: StatisticsPane()
         case .about: AboutPane()
         }
-    }
-}
-
-// MARK: - Live ghost-text preview
-
-private struct GhostPreview: View {
-    let opacity: Double
-    var body: some View {
-        HStack(spacing: 0) {
-            Text("I'll send the report ")
-            Text("by end of day.")
-                .foregroundStyle(.secondary.opacity(opacity))
-        }
-        .font(.system(size: 15))
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
     }
 }
 
@@ -196,57 +237,68 @@ struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Enable suggestions", isOn: $settings.isEnabled)
+                Toggle("Show suggestions", isOn: $settings.isEnabled)
                 if cotypistRunning && settings.isEnabled {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Cotypist is also running", systemImage: "exclamationmark.triangle")
                             .fontWeight(.medium)
-                        Text("Two autocomplete apps can draw overlapping suggestions. Quit one, or pause TabType here.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text("Quit Cotypist or pause TabType to avoid overlapping suggestions.")
+                            .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                         Button("Pause TabType") { settings.isEnabled = false }
                     }
                     .padding(.vertical, 4)
                 }
-                Toggle("Launch TabType at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, on in LaunchAtLogin.set(on) }
-                Toggle("Show menu bar icon", isOn: $settings.showMenuBarIcon)
-                Toggle("Show floating accessory button", isOn: $settings.showAccessoryButton)
-                Toggle("Disable macOS predictive text", isOn: $settings.disableMacOSPredictiveText)
-                if settings.disableMacOSPredictiveText {
-                    Text("Requests that macOS inline predictions stay off. Some apps need to be reopened. Quit other autocomplete apps, such as Cotypist, to avoid overlapping suggestions.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            Section("Accepting") {
-                Picker("Completion length", selection: $settings.completionLength) {
+                SuggestionPreview().padding(.vertical, 4)
+                Picker("Suggestion length", selection: $settings.completionLength) {
                     Text("Short (1–2 words)").tag("short")
                     Text("Medium (2–4 words)").tag("medium")
                     Text("Long (4–7 words)").tag("long")
                     Text("Very long (7–10 words)").tag("verylong")
                 }
-            }
-
-            Section("On battery power") {
-                Toggle("Only show suggestions on demand", isOn: $settings.batteryOnDemandOnly)
-                Toggle("Generate slightly shorter suggestions", isOn: $settings.batteryShorterCompletions)
-                Toggle("Use a smaller model", isOn: $settings.batterySmallerModel)
-                    .onChange(of: settings.batterySmallerModel) { _, on in
-                        LlamaModelManager.shared.applyPower(onBattery: PowerMonitor.shared.onBattery, useSmallerModel: on)
-                    }
-                Text("Saves battery. \"On demand\" shows suggestions only when you press the force-activate shortcut; the smaller model is the next smaller one you've downloaded (Settings ▸ Model).")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            Section("Appearance") {
-                GhostPreview(opacity: settings.ghostOpacity)
-                    .listRowInsets(EdgeInsets())
-                    .padding(.vertical, 4)
-                HStack {
+                HStack(spacing: 12) {
                     Text("Ghost text opacity")
                     Slider(value: $settings.ghostOpacity, in: 0.2...1.0)
                         .accessibilityLabel("Ghost text opacity")
-                        .accessibilityValue("\(Int(settings.ghostOpacity * 100)) percent")
+                        .accessibilityValue(settings.ghostOpacity.formatted(.percent.precision(.fractionLength(0))))
+                    Text(settings.ghostOpacity, format: .percent.precision(.fractionLength(0)))
+                        .foregroundStyle(.secondary).monospacedDigit().frame(width: 42, alignment: .trailing)
+                        .accessibilityHidden(true)
+                }
+            } header: {
+                HStack {
+                    Text("Suggestions").font(InterfaceFont.heading)
+                    Spacer()
+                    PaneLink(title: "Edit Shortcuts", destination: .shortcuts)
+                }
+            }
+
+            SettingsSection("Startup and access") {
+                Toggle("Launch TabType at login", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, on in LaunchAtLogin.set(on) }
+                Toggle("Show menu bar icon", isOn: $settings.showMenuBarIcon)
+                Toggle("Show floating Settings button", isOn: $settings.showAccessoryButton)
+                if !settings.showMenuBarIcon && !settings.showAccessoryButton {
+                    Text("Reopen TabType from Applications to return to Settings.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                }
+                Toggle(isOn: $settings.disableMacOSPredictiveText) {
+                    SettingDescription(title: "Disable macOS predictive text",
+                        detail: "Helps prevent duplicate suggestions. You may need to reopen apps.")
+                }
+            }
+
+            SettingsSection("On battery power") {
+                Toggle(isOn: $settings.batteryOnDemandOnly) {
+                    SettingDescription(title: "Suggest only on demand",
+                        detail: "Press \(settings.forceActivateKey.hint) to request a suggestion.")
+                }
+                Toggle("Generate shorter suggestions", isOn: $settings.batteryShorterCompletions)
+                Toggle(isOn: $settings.batterySmallerModel) {
+                    SettingDescription(title: "Use a smaller model",
+                        detail: "Use the next smaller compatible model on this Mac.")
+                }
+                .onChange(of: settings.batterySmallerModel) { _, on in
+                    LlamaModelManager.shared.applyPower(onBattery: PowerMonitor.shared.onBattery, useSmallerModel: on)
                 }
             }
         }
@@ -254,22 +306,6 @@ struct GeneralSettingsView: View {
         .onAppear(perform: refreshAutocompleteConflict)
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in refreshAutocompleteConflict() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in refreshAutocompleteConflict() }
-    }
-}
-
-// MARK: - Model
-
-struct ModelSettingsView: View {
-    var body: some View {
-        Form {
-            Section {
-                Label("Suggestions are generated on this Mac. Optional encrypted iCloud sync shares settings and learned writing; it does not run the model in the cloud.",
-                      systemImage: "cpu")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            LlamaModelSections()
-        }
-        .formStyle(.grouped)
     }
 }
 
@@ -282,7 +318,6 @@ struct AppsSettingsView: View {
     @State private var apps: [RunningApp] = []
     @State private var search = ""
     @State private var selected: String?
-    @State private var showingDomains = false
 
     struct RunningApp: Identifiable {
         let id: String       // bundle id
@@ -291,65 +326,79 @@ struct AppsSettingsView: View {
     }
 
     private var filteredApps: [RunningApp] {
-        search.isEmpty ? apps : apps.filter { $0.name.localizedCaseInsensitiveContains(search) }
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty ? apps : apps.filter {
+            $0.name.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
+        }
     }
 
     var body: some View {
         HSplitView {
             VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search", text: $search).textFieldStyle(.plain)
-                }
-                .padding(8)
+                TextField("Search apps", text: $search)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Search apps by name or bundle ID")
+                    .onSubmit { selected = filteredApps.first?.id }
+                    .padding(10)
                 Divider()
                 List(selection: $selected) {
-                    Section("Running apps & saved settings") {
-                        ForEach(filteredApps) { app in
-                            HStack(spacing: 8) {
-                                if let icon = app.icon {
-                                    Image(nsImage: icon).resizable().frame(width: 18, height: 18)
-                                }
-                                Text(app.name)
-                                Spacer()
-                                if !(settings.appOverrides[app.id]?.isDefault ?? true) {
-                                    Image(systemName: "slider.horizontal.3")
-                                        .font(.caption2).foregroundStyle(Color.accentColor)
-                                }
-                                ProfileBadge(profile: AppPolicyStore.policy(forBundleId: app.id).profile)
-                            }
-                            .tag(app.id)
-                        }
-                    }
+                    Label("Websites", systemImage: "globe")
+                        .tag("__domains__")
                     Section {
-                        Label("Websites", systemImage: "globe")
-                            .tag("__domains__")
+                        if filteredApps.isEmpty {
+                            Text("No matching apps").foregroundStyle(.secondary)
+                        }
+                        ForEach(filteredApps) { app in
+                            appRow(app).tag(app.id)
+                        }
+                    } header: {
+                        Text("Running and saved").font(InterfaceFont.secondary.weight(.semibold))
                     }
                 }
                 .listStyle(.sidebar)
             }
-            // Narrow, capped list column so the detail pane always has room — the
-            // whole Apps pane must fit at the base window width WITHOUT relying on
-            // the window growing (sidebar ~200 + list ~220 + detail ≥300 ≤ 760).
-            .frame(minWidth: 200, idealWidth: 220, maxWidth: 280, maxHeight: .infinity)
+            .frame(minWidth: 175, idealWidth: 202, maxWidth: 280, maxHeight: .infinity)
 
             Group {
                 if selected == "__domains__" {
                     DomainsPane()
                 } else if let id = selected, let app = apps.first(where: { $0.id == id }) {
-                    AppOverrideDetail(app: app, override: overrideBinding(for: id))
+                    AppOverrideDetail(app: app, override: overrideBinding(for: id)).id(id)
                 } else {
-                    ContentUnavailableView("Select an app",
-                        systemImage: "app.badge",
-                        description: Text("Choose an app to customize TabType for it."))
+                    ContentUnavailableView("Select an app", systemImage: "app.badge",
+                        description: Text("Choose a running or saved app, or select Websites for domain rules."))
                 }
             }
-            .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear(perform: reload)
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in reload() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in reload() }
         .onChange(of: Set(settings.appOverrides.keys)) { _, _ in reload() }
+    }
+
+    private func appRow(_ app: RunningApp) -> some View {
+        let profile = AppPolicyStore.policy(forBundleId: app.id).profile
+        let saved = !(settings.appOverrides[app.id]?.isDefault ?? true)
+        return HStack(spacing: 8) {
+            if let icon = app.icon {
+                Image(nsImage: icon).resizable().frame(width: 22, height: 22)
+            } else {
+                Image(systemName: "app").frame(width: 22)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(app.name).font(InterfaceFont.body).lineLimit(1)
+                Text(profile.rawValue).font(InterfaceFont.secondary).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            if saved {
+                Image(systemName: "slider.horizontal.3")
+                    .font(InterfaceFont.secondary)
+                    .accessibilityLabel("Saved settings")
+            }
+        }
+        .padding(.vertical, 2)
+        .help(app.name + (saved ? " · Saved settings" : ""))
     }
 
     private func overrideBinding(for id: String) -> Binding<AppOverride> {
@@ -380,32 +429,6 @@ struct AppsSettingsView: View {
     }
 }
 
-/// Small colored tag showing the app's effective context profile — makes the
-/// per-app behavior visible at a glance instead of buried in code.
-private struct ProfileBadge: View {
-    let profile: AppPolicy.Profile
-
-    private var color: Color {
-        switch profile {
-        case .chat: return .blue
-        case .document: return .purple
-        case .codeEditor: return .orange
-        case .disabled: return .gray
-        case .standard: return .secondary.opacity(0.6)
-        }
-    }
-
-    var body: some View {
-        if profile != .standard {
-            Text(profile.rawValue)
-                .font(.caption2).fontWeight(.medium)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(color.opacity(0.18), in: Capsule())
-                .foregroundStyle(color)
-        }
-    }
-}
-
 /// Tri-state: nil = "Default", true = "On", false = "Off".
 private struct TriStatePicker: View {
     let title: String
@@ -429,6 +452,7 @@ private struct TriStatePicker: View {
 private struct AppOverrideDetail: View {
     let app: AppsSettingsView.RunningApp
     @Binding var override: AppOverride
+    @State private var confirmingReset = false
 
     /// The RESOLVED policy (built-ins + this override) — the card below always
     /// tells the truth, including the effect of edits made right here.
@@ -448,61 +472,65 @@ private struct AppOverrideDetail: View {
                         Image(nsImage: icon).resizable().frame(width: 32, height: 32)
                     }
                     VStack(alignment: .leading) {
-                        Text(app.name).font(.title3).bold()
-                        Text(app.id).font(.caption).foregroundStyle(.secondary)
+                        Text(app.name).font(InterfaceFont.heading)
+                        Text(app.id).font(InterfaceFont.secondary).foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    ProfileBadge(profile: resolved.profile)
+                    Spacer(minLength: 0)
+                    Text(resolved.profile.rawValue)
+                        .font(InterfaceFont.key).foregroundStyle(.secondary)
+                        .fixedSize()
                 }
+                TriStatePicker(title: "Show suggestions", value: $override.enabled)
             }
-            Section("How TabType works here") {
+            SettingsSection("Current behavior") {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(resolved.summaryLines, id: \.self) { line in
                         HStack(alignment: .top, spacing: 6) {
                             Text("•").foregroundStyle(.secondary)
-                            Text(line).font(.callout)
+                            Text(line).font(InterfaceFont.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
                 .padding(.vertical, 2)
             }
-            Section("Context") {
-                TriStatePicker(title: "Read conversation (accessibility)",
+            SettingsSection("Context") {
+                TriStatePicker(title: "Read conversation",
                                value: $override.readConversation)
-                Text("Reads the visible conversation via the accessibility tree and keeps context always on — the treatment chat apps get. Turn on for any messaging-like app TabType doesn't recognize.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Read visible messages through Accessibility, even when screenshots are off.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 Picker("Context size", selection: Binding(
                     get: { override.contextSize ?? "default" },
                     set: { override.contextSize = $0 == "default" ? nil : $0 }
                 )) {
-                    Text("Default (\(AppPolicyStore.builtinContextCap(forBundleId: app.id).formatted()) characters)")
+                    Text("Default (\(AppPolicyStore.builtinContextCap(forBundleId: app.id).formatted()))")
                         .tag("default")
-                    Text("Small (\(300.formatted()) characters)").tag("small")
-                    Text("Large (\(AppPolicyStore.chatContextCap.formatted()) characters)").tag("large")
+                    Text("Small (300)").tag("small")
+                    Text("Large (\(AppPolicyStore.chatContextCap.formatted()))").tag("large")
                 }
-                Text("How much surrounding text (conversation/screen) is given to the model in this app.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Maximum characters from the conversation or screen.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
-            Section("Completions") {
-                TriStatePicker(title: "Enable completions", value: $override.enabled)
-                TriStatePicker(title: "Mid-line completions", value: $override.midLineEnabled)
-                Text("Mid-line: show completions even when there's text after the cursor on the same line.")
-                    .font(.caption).foregroundStyle(.secondary)
+            SettingsSection("Suggestions") {
+                TriStatePicker(title: "Mid-line suggestions", value: $override.midLineEnabled)
+                Text("Suggest text even when more text follows the cursor.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 TriStatePicker(title: "Autocorrect", value: $override.autocorrectEnabled)
-                TriStatePicker(title: "Learn from my writing here", value: $override.learnFromWriting)
-                TriStatePicker(title: "Disable Tab key", value: $override.disableTabKey,
+                TriStatePicker(title: "Learn from my writing", value: $override.learnFromWriting)
+                TriStatePicker(title: "Tab key", value: $override.disableTabKey,
                               onLabel: "Disabled", offLabel: "Enabled")
-                Text("Turn this on for apps where Tab has important native functionality (e.g. indenting, switching fields).")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Choose Disabled to reserve Tab for indenting or moving between fields.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
-            Section("Appearance") {
+            SettingsSection("Appearance") {
                 LabeledContent("Ghost text size") {
                     HStack {
                         Slider(value: Binding(
                             get: { override.ghostFontScale ?? 1 },
                             set: { override.ghostFontScale = abs($0 - 1) < 0.005 ? nil : $0 }
                         ), in: 0.8...1.2, step: 0.01)
+                        .accessibilityLabel("Ghost text size")
+                        .accessibilityValue((override.ghostFontScale ?? 1).formatted(.percent))
                         Text("\(Int(((override.ghostFontScale ?? 1) * 100).rounded()))%")
                             .monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
@@ -515,159 +543,160 @@ private struct AppOverrideDetail: View {
                         Text(String(format: "%+.1f pt", override.ghostVerticalOffset ?? 0)).monospacedDigit()
                     }
                 }
-                Text("Fine-tune the suggestion text if it doesn't line up with this app's text. TabType normally measures the app's font automatically.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Adjust only if suggestions don’t line up with the app’s text.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
-            Section("Troubleshooting") {
-                Toggle("Preview suggestions in a mirror", isOn: Binding(
+            SettingsSection("Troubleshooting") {
+                Toggle("Use a text mirror", isOn: Binding(
                     get: { override.textMirror ?? false },
                     set: { override.textMirror = $0 ? true : nil }))
-                Text("If suggestions can't be shown in line with the cursor in this app, TabType previews them in a small floating mirror of the line you're typing.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Toggle("Suggest in small fields too", isOn: Binding(
+                Text("Show the current line and suggestion in a floating preview.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                Toggle("Suggest in small fields", isOn: Binding(
                     get: { override.ignoreSizeThresholds ?? false },
                     set: { override.ignoreSizeThresholds = $0 ? true : nil }))
-                Text("Normally TabType skips small fields like search boxes.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Toggle("Improve compatibility with this app", isOn: $override.improveCompatibility)
-                Text("If completions don't appear reliably in this app, try turning this on — it switches to clipboard-paste insertion.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Toggle("Use grey suggestion color", isOn: Binding(
+                Text("Includes search boxes and other short fields.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                Toggle("Use compatibility mode", isOn: $override.improveCompatibility)
+                Text("Paste via the clipboard if suggestions aren’t inserted reliably.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                Toggle("Use gray suggestion text", isOn: Binding(
                     get: { override.greySuggestion ?? false },
                     set: { override.greySuggestion = $0 ? true : nil }))
             }
-            Section("Insertion workarounds") {
-                Picker("Insert accepted text by", selection: Binding(
-                    get: { override.insertionChunkSize ?? Int.min },
-                    set: { override.insertionChunkSize = $0 == Int.min ? nil : $0 })) {
-                    Text("Default").tag(Int.min)
-                    Text("Typing it").tag(16)
-                    Text("Typing character by character").tag(1)
-                    Text("Typing in chunks of 4").tag(4)
-                    Text("Pasting it").tag(0)
-                    Text("Typing the first word, pasting the rest").tag(-1)
+            Section {
+                DisclosureGroup("Insertion workarounds") {
+                    Text("Insert accepted text by")
+                    Picker("Insert accepted text by", selection: Binding(
+                        get: { override.insertionChunkSize ?? Int.min },
+                        set: { override.insertionChunkSize = $0 == Int.min ? nil : $0 })) {
+                        Text("Default").tag(Int.min)
+                        Text("Type").tag(16)
+                        Text("Type one character at a time").tag(1)
+                        Text("Type four characters at a time").tag(4)
+                        Text("Paste").tag(0)
+                        Text("Type first word, then paste").tag(-1)
+                    }
+                    .labelsHidden()
+                    Toggle("Use non-breaking spaces", isOn: optionalFlag(\.nonBreakingSpaces))
+                    Toggle("Send spaces as Space key presses", isOn: optionalFlag(\.spaceKeyEvents))
+                    Toggle("Paste and Match Style", isOn: optionalFlag(\.pasteMatchStyle))
+                    Toggle("Press Backspace after pasting", isOn: optionalFlag(\.backspaceAfterPaste))
+                    Toggle("Use straight quotes", isOn: optionalFlag(\.straightQuotes))
+                    Text("Adjust these only if the app changes spacing, formatting or punctuation when inserting text.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 }
-                Toggle("Use non-breaking spaces", isOn: optionalFlag(\.nonBreakingSpaces))
-                Toggle("Send spaces as Space key presses", isOn: optionalFlag(\.spaceKeyEvents))
-                Toggle("Paste and Match Style", isOn: optionalFlag(\.pasteMatchStyle))
-                Toggle("Press Backspace after pasting", isOn: optionalFlag(\.backspaceAfterPaste))
-                Toggle("Use straight quotes", isOn: optionalFlag(\.straightQuotes))
-                Text("Only for apps that mangle inserted text: dropped or doubled spaces, lost formatting, an extra character after pasting, or curly quotes where they don't belong.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Custom instructions") {
+            SettingsSection("Custom instructions") {
                 TextField("e.g. Use technical, concise language.", text: $override.customInstructions, axis: .vertical)
                     .lineLimit(2...5)
-                Text("Additional instructions for the model when completing text in this app.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("These instructions apply only to this app.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             if !override.isDefault {
                 Section {
-                    Button("Reset to Default", role: .destructive) { override = AppOverride() }
+                    Button("Reset to Default…", role: .destructive) { confirmingReset = true }
+                        .confirmationDialog("Reset settings for " + app.name + "?", isPresented: $confirmingReset) {
+                            Button("Reset App Settings", role: .destructive) { override = AppOverride() }
+                        }
                 }
             }
         }
         .formStyle(.grouped)
-        .id(app.id)
     }
 }
 
-/// Per-domain (browser website) disable list.
+/// Website exclusions and instructions use the same validation as live URLs.
 private struct DomainsPane: View {
-    @EnvironmentObject var settings: AppSettings
+    @EnvironmentObject private var settings: AppSettings
     @State private var newDomain = ""
     @State private var domainError: String?
+    @State private var newInstructionDomain = ""
+    @State private var newInstructionText = ""
+    @State private var instructionError: String?
 
     var body: some View {
         Form {
-            Section {
-                Text("Suggestions are disabled on these domains (and subdomains) in browsers.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Section("Built-in chat websites") {
-                Text("On these sites, TabType reads the visible conversation via the accessibility tree (like a chat app) so suggestions follow the discussion. Add a rule below to disable a site instead.")
-                    .font(.caption).foregroundStyle(.secondary)
-                ForEach(Array(AppPolicyStore.chatDomains).sorted(), id: \.self) { domain in
-                    HStack {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .foregroundStyle(.blue)
-                        Text(domain)
-                        Spacer()
-                        Text("Chat").font(.caption2).fontWeight(.medium)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.blue.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.blue)
-                    }
-                }
-            }
-            Section("Disabled websites") {
+            SettingsSection("Disabled websites") {
+                Text("Block suggestions on a domain and all its subdomains.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 HStack {
-                    TextField("e.g. mail.google.com", text: $newDomain)
+                    TextField("example.com", text: $newDomain)
                         .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Website to disable")
                         .onSubmit(addDomain)
-                    Button("Add", action: addDomain)
-                        .disabled(newDomain.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .onChange(of: newDomain) { _, _ in domainError = nil }
+                    Button("Disable", action: addDomain)
+                        .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if let domainError {
                     Label(domainError, systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.red).font(.caption)
+                        .foregroundStyle(.red).font(InterfaceFont.secondary)
                 }
                 if settings.disabledDomains.contains(where: { WebsiteRule.host(from: $0) == nil }) {
-                    Label("An invalid saved exclusion has paused browser context. Remove it below and add a valid website address.", systemImage: "exclamationmark.shield")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Label("An invalid exclusion paused browser context. Remove it and add a valid address.",
+                          systemImage: "exclamationmark.shield")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 }
                 ForEach(Array(settings.disabledDomains).sorted(), id: \.self) { domain in
                     HStack {
                         Image(systemName: "globe").foregroundStyle(.secondary)
                         Text(domain)
                         Spacer()
-                        Button {
-                            settings.disabledDomains.remove(domain)
-                        } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.secondary) }
+                        Button { settings.disabledDomains.remove(domain) } label: {
+                            Image(systemName: "minus.circle")
+                        }
                         .buttonStyle(.borderless)
                         .accessibilityLabel("Remove exclusion for " + domain)
+                        .help("Show suggestions on " + domain)
                     }
                 }
             }
-            Section("Website instructions") {
-                Text("Tune suggestions per website — e.g. a different language or tone on a specific site. Applied on top of app settings.")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    TextField("Domain (e.g. linkedin.com)", text: $newInstructionDomain)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 190)
-                    TextField("Instructions (e.g. Formal tone, no emoji)", text: $newInstructionText)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Add", action: addDomainInstructions)
-                        .disabled(newInstructionDomain.trimmingCharacters(in: .whitespaces).isEmpty
-                                  || newInstructionText.trimmingCharacters(in: .whitespaces).isEmpty)
+            SettingsSection("Website instructions") {
+                Text("Set a tone or language for this website.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Website", text: $newInstructionDomain)
+                        .accessibilityLabel("Website for instructions")
+                        .onChange(of: newInstructionDomain) { _, _ in instructionError = nil }
+                    TextField("Use a formal tone", text: $newInstructionText, axis: .vertical)
+                        .lineLimit(2...5)
+                        .accessibilityLabel("Website instructions")
+                    if let instructionError {
+                        Label(instructionError, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.red).font(InterfaceFont.secondary)
+                    }
+                    Button("Save Instructions", action: addDomainInstructions)
+                        .disabled(newInstructionDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || newInstructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                if let domainError {
-                    Label(domainError, systemImage: "exclamationmark.circle").foregroundStyle(.red).font(.caption)
-                }
+                .textFieldStyle(.roundedBorder)
                 ForEach(domainInstructionKeys, id: \.self) { key in
                     let host = String(key.dropFirst("domain:".count))
                     HStack(alignment: .top) {
-                        Image(systemName: "text.bubble").foregroundStyle(.secondary)
-                        VStack(alignment: .leading) {
-                            Text(host).fontWeight(.medium)
-                            Text(settings.appOverrides[key]?.customInstructions ?? "")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                        SettingDescription(title: host, detail: settings.appOverrides[key]?.customInstructions ?? "")
                         Spacer()
-                        Button {
-                            settings.appOverrides.removeValue(forKey: key)
-                        } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.secondary) }
+                        Button { settings.appOverrides.removeValue(forKey: key) } label: {
+                            Image(systemName: "minus.circle")
+                        }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove instructions for " + host)
+                        .help("Remove instructions")
+                    }
+                }
+            }
+            SettingsSection("Built-in chat websites") {
+                Text("TabType reads visible conversations on these sites using Accessibility. Disable a site above to exclude it.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                DisclosureGroup("Chat websites (\(AppPolicyStore.chatDomains.count))") {
+                    ForEach(AppPolicyStore.chatDomains.sorted(), id: \.self) { domain in
+                        Label(domain, systemImage: "bubble.left.and.bubble.right")
                     }
                 }
             }
         }
         .formStyle(.grouped)
     }
-
-    @State private var newInstructionDomain = ""
-    @State private var newInstructionText = ""
 
     private var domainInstructionKeys: [String] {
         settings.appOverrides.keys.filter { $0.hasPrefix("domain:") }.sorted()
@@ -675,22 +704,22 @@ private struct DomainsPane: View {
 
     private func addDomainInstructions() {
         guard let d = WebsiteRule.host(from: newInstructionDomain) else {
-            domainError = "Enter a website host or an http(s) URL. Subdomains are included."
+            instructionError = "Enter a domain or an HTTP or HTTPS address. Subdomains are included."
             return
         }
-        let text = newInstructionText.trimmingCharacters(in: .whitespaces)
+        let text = newInstructionText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !d.isEmpty, !text.isEmpty else { return }
         var override = settings.appOverrides[AppPolicyStore.domainKey(d)] ?? AppOverride()
         override.customInstructions = text
         settings.appOverrides[AppPolicyStore.domainKey(d)] = override
         newInstructionDomain = ""
         newInstructionText = ""
-        domainError = nil
+        instructionError = nil
     }
 
     private func addDomain() {
         guard let d = WebsiteRule.host(from: newDomain) else {
-            domainError = "Enter a website host or an http(s) URL. Subdomains are included."
+            domainError = "Enter a domain or an HTTP or HTTPS address. Subdomains are included."
             return
         }
         settings.disabledDomains.insert(d)
@@ -704,37 +733,41 @@ private struct DomainsPane: View {
 struct AdvancedSettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @State private var deletionStatus: String?
+    @State private var confirmDelete = false
 
     var body: some View {
         Form {
-            Section("Diagnostics") {
-                Toggle("Verbose logging", isOn: $settings.verboseLog)
-                Text("Verbose logs can include typed text and context. Keep this off unless you need diagnostics, and review logs before sharing them.")
-                    .font(.caption).foregroundStyle(.secondary)
+            SettingsSection("Diagnostics") {
+                Toggle(isOn: $settings.verboseLog) {
+                    SettingDescription(title: "Verbose logging",
+                        detail: "Logs may contain typed text and context. Enable only for troubleshooting. Review logs before sharing.")
+                }
                 HStack {
-                    Button("Open Log in Console") {
-                        NSWorkspace.shared.open(Log.fileURL)
-                    }
-                    Button("Delete Logs") {
-                        Task {
-                            do {
-                                try await Log.shared.clear()
-                                deletionStatus = "Deleted text logs and legacy screenshot diagnostics."
-                            } catch { deletionStatus = "Could not delete all diagnostics: \(error.localizedDescription)" }
+                    Button("Open Log in Console") { NSWorkspace.shared.open(Log.fileURL) }
+                    Spacer()
+                    Button("Delete Logs…", role: .destructive) { confirmDelete = true }
+                        .confirmationDialog("Delete logs and legacy screenshot diagnostics?",
+                                            isPresented: $confirmDelete) {
+                            Button("Delete Logs", role: .destructive) {
+                                Task {
+                                    do {
+                                        try await Log.shared.clear()
+                                        deletionStatus = "Deleted logs and legacy screenshot diagnostics."
+                                    } catch {
+                                        deletionStatus = "Could not delete all diagnostics. \(error.localizedDescription)"
+                                    }
+                                }
+                            }
                         }
-                    }
                 }
-                if let deletionStatus { Text(deletionStatus).font(.caption).foregroundStyle(.secondary) }
-            }
-            Section {
-                Label("Suggestions run locally. Optional iCloud sync shares encrypted settings and learned writing.",
-                      systemImage: "lock.shield")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Section {
-                Button("Turn Off Verbose Logging") {
-                    settings.verboseLog = false
+                if let deletionStatus {
+                    Text(deletionStatus).font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 }
+            }
+            SettingsSection("Stored data") {
+                SettingDescription(title: "Saved writing",
+                    detail: "Deleting logs keeps your saved writing and iCloud sync settings.")
+                PaneLink(title: "Review Saved Writing and Sync", destination: .personalization)
             }
         }
         .formStyle(.grouped)

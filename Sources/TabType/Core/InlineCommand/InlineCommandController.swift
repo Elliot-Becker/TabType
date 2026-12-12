@@ -187,15 +187,17 @@ final class InlineCommandController {
                 gender: settings.emojiGender, includeNeutral: settings.emojiIncludeNeutral).prefix(6))
             selectedIndex = 0
             if query.isEmpty {
-                preview.show(text: "type an emoji name…", caretRect: caret)
+                preview.show(text: "Type an emoji name…", caretRect: caret)
             } else if candidates.isEmpty {
-                preview.show(text: "no match", caretRect: caret)
+                preview.show(text: "No matching emoji", caretRect: caret)
             } else {
                 preview.showEmojiCandidates(candidates, selectedIndex: selectedIndex, caretRect: caret)
             }
         case .macro:
             if let r = macroEngine.evaluate(query) {
-                preview.show(text: "= \(r)   ⇥", caretRect: caret)
+                let policy = AppPolicyStore.policy(forBundleId: origin?.bundleId)
+                preview.show(text: "= \(r)", caretRect: caret,
+                             shortcut: settings.acceptHint(tabDisabled: policy.disableTabKey))
             } else {
                 preview.show(text: "/\(query)", caretRect: caret)
             }

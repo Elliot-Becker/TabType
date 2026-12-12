@@ -4,7 +4,7 @@ extension Notification.Name {
     static let tabTypeOpenSettings = Notification.Name("tabTypeOpenSettings")
 }
 
-/// A small floating button shown near the focused window that opens the TabType menu,
+/// A small floating button shown near the focused window that opens TabType Settings,
 /// for quick access when the menu-bar icon is hidden (like Cotypist's accessory button).
 @MainActor
 final class AccessoryButton {
@@ -26,8 +26,9 @@ final class AccessoryButton {
 
         button.frame = CGRect(x: 0, y: 0, width: 28, height: 28)
         button.bezelStyle = .circular
-        button.image = NSImage(systemSymbolName: "text.cursor", accessibilityDescription: "TabType")
+        button.image = NSImage(systemSymbolName: "character.cursor.ibeam", accessibilityDescription: "Open TabType Settings")
         button.image?.isTemplate = true
+        button.toolTip = "Open TabType Settings"
         button.target = self
         button.action = #selector(clicked)
         panel.contentView = button

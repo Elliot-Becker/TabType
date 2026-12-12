@@ -1,12 +1,13 @@
+import Combine
 import Foundation
 
 /// Local, on-device usage counters — words completed and suggestion acceptance rate,
 /// plus a suggestion-lifecycle funnel (requested → generated → filtered → shown →
 /// accepted) so quality regressions can be traced to the stage that eats suggestions.
-/// Never leaves the Mac; purely for the user's own Statistics pane.
+/// Used by Dashboard and Statistics on this Mac.
 @MainActor
 final class Statistics: ObservableObject {
-    static let shared = Statistics()
+    static let shared = Statistics(defaults: .standard)
 
     /// One countable event in a suggestion's life. Everything between `requested`
     /// and `shown` is a place a suggestion can die; the funnel makes the losses
@@ -23,14 +24,14 @@ final class Statistics: ObservableObject {
 
         var label: String {
             switch self {
-            case .requested: return "Generations requested"
-            case .gatedTypo: return "Skipped (typo before caret)"
-            case .belowConfidence: return "Held back (low confidence)"
-            case .rejectedSuffixOverlap: return "Rejected (after-cursor duplicate)"
-            case .rejectedRepeatAccepted: return "Rejected (repeat of accepted)"
-            case .discardedStale: return "Discarded (input changed)"
-            case .heldForRemainder: return "Prediction held (Tabbing through)"
-            case .occupiedFallback: return "Inline blocked → shown as pill"
+            case .requested: return "Suggestions requested"
+            case .gatedTypo: return "Skipped after a possible typo"
+            case .belowConfidence: return "Hidden due to low confidence"
+            case .rejectedSuffixOverlap: return "Matched text after the cursor"
+            case .rejectedRepeatAccepted: return "Repeated an accepted suggestion"
+            case .discardedStale: return "Arrived after the text changed"
+            case .heldForRemainder: return "Held while accepting one word at a time"
+            case .occupiedFallback: return "Shown in a floating preview"
             }
         }
     }
@@ -38,6 +39,7 @@ final class Statistics: ObservableObject {
     @Published private(set) var suggestionsShown: Int
     @Published private(set) var suggestionsAccepted: Int
     @Published private(set) var wordsCompleted: Int
+    @Published private(set) var activity: WritingActivity
     @Published private(set) var funnel: [FunnelEvent: Int]
     /// Accepts of a single word vs. several words at once.
     @Published private(set) var singleWordAccepts: Int
@@ -45,7 +47,7 @@ final class Statistics: ObservableObject {
     /// Time from request to suggestion for the most recent shown suggestions.
     @Published private(set) var latencySamples: [Int]
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private enum Keys {
         static let shown = "stat_suggestionsShown"
         static let accepted = "stat_suggestionsAccepted"
@@ -56,10 +58,12 @@ final class Statistics: ObservableObject {
         static let latency = "stat_latencySamples"
     }
 
-    private init() {
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
         suggestionsShown = defaults.integer(forKey: Keys.shown)
         suggestionsAccepted = defaults.integer(forKey: Keys.accepted)
         wordsCompleted = defaults.integer(forKey: Keys.words)
+        activity = WritingActivity(defaults: defaults)
         var f: [FunnelEvent: Int] = [:]
         for e in FunnelEvent.allCases {
             f[e] = defaults.integer(forKey: Keys.funnel(e))
@@ -96,12 +100,14 @@ final class Statistics: ObservableObject {
 
     func recordShown() {
         suggestionsShown += 1
+        activity.record(.shown, defaults: defaults)
         persist()
     }
 
     func recordAccepted(wordCount: Int) {
         suggestionsAccepted += 1
         wordsCompleted += wordCount
+        activity.record(.accepted(words: wordCount), defaults: defaults)
         if wordCount > 1 { multiWordAccepts += 1 } else { singleWordAccepts += 1 }
         defaults.set(singleWordAccepts, forKey: Keys.singleWord)
         defaults.set(multiWordAccepts, forKey: Keys.multiWord)
@@ -131,6 +137,7 @@ final class Statistics: ObservableObject {
         suggestionsShown = 0
         suggestionsAccepted = 0
         wordsCompleted = 0
+        activity.reset(defaults: defaults)
         for e in FunnelEvent.allCases {
             funnel[e] = 0
             defaults.removeObject(forKey: Keys.funnel(e))
