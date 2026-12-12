@@ -19,6 +19,7 @@ final class ScreenContextProvider: ObservableObject {
     private struct CachedContext {
         let origin: ContentAccessPolicy.Snapshot
         let context: Context
+        let nearestFirst: [Int]?
         var observedAt: Date
     }
 
@@ -77,15 +78,14 @@ final class ScreenContextProvider: ObservableObject {
             return
         }
         let now = Date()
-        if let lastOrigin, sameScope(lastOrigin, origin) {
-            if !afterSend {
-                guard !isCapturing, now.timeIntervalSince(lastCaptureStarted) > minInterval else { return }
-                // Keep the prompt steady during a burst when this surface already has context.
-                if let cached, now.timeIntervalSince(lastEditAt) <= 1,
-                   sameScope(cached.origin, origin), now.timeIntervalSince(cached.observedAt) < maxAge { return }
-            }
+        if !afterSend, let lastOrigin, sameScope(lastOrigin, origin) {
+            guard !isCapturing, now.timeIntervalSince(lastCaptureStarted) > minInterval else { return }
+            // Keep the prompt steady during a burst when this surface already has context.
+            if let cached, now.timeIntervalSince(lastEditAt) <= 1,
+               sameScope(cached.origin, origin), now.timeIntervalSince(cached.observedAt) < maxAge { return }
         } else {
-            // A new field, conversation, tab, or window gets its own first capture immediately.
+            // A new field or a sent message starts a fresh turn. Don't let the
+            // previous draft back into the prompt while its replacement loads.
             discardHistory()
         }
         guard ContentAccessPolicy.isCurrent(origin),
@@ -95,10 +95,9 @@ final class ScreenContextProvider: ObservableObject {
         let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
         let budget = AppPolicyStore.captureBudget(cap: policy.screenContextCap ?? AppPolicyStore.defaultContextCap,
                                                   userLimited: policy.userLimitedContext)
-        let fieldFrame = AccessibilityBridge.elementFrame(of: origin.element)
-        let caret = source == .ocr ? AccessibilityBridge.caretRect(of: origin.element) : nil
+        let fieldFrame = source == .accessibility ? AccessibilityBridge.elementFrame(of: origin.element) : nil
         let draft = source == .ocr
-            ? String((AccessibilityBridge.stringValue(of: origin.element) ?? "").suffix(2000)) : ""
+            ? AccessibilityBridge.textBeforeCaret(of: origin.element, maxChars: 2000) ?? "" : ""
         lastOrigin = origin
         lastCaptureStarted = now
         captureID &+= 1
@@ -110,24 +109,28 @@ final class ScreenContextProvider: ObservableObject {
                 return
             }
             let text: String?
+            let nearestFirst: [Int]?
             switch source {
             case .accessibility:
+                nearestFirst = nil
                 text = origin.window.flatMap {
                     TranscriptExtractor.extract(windowElement: $0, excludingSubtreeOf: origin.element,
                                                 columnFrame: fieldFrame, budget: budget)
                 }
             case .ocr:
                 let capture = await Self.captureFocusedWindow(pid: origin.pid, fieldText: draft,
-                    cropMode: .caretCropped, caretRect: caret, windowFrame: origin.windowFrame,
-                    fieldFrame: fieldFrame, origin: origin, budget: budget)
-                text = capture?.2
+                    cropMode: .caretCropped, caretRect: nil, windowFrame: origin.windowFrame,
+                    origin: origin, budget: budget)
+                text = capture?.text
+                nearestFirst = capture?.nearestFirst
             }
             guard !Task.isCancelled else { return }
-            await self?.finish(id: id, origin: origin, source: source, text: text)
+            await self?.finish(id: id, origin: origin, source: source, text: text, nearestFirst: nearestFirst)
         }
     }
 
-    private func finish(id: UInt64, origin: ContentAccessPolicy.Snapshot, source: Context.Source, text: String?) {
+    private func finish(id: UInt64, origin: ContentAccessPolicy.Snapshot, source: Context.Source, text: String?,
+                        nearestFirst: [Int]? = nil) {
         guard id == captureID else { return }
         captureTask = nil
         guard ContentAccessPolicy.isCurrent(origin), Self.allowedSource(for: origin) == source else {
@@ -139,21 +142,22 @@ final class ScreenContextProvider: ObservableObject {
         let now = Date()
         if reading.isEmpty {
             Log.shared.debug("screencontextprovider.screen_memory_capture_produced_no_usable_text_this_round")
-            // Give a momentary OCR/AX miss time to recover, but clear context when the view stays empty.
-            if let cached, now.timeIntervalSince(cached.observedAt) > 4 {
-                self.cached = nil
+            // A blank reading can mean a new document in the same window. An
+            // age check here used to keep old text for an entire typing burst.
+            if cached != nil {
+                cached = nil
                 onFreshContext?(origin.bundleId)
             }
             return
         }
-        if cached?.context.text == reading, cached?.context.source == source {
+        if cached?.context.text == reading, cached?.context.source == source, cached?.nearestFirst == nearestFirst {
             cached?.observedAt = now
             return
         }
 
         revision &+= 1
         cached = CachedContext(origin: origin, context: Context(text: reading, source: source, revision: revision),
-                               observedAt: now)
+                               nearestFirst: nearestFirst, observedAt: now)
         Log.shared.debug("screencontextprovider.screen_memory")
         onFreshContext?(origin.bundleId)
     }
@@ -166,17 +170,21 @@ final class ScreenContextProvider: ObservableObject {
               sameScope(cached.origin, origin), Self.allowedSource(for: origin) == cached.context.source,
               cached.context.source != .ocr || hasPermission(),
               ContentAccessPolicy.isCurrent(origin) else { return nil }
-        let text = Self.cut(cached.context.text, cap: cap, typed: typed, extraQuery: extraQuery)
+        let text = Self.cut(cached.context.text, cap: cap, typed: typed, extraQuery: extraQuery,
+                            nearestFirst: cached.nearestFirst)
         guard !text.isEmpty else { return nil }
         return Context(text: text, source: cached.context.source, revision: cached.context.revision)
     }
 
-    /// Newest whole lines within `cap`, or — given the typed text — the relevance
-    /// selection, which falls back to exactly the newest-lines cut.
-    nonisolated static func cut(_ text: String, cap: Int, typed: String?, extraQuery: [String] = []) -> String {
+    /// Keep the newest conversation turn or the closest document line, then
+    /// use the text being typed to bring relevant older material into the prompt.
+    nonisolated static func cut(_ text: String, cap: Int, typed: String?, extraQuery: [String] = [],
+                                nearestFirst: [Int]? = nil) -> String {
         guard cap > 0 else { return "" }
-        guard let typed, text.count > cap else { return OCRCleaner.recentLines(text, cap: cap) }
-        return ScreenContextSelector.select(text, budget: cap, typedText: typed, extraQuery: extraQuery,
+        guard text.count > cap else { return text }
+        guard typed != nil || nearestFirst != nil else { return OCRCleaner.recentLines(text, cap: cap) }
+        return ScreenContextSelector.select(text, budget: cap, typedText: typed ?? "", extraQuery: extraQuery,
+                                            nearestFirst: nearestFirst,
                                             fallback: { OCRCleaner.recentLines($0, cap: $1) })
     }
 
@@ -216,11 +224,11 @@ final class ScreenContextProvider: ObservableObject {
     nonisolated static func captureFocusedWindow(
         pid: pid_t?, fieldText: String, cropMode: AppSettings.ScreenCropMode, caretRect: CGRect?, windowFrame _: CGRect?,
         fieldFrame: CGRect? = nil, origin: ContentAccessPolicy.Snapshot? = nil, budget: Int = 1200
-    ) async -> (String, String, String)? {
+    ) async -> (application: String, bundleId: String, text: String, nearestFirst: [Int])? {
         let authorization: ContentAccessPolicy.Snapshot?
         if let origin { authorization = origin }
         else { authorization = await ContentAccessPolicy.current() }
-        guard let authorization, pid == authorization.pid, let frame = authorization.windowFrame,
+        guard budget > 0, let authorization, pid == authorization.pid, let frame = authorization.windowFrame,
               await screenshotAllowed(for: authorization) else { return nil }
         do {
             let windows = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true).windows
@@ -236,6 +244,13 @@ final class ScreenContextProvider: ObservableObject {
                     windows: candidates.map { ($0.owningApplication?.processID, $0.frame) }) else { return nil }
             let window = candidates[index]
 
+            let layoutInput = await layoutInput(for: authorization, field: fieldFrame, caret: caretRect,
+                                                caretCropped: cropMode == .caretCropped)
+            guard let layoutInput, !Task.isCancelled else { return nil }
+            let layout = ScreenOCRLayout(window: window.frame, field: layoutInput.field, caret: layoutInput.caret,
+                                         caretCropped: cropMode == .caretCropped)
+            guard !layout.ocrRegion.isEmpty else { return nil }
+
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let config = SCStreamConfiguration()
             let scale = min(max(2, CGFloat(filter.pointPixelScale)), 3600 / max(frame.width, frame.height))
@@ -247,15 +262,11 @@ final class ScreenContextProvider: ObservableObject {
                   let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
                   await screenshotAllowed(for: authorization) else { return nil }
 
-            let layoutInput = await layoutInput(for: authorization, field: fieldFrame, caret: caretRect,
-                                                caretCropped: cropMode == .caretCropped)
-            guard let layoutInput, !Task.isCancelled else { return nil }
-            let layout = ScreenOCRLayout(window: window.frame, field: layoutInput.field, caret: layoutInput.caret,
-                                         caretCropped: cropMode == .caretCropped)
-            guard let text = ocr(image, window: window.frame, layout: layout, draft: fieldText, cap: budget,
-                                 columnar: cropMode == .columnar),
+            guard let reading = ocr(image, window: window.frame, layout: layout, draft: fieldText, cap: budget,
+                                    columnar: cropMode == .columnar),
                   await screenshotAllowed(for: authorization) else { return nil }
-            return (window.owningApplication?.applicationName ?? "Window", authorization.bundleId, text)
+            return (window.owningApplication?.applicationName ?? "Window", authorization.bundleId,
+                    reading.text, reading.nearestFirst)
         } catch {
             Log.shared.info("screencontextprovider.screen_capture_failed")
             return nil
@@ -275,17 +286,20 @@ final class ScreenContextProvider: ObservableObject {
                 caret ?? AccessibilityBridge.caretRect(of: origin.element))
     }
 
-    nonisolated private static func ocr(_ image: CGImage, window: CGRect, layout: ScreenOCRLayout,
-                                        draft: String, cap: Int, columnar: Bool) -> String? {
-        // Crop vertically before OCR and constrain horizontal relevance after OCR so that
-        // words near the edge of a writing column are recognized without clipping glyphs.
+    /// Runs on a supplied image only, so tests can exercise Vision on a rendered
+    /// document without requesting access to the screen or the user's apps.
+    nonisolated static func ocr(_ image: CGImage, window: CGRect, layout: ScreenOCRLayout,
+                                draft: String, cap: Int, columnar: Bool) -> ScreenOCRLayout.Reading? {
+        // Crop both axes before recognition. Keep the actual rounded origin
+        // when mapping Vision's normalized bounds back to the writing column.
         let scaleX = CGFloat(image.width) / window.width
         let scaleY = CGFloat(image.height) / window.height
-        let pixels = CGRect(x: 0, y: (layout.region.minY - window.minY) * scaleY,
-                            width: CGFloat(image.width), height: layout.region.height * scaleY).integral
+        let region = layout.ocrRegion
+        let pixels = CGRect(x: (region.minX - window.minX) * scaleX, y: (region.minY - window.minY) * scaleY,
+                            width: region.width * scaleX, height: region.height * scaleY).integral
             .intersection(CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height)))
-        guard pixels.height >= 30, let cropped = image.cropping(to: pixels) else { return nil }
-        let imageRegion = CGRect(x: window.minX, y: window.minY + pixels.minY / scaleY,
+        guard pixels.width >= 30, pixels.height >= 30, let cropped = image.cropping(to: pixels) else { return nil }
+        let imageRegion = CGRect(x: window.minX + pixels.minX / scaleX, y: window.minY + pixels.minY / scaleY,
                                  width: pixels.width / scaleX, height: pixels.height / scaleY)
 
         let request = VNRecognizeTextRequest()
@@ -302,6 +316,6 @@ final class ScreenContextProvider: ObservableObject {
                 bounds: ScreenOCRLayout.windowBounds(visionBounds: observation.boundingBox, imageRegion: imageRegion),
                 confidence: recognized.confidence)
         }
-        return layout.context(from: lines, excluding: draft, cap: cap, columnar: columnar)
+        return layout.reading(from: lines, excluding: draft, cap: cap, columnar: columnar)
     }
 }

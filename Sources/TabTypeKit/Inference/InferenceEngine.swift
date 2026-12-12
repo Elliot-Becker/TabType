@@ -121,12 +121,13 @@ public actor InferenceEngine {
 
     /// Runs the decoder for `text` unless a newer request superseded this one.
     /// Returns nil when superseded, cancelled mid-decode, or not loaded.
-    public func complete(_ text: String, options: DecoderOptions, requestID: UInt64) throws -> CompletionResult? {
+    public func complete(_ text: String, options: DecoderOptions, requestID: UInt64,
+                         source: (assembler: PromptAssembler, context: PromptContext)? = nil) throws -> CompletionResult? {
         guard gate.isCurrent(requestID), let runtime = activeRuntime() else { return nil }
         lastUse = Date()
         let gate = self.gate
         do {
-            return try CompletionDecoder.complete(text, model: runtime, options: options) {
+            return try CompletionDecoder.complete(text, model: runtime, options: options, source: source) {
                 !gate.isCurrent(requestID)
             }
         } catch is CancellationError {

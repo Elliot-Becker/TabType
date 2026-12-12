@@ -8,28 +8,28 @@ struct ContextPane: View {
     @State private var screenPermission = ScreenContextProvider.shared.hasPermission()
 
     var body: some View {
-        Form {
-            SettingsSection("Conversation context") {
+        SettingsPage {
+            SettingsSection("Conversation context", link: PaneLink(title: "Review Apps and Websites", destination: .apps)) {
                 SettingDescription(title: "Accessibility",
-                    detail: "TabType uses Accessibility to read visible messages in supported chats, even when screenshots are off.")
-                PaneLink(title: "Review Apps and Websites", destination: .apps)
+                    detail: "Supported chats can use visible messages even when screenshots are off. Choose which apps can read conversations in Apps.")
             }
-            SettingsSection("Screen Recording") {
+            SettingsSection("Screen Recording", link: PaneLink(title: "Check Permissions", destination: .setup)) {
                 Toggle(isOn: $settings.useScreenContext) {
-                    SettingDescription(title: "Read document context from screenshots",
-                        detail: "Read nearby text in the active window. Screenshots are processed locally and discarded.")
+                    SettingDescription(title: "Read nearby text from screenshots",
+                        detail: "Recognize text in the active window to improve suggestions. Screenshots stay on this Mac and are discarded after processing.")
                 }
                 Toggle(isOn: $settings.useScreenshotAppearance) {
                     SettingDescription(title: "Match suggestion appearance",
-                        detail: "Sample screenshots near the cursor to match text color and position. macOS may show a recording indicator.")
+                        detail: "Sample the area around the cursor to match text color and position. This works separately from reading text. macOS may show a recording indicator.")
                 }
                 if !screenPermission && (settings.useScreenContext || settings.useScreenshotAppearance) {
-                    Button("Allow Screen Recording…") {
-                        _ = ScreenContextProvider.shared.requestPermission()
-                        screenPermission = ScreenContextProvider.shared.hasPermission()
+                    SettingsRow("Screen Recording access needed", detail: "macOS requires permission for either screenshot feature.") {
+                        Button("Allow Screen Recording…") {
+                            _ = ScreenContextProvider.shared.requestPermission()
+                            screenPermission = ScreenContextProvider.shared.hasPermission()
+                        }
                     }
                 }
-                PaneLink(title: "Check Permissions", destination: .setup)
             }
             SettingsSection("Clipboard") {
                 Toggle(isOn: $settings.useClipboardContext) {
@@ -38,7 +38,6 @@ struct ContextPane: View {
                 }
             }
         }
-        .formStyle(.grouped)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             screenPermission = ScreenContextProvider.shared.hasPermission()
         }
@@ -51,57 +50,65 @@ struct TextToolsPane: View {
     @EnvironmentObject var settings: AppSettings
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("Alternatives and synonyms") {
-                Toggle("Show alternatives after a pause", isOn: $settings.alternativesAfterDelay)
+                Toggle(isOn: $settings.alternativesAfterDelay) {
+                    SettingDescription(title: "Show alternatives after a pause",
+                                       detail: "Press \(settings.wordAlternativesKey.hint) to see alternatives without waiting.")
+                }
                 Toggle("Show synonyms for selected words after a pause", isOn: $settings.synonymsAfterDelay)
                 HStack {
                     Text("Delay")
+                    Spacer()
                     Slider(value: $settings.labsDelay, in: 0.5...4, step: 0.5)
+                        .frame(width: 150)
                         .accessibilityLabel("Alternatives and synonyms delay")
                         .accessibilityValue(String(format: "%.1f seconds", settings.labsDelay))
                     Text(String(format: "%.1f s", settings.labsDelay)).monospacedDigit()
                         .foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
                 }
                 .disabled(!settings.alternativesAfterDelay && !settings.synonymsAfterDelay)
-                Text("Press \(settings.wordAlternativesKey.hint) to see alternatives without waiting.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             SettingsSection("Autocorrect") {
-                Toggle("Fix typos automatically", isOn: $settings.autocorrectEnabled)
-                    .onChange(of: settings.autocorrectEnabled) { _, on in
-                        if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
-                    }
-                Picker("Language", selection: $settings.autocorrectLanguage) {
-                    Section("Western") {
-                        ForEach(["en", "es", "fr", "de", "it", "pt"], id: \.self) {
-                            Text(SpellChecker.displayName($0)).tag($0)
+                Toggle(isOn: $settings.autocorrectEnabled) {
+                    SettingDescription(title: "Fix typos automatically",
+                                       detail: "Correct obvious typos when you finish a word. Password fields are excluded.")
+                }
+                .onChange(of: settings.autocorrectEnabled) { _, on in
+                    if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
+                }
+                Toggle(isOn: $settings.skipOnTypo) {
+                    SettingDescription(title: "Pause suggestions on typos",
+                                       detail: "Wait until you correct the word at the cursor.")
+                }
+                .onChange(of: settings.skipOnTypo) { _, on in
+                    if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
+                }
+                SettingsRow("Language") {
+                    Picker("Language", selection: $settings.autocorrectLanguage) {
+                        Section("Western") {
+                            ForEach(["en", "es", "fr", "de", "it", "pt"], id: \.self) {
+                                Text(SpellChecker.displayName($0)).tag($0)
+                            }
+                        }
+                        Section("Indian") {
+                            ForEach(["hi", "bn", "ta", "te", "ml", "ur"], id: \.self) {
+                                Text(SpellChecker.displayName($0)).tag($0)
+                            }
                         }
                     }
-                    Section("Indian") {
-                        ForEach(["hi", "bn", "ta", "te", "ml", "ur"], id: \.self) {
-                            Text(SpellChecker.displayName($0)).tag($0)
-                        }
+                    .disabled(!settings.autocorrectEnabled && !settings.skipOnTypo)
+                    .onChange(of: settings.autocorrectLanguage) { _, lang in
+                        SpellChecker.shared.loadIfNeeded(language: lang)
                     }
                 }
-                .disabled(!settings.autocorrectEnabled)
-                .onChange(of: settings.autocorrectLanguage) { _, lang in
-                    SpellChecker.shared.loadIfNeeded(language: lang)
-                }
-                Text("Correct obvious typos when you finish a word. Password fields are excluded.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                Toggle("Pause suggestions on typos", isOn: $settings.skipOnTypo)
-                    .onChange(of: settings.skipOnTypo) { _, on in
-                        if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
-                    }
-                Text("Wait until you correct the word at the cursor.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             SettingsSection("Macros") {
-                Toggle("Inline macros", isOn: $settings.macrosEnabled)
-                Text("Type a command and press \(settings.acceptWordKey.hint) to insert the result.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                Toggle(isOn: $settings.macrosEnabled) {
+                    SettingDescription(title: "Inline macros",
+                                       detail: "Type a command and press \(settings.acceptWordKey.hint) to insert the result.")
+                }
+                Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
                     macroRow("/date, /time, /now", "current date / time")
                     macroRow("/uuid, /dice, /coin", "random value")
                     macroRow("/random 100", "random 0–100")
@@ -112,7 +119,6 @@ struct TextToolsPane: View {
                 .padding(.vertical, 4)
             }
         }
-        .formStyle(.grouped)
     }
 
     private func macroRow(_ cmd: String, _ desc: String) -> some View {
@@ -127,15 +133,14 @@ struct ShortcutsPane: View {
     @EnvironmentObject var settings: AppSettings
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("While typing") {
-                KeyRecorderRow(title: "Accept word", binding: $settings.acceptWordKey)
+                KeyRecorderRow(title: "Accept word", binding: $settings.acceptWordKey,
+                               detail: "Hold Option with the accept key to pass it through to the app.")
                 KeyRecorderRow(title: "Accept all", binding: $settings.acceptAllKey)
                 KeyRecorderRow(title: "Dismiss", binding: $settings.dismissKey)
                 KeyRecorderRow(title: "Word alternatives", binding: $settings.wordAlternativesKey)
                 KeyRecorderRow(title: "Request a suggestion", binding: $settings.forceActivateKey)
-                Text("Hold Option with the accept key to pass it through to the app. For example, ⌥Tab moves between fields.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             SettingsSection("App controls") {
                 KeyRecorderRow(title: "Pause in current app (5 min)", binding: $settings.appPauseKey)
@@ -143,18 +148,20 @@ struct ShortcutsPane: View {
             }
             SettingsSection("Accepting a word") {
                 Toggle("Include trailing space", isOn: $settings.includeTrailingSpace)
-                Toggle("Include trailing punctuation", isOn: $settings.includeTrailingPunctuation)
-                Text("When off, press the accept key again to insert punctuation.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                Toggle(isOn: $settings.includeTrailingPunctuation) {
+                    SettingDescription(title: "Include trailing punctuation",
+                                       detail: "When off, press the accept key again to insert punctuation.")
+                }
             }
             SettingsSection("Behavior") {
-                Picker("When you dismiss a suggestion", selection: $settings.escapeBehavior) {
-                    Text("Dismiss the suggestion").tag("dismiss")
-                    Text("Pause suggestions briefly").tag("pause")
+                SettingsRow("When you dismiss a suggestion") {
+                    SettingsChoice("When you dismiss a suggestion", selection: $settings.escapeBehavior, options: [
+                        ("dismiss", "Dismiss the suggestion"),
+                        ("pause", "Pause suggestions briefly")
+                    ])
                 }
             }
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -163,20 +170,23 @@ private struct KeyRecorderRow: View {
     let title: String
     @Binding var binding: KeyBinding
     var allowNone: Bool = false
+    var detail: String? = nil
 
     var body: some View {
-        LabeledContent(title) {
-            HStack(spacing: 8) {
-                KeyRecorder(binding: $binding)
-                    .frame(minWidth: 94)
-                    .accessibilityLabel(title)
-                    .accessibilityValue(binding.hint)
-                if allowNone && binding.isSet {
-                    Button("Clear") { binding = .unset }
-                        .buttonStyle(.borderless)
-                        .font(InterfaceFont.secondary)
-                }
+        HStack(spacing: 8) {
+            if let detail { SettingDescription(title: title, detail: detail) }
+            else { Text(title) }
+            Spacer(minLength: 8)
+            if allowNone && binding.isSet {
+                Button("Clear") { binding = .unset }
+                    .buttonStyle(.borderless)
+                    .font(InterfaceFont.secondary)
+                    .accessibilityLabel("Clear " + title + " shortcut")
             }
+            KeyRecorder(binding: $binding)
+                .frame(width: 108)
+                .accessibilityLabel(title)
+                .accessibilityValue(binding.hint)
         }
     }
 }
@@ -254,190 +264,162 @@ private struct KeyRecorder: NSViewRepresentable {
 
 /// Sync between Macs (iCloud Drive, end-to-end encrypted with a passphrase).
 struct SyncSection: View {
-    @ObservedObject private var sync = SyncManager.shared
+    @ObservedObject var sync: SyncManager
     @State private var passphrase = ""
 
     var body: some View {
         SettingsSection("Sync between Macs") {
-            Toggle("Sync with iCloud Drive", isOn: Binding(
-                get: { sync.enabled }, set: { sync.enabled = $0 }))
+            Toggle(isOn: Binding(get: { sync.enabled }, set: { sync.enabled = $0 })) {
+                SettingDescription(title: "Sync with iCloud Drive",
+                                   detail: "Share encrypted settings and saved writing between your Macs.")
+            }
             if sync.enabled {
-                HStack {
-                    SecureField(sync.hasPassphrase ? "New passphrase" : "Sync passphrase",
-                                text: $passphrase)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel("Sync passphrase")
-                    Button("Save") { sync.setPassphrase(passphrase); passphrase = "" }
-                        .disabled(passphrase.count < 12)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Use the same passphrase of at least 12 characters on each Mac. Each Mac saves it in its own Keychain.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        SecureField(sync.hasPassphrase ? "New passphrase" : "Sync passphrase", text: $passphrase)
+                            .accessibilityLabel("Sync passphrase")
+                        Button("Save") { sync.setPassphrase(passphrase); passphrase = "" }
+                            .disabled(passphrase.count < 12)
+                    }
+                }
+                HStack(spacing: 12) {
+                    Text(sync.status).font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                    Spacer()
                     Button("Sync Now") { sync.syncNow() }
                 }
-                if !sync.status.isEmpty {
-                    Text(sync.status).font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                }
             }
-            Text("Sync encrypts your settings and saved writing. Use the same passphrase of at least 12 characters on each Mac. Each Mac keeps it in its local keychain.")
-                .font(InterfaceFont.secondary).foregroundStyle(.secondary)
         }
     }
 }
 
 struct PersonalizationPane: View {
-    @EnvironmentObject var settings: AppSettings
+    let store: WritingStore
+    let sync: SyncManager
+    @EnvironmentObject private var settings: AppSettings
     @State private var resetInstructions = false
 
     var body: some View {
-        Form {
-            SettingsSection("Writing preferences") {
-                LabeledContent("Your name") {
-                    TextField("Optional", text: $settings.authorName)
-                        .textFieldStyle(.roundedBorder)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Writing style")
-                    TextField("Concise, friendly, British spelling", text: $settings.writingStyle, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(2...4)
-                        .accessibilityLabel("Writing style")
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Custom instructions")
-                    TextField("Avoid exclamation marks. Prefer plain words.", text: $settings.customInstructions, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(2...5)
-                        .accessibilityLabel("Custom instructions")
-                }
-                HStack {
-                    Text("Your local model uses these preferences. Optional sync shares them between Macs.")
-                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Reset to Default…") { resetInstructions = true }
-                        .confirmationDialog("Restore your account name and clear your style and instructions?",
-                                            isPresented: $resetInstructions) {
-                            Button("Reset Preferences", role: .destructive) {
-                                settings.authorName = NSFullUserName()
-                                settings.writingStyle = ""
-                                settings.customInstructions = ""
-                            }
-                        }
-                }
-            }
-            SettingsSection("Saved writing") {
-                Toggle(isOn: $settings.collectTypingHistory) {
-                    SettingDescription(title: "Learn from what I write",
-                        detail: "Save familiar phrases on this Mac. In supported messaging apps, TabType learns from sent messages when it can identify the conversation. Writing is encrypted on this Mac and during optional iCloud Drive sync. Filters can miss sensitive details.")
-                }
-                Picker("Reuse learned phrases from", selection: $settings.personalizationScope) {
-                    Text("This app or website").tag(PersonalizationScope.currentApp)
-                    Text("All apps").tag(PersonalizationScope.allApps)
-                }
-                Text("All apps lets TabType reuse general writing across apps. Messages stay with their conversation in either mode. Turning learning off stops collection and reuse. You can erase saved writing in Writing privacy.")
+        SettingsPage {
+            preferences
+            learning
+            WritingPrivacyControls(store: store)
+            SyncSection(sync: sync)
+        }
+    }
+
+    private var preferences: some View {
+        SettingsSection("Writing profile") {
+            profileField("Your name", hint: "Optional", text: $settings.authorName, lines: 1...1)
+            profileField("Writing style", hint: "Concise, friendly, British spelling", text: $settings.writingStyle, lines: 1...4)
+            profileField("Custom instructions", hint: "Prefer plain words. Avoid exclamation marks.",
+                         text: $settings.customInstructions, lines: 2...5)
+            HStack(spacing: 16) {
+                Text("Your local model uses these preferences. Optional sync shares them between Macs.")
                     .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                PaneLink(title: "Manage Learning by App", destination: .apps)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Reset to Default…") { resetInstructions = true }
+                    .confirmationDialog("Restore your account name and clear your style and instructions?",
+                                        isPresented: $resetInstructions) {
+                        Button("Reset Preferences", role: .destructive) {
+                            settings.authorName = NSFullUserName()
+                            settings.writingStyle = ""
+                            settings.customInstructions = ""
+                        }
+                    }
+            }
+        }
+    }
+
+    private func profileField(_ title: String, hint: String, text: Binding<String>, lines: ClosedRange<Int>) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 16) {
+            Text(title).frame(width: 138, alignment: .leading)
+            TextField(hint, text: text, axis: lines.upperBound == 1 ? .horizontal : .vertical)
+                .lineLimit(lines)
+                .accessibilityLabel(title)
+        }
+    }
+
+    private var learning: some View {
+        SettingsSection("Saved writing", link: PaneLink(title: "Manage Learning by App", destination: .apps)) {
+            Toggle(isOn: $settings.collectTypingHistory) {
+                SettingDescription(title: "Learn from what I write",
+                    detail: "Save encrypted writing on this Mac to reuse familiar phrases. In supported chats, TabType learns from sent messages when it can identify the conversation. Filters can miss sensitive details.")
+            }
+            SettingsRow("Reuse learned phrases from",
+                        detail: "Choose All apps to reuse general writing across apps. Messages stay with their conversation in either mode.") {
+                SettingsChoice("Reuse learned phrases from", selection: $settings.personalizationScope, options: [
+                    (PersonalizationScope.currentApp, "This app or website"),
+                    (PersonalizationScope.allApps, "All apps")
+                ])
+            }
+            SettingsRow("Personalization strength") {
                 Picker("Personalization strength", selection: $settings.personalizationStrength) {
                     Text("Gentle").tag("gentle")
                     Text("Balanced").tag("balanced")
                     Text("Strong").tag("strong")
                 }
                 .pickerStyle(.segmented)
-                Toggle(isOn: $settings.recordWithoutAccepts) {
-                    SettingDescription(title: "Learn even when I accept no suggestion",
-                        detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion.")
-                }
-                LearnedWritingRow()
             }
-            WritingPrivacyControls()
-            SyncSection()
+            Toggle(isOn: $settings.recordWithoutAccepts) {
+                SettingDescription(title: "Learn even when I accept no suggestion",
+                    detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion.")
+            }
+            LearnedWritingRow(store: store)
         }
-        .formStyle(.grouped)
     }
 }
 
-/// Emoji suggestions + customization.
 struct EmojiPane: View {
-    @EnvironmentObject var settings: AppSettings
+    @EnvironmentObject private var settings: AppSettings
+
     var body: some View {
-        Form {
-            Section {
-                Toggle("Suggest emoji", isOn: $settings.emojiEnabled)
-                Toggle("Convert emoticons to emoji", isOn: $settings.emoticonsEnabled)
+        SettingsPage {
+            SettingsSection("Suggestions") {
+                Toggle(isOn: $settings.emojiEnabled) {
+                    SettingDescription(title: "Suggest emoji", detail: "Type a colon and a name. Use ↑ and ↓ to choose an emoji.")
+                }
                 HStack(spacing: 10) {
                     Text(":rocket").monospaced()
                     Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                    Text("🚀").font(.title2)
+                    Text("🚀").font(InterfaceFont.title)
                     Spacer()
                     KeyHint(key: settings.acceptWordKey, action: "Insert")
                 }
-                Text("Use ↑ and ↓ to choose an emoji.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                Toggle("Convert emoticons to emoji", isOn: $settings.emoticonsEnabled)
             }
             SettingsSection("Customization") {
-                Picker("Preferred skin tone", selection: $settings.emojiSkinTone) {
-                    ForEach(SkinTone.allCases, id: \.rawValue) { tone in
-                        Text(tone.label).tag(tone.rawValue)
-                    }
+                SettingsRow("Preferred skin tone", detail: "Applies to emoji that support skin tones.") {
+                    SettingsChoice("Preferred skin tone", selection: $settings.emojiSkinTone, options: SkinTone.allCases.map { ($0.rawValue, $0.label) })
                 }
-                Text("Applies to emoji that support skin tones.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                Picker("Preferred gender", selection: $settings.emojiGender) {
-                    Text("No preference").tag("any")
-                    Text("Gender-neutral").tag("neutral")
-                    Text("Woman").tag("woman")
-                    Text("Man").tag("man")
+                SettingsRow("Preferred gender") {
+                    SettingsChoice("Preferred gender", selection: $settings.emojiGender, options: [
+                        ("any", "No preference"),
+                        ("neutral", "Gender-neutral"),
+                        ("woman", "Woman"),
+                        ("man", "Man")
+                    ])
                 }
                 Toggle("Include the gender-neutral variant", isOn: $settings.emojiIncludeNeutral)
                     .disabled(settings.emojiGender == "any" || settings.emojiGender == "neutral")
             }
         }
-        .formStyle(.grouped)
     }
 }
 
-
 struct StatisticsPane: View {
-    @ObservedObject private var stats = Statistics.shared
+    @ObservedObject var stats: Statistics
     @State private var confirmingReset = false
 
     var body: some View {
-        Form {
-            SettingsSection("Usage") {
-                HStack(spacing: 14) {
-                    metric("Words completed", stats.wordsCompleted.formatted())
-                    Divider()
-                    metric("Suggestions shown", stats.suggestionsShown.formatted())
-                    Divider()
-                    metric("Accepts", stats.suggestionsAccepted.formatted())
-                }
-                .padding(.vertical, 6)
-                if stats.suggestionsShown == 0 {
-                    Text("As you type, this Mac counts the suggestions you see and accept.")
-                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                }
-                Text("Each time you accept text counts once. Accepting a suggestion word by word can count several times.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                LabeledContent("One word / several words",
-                               value: "\(stats.singleWordAccepts.formatted()) / \(stats.multiWordAccepts.formatted())")
-                LabeledContent("Accepts per suggestion", value: stats.suggestionsShown == 0
-                    ? "—" : stats.acceptanceRate.formatted(.number.precision(.fractionLength(2))))
-            }
-            SettingsSection("Performance") {
-                LabeledContent("Typical response", value: stats.latencyPercentiles.map { "\($0.p50) ms" } ?? "—")
-                LabeledContent("95th percentile", value: stats.latencyPercentiles.map { "\($0.p95) ms" } ?? "—")
-                Text("Typical response is the middle wait time for up to 500 recent suggestions. About 95% appeared within the 95th percentile time.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                LabeledContent("Suggestions per request", value: (stats.funnel[.requested] ?? 0) == 0
-                    ? "—" : stats.showRate.formatted(.number.precision(.fractionLength(2))))
-                DisclosureGroup("Suggestion details") {
-                    ForEach(Statistics.FunnelEvent.allCases, id: \.rawValue) { event in
-                        LabeledContent(event.label, value: (stats.funnel[event] ?? 0).formatted())
-                    }
-                    Text("See which suggestions were filtered out or arrived after the text changed.")
-                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                }
-            }
-            Section {
-                HStack {
-                    Text("Usage counts stay on this Mac.").foregroundStyle(.secondary)
-                    Spacer()
+        SettingsPage {
+            usage
+            performance
+            SettingsSection("Data on this Mac") {
+                SettingsRow("Usage history", detail: "Daily activity, usage counts and response times stay on this Mac.") {
                     Button("Reset Statistics…", role: .destructive) { confirmingReset = true }
                         .confirmationDialog("Clear daily activity, usage counts and response times?", isPresented: $confirmingReset) {
                             Button("Reset Statistics", role: .destructive) { stats.reset() }
@@ -445,39 +427,130 @@ struct StatisticsPane: View {
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
-    private func metric(_ title: String, _ value: String) -> some View {
+    private var usage: some View {
+        SettingsSection("Since last reset", link: PaneLink(title: "Daily Activity", destination: .dashboard)) {
+            HStack(spacing: 18) {
+                metric("Words completed", stats.wordsCompleted)
+                Divider()
+                metric("Suggestions shown", stats.suggestionsShown)
+                Divider()
+                metric("Accepts", stats.suggestionsAccepted)
+            }
+            .padding(.vertical, 6)
+            if stats.suggestionsShown == 0 {
+                Text("Your first suggestion starts the count. Accept a word or a whole suggestion to see your writing breakdown.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+            }
+            acceptanceBreakdown
+            valueRow("Accepts per suggestion", detail: "Accepting a suggestion one word at a time can count as several accepts.",
+                     value: stats.suggestionsShown == 0 ? "—" : stats.acceptanceRate.formatted(.number.precision(.fractionLength(2))))
+        }
+    }
+
+    private var acceptanceBreakdown: some View {
+        let single = stats.singleWordAccepts
+        let multi = stats.multiWordAccepts
+        let total = Double(single) + Double(multi)
+        return VStack(spacing: 10) {
+            HStack {
+                Text("One word")
+                Text(single.formatted()).monospacedDigit().fontWeight(.medium)
+                Spacer()
+                Text("Several words")
+                Text(multi.formatted()).monospacedDigit().fontWeight(.medium)
+            }
+            if total > 0 {
+                GeometryReader { proxy in
+                    HStack(spacing: 0) {
+                        Color.accentColor.frame(width: proxy.size.width * CGFloat(Double(single) / total))
+                        Color.secondary.opacity(0.30)
+                    }
+                    .clipShape(Capsule())
+                }
+                .frame(height: 6)
+                .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("One word accepted \(single) times. Several words accepted \(multi) times.")
+    }
+
+    private var performance: some View {
+        let latency = stats.latencyPercentiles
+        let count = stats.latencySamples.count
+        let sample = switch count {
+        case 0: "Timing starts when your first suggestion appears."
+        case 1: "The time it took to show your first suggestion."
+        default: "The middle wait time for the last \(count.formatted()) suggestions."
+        }
+        return SettingsSection("Performance") {
+            valueRow("Typical response", detail: sample,
+                     value: latency.map { "\($0.p50.formatted()) ms" } ?? "—")
+            valueRow("95th percentile", detail: "About 95% of recent suggestions appeared within this time.",
+                     value: latency.map { "\($0.p95.formatted()) ms" } ?? "—")
+            valueRow("Suggestions per request", value: (stats.funnel[.requested] ?? 0) == 0
+                     ? "—" : stats.showRate.formatted(.number.precision(.fractionLength(2))))
+            DisclosureGroup("Suggestion details") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("See which suggestions were filtered out or arrived after the text changed.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                    ForEach(Statistics.FunnelEvent.allCases, id: \.rawValue) { event in
+                        valueRow(event.label, value: (stats.funnel[event] ?? 0).formatted())
+                    }
+                }
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    private func valueRow(_ title: String, detail: String? = nil, value: String) -> some View {
+        HStack(spacing: 16) {
+            if let detail { SettingDescription(title: title, detail: detail) }
+            else { Text(title) }
+            Spacer(minLength: 0)
+            Text(value).monospacedDigit().fixedSize()
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func metric(_ title: String, _ value: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(value).font(InterfaceFont.title).monospacedDigit()
+            Text(value.formatted()).font(InterfaceFont.banner).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.7)
             Text(title).font(InterfaceFont.secondary).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
-
 }
 
-/// Version + updates (GitHub Releases, verified before installing).
 struct UpdatesSection: View {
-    @ObservedObject private var updater = Updater.shared
+    @ObservedObject var updater: Updater
 
     var body: some View {
         SettingsSection("Updates") {
-            LabeledContent("Version", value: updater.currentVersion)
-            Toggle("Check for updates automatically", isOn: Binding(
-                get: { updater.automatic }, set: { updater.automatic = $0 }))
-                .disabled(updater.isLocalFork)
+            HStack(spacing: 12) {
+                Text("Installed version")
+                Spacer()
+                Text(updater.currentVersion).monospacedDigit().foregroundStyle(.secondary)
+                if !updater.isLocalFork {
+                    Button("Check Now") { Task { await updater.check() } }
+                        .disabled(updater.state.isBusy)
+                }
+            }
             if updater.isLocalFork {
-                Text("This fork uses verified local builds. Upstream updates cannot replace its privacy protections.")
+                Text("This build uses verified local updates. Upstream releases cannot replace it.")
                     .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             } else if let release = updater.state.availableRelease {
-                HStack {
-                    Text("TabType \(release.version) is available.")
-                    Spacer()
-                    Button("Release Notes") { NSWorkspace.shared.open(release.page) }
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("TabType \(release.version) is available").font(InterfaceFont.heading)
+                        Button("Release Notes") { NSWorkspace.shared.open(release.page) }
+                            .buttonStyle(.link)
+                    }
+                    Spacer(minLength: 0)
                     Button("Download & Install") { updater.install(release) }
                         .buttonStyle(.borderedProminent)
                         .disabled(updater.state.isBusy)
@@ -489,53 +562,52 @@ struct UpdatesSection: View {
             case .checking:
                 HStack { ProgressView().controlSize(.small); Text("Checking…") }
             case .upToDate:
-                Text("No new updates available.").foregroundStyle(.secondary)
+                Label("TabType is up to date.", systemImage: "checkmark.circle").foregroundStyle(.secondary)
             case .failed(let message, _):
-                Text(message).foregroundStyle(.red)
+                Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.red)
             case .idle, .available:
                 EmptyView()
             }
-            Button("Check Now") { Task { await updater.check() } }
-                .disabled(updater.isLocalFork || updater.state.isBusy)
-            if !updater.isLocalFork {
-                Text("Checks GitHub Releases. TabType verifies the checksum and signing identity before installation.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+            Toggle(isOn: Binding(get: { updater.automatic }, set: { updater.automatic = $0 })) {
+                SettingDescription(title: "Check for updates automatically",
+                    detail: "TabType checks GitHub Releases and marks new versions in the menu bar. It verifies the download and signing identity before installation.")
             }
+            .disabled(updater.isLocalFork)
         }
     }
 }
 
 struct AboutPane: View {
+    let updater: Updater
+
     var body: some View {
-        Form {
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "character.cursor.ibeam")
-                            .font(.system(size: 28)).foregroundStyle(.tint)
-                        VStack(alignment: .leading) {
-                            Text("TabType").font(InterfaceFont.title)
-                            Text("Open-source autocomplete for macOS.")
-                                .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                            if let forkBuild = Bundle.main.object(forInfoDictionaryKey: "TabTypeForkBuild") as? String {
-                                Text("Fork build \(forkBuild)")
-                                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                                if let revision = Bundle.main.object(forInfoDictionaryKey: "TabTypeSourceRevision") as? String {
-                                    Text("Source \(revision)")
-                                        .font(InterfaceFont.secondary.monospaced()).foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                }
-                            }
+        SettingsPage {
+            HStack(spacing: 14) {
+                if let icon = NSImage(named: "AppIcon") {
+                    Image(nsImage: icon).resizable().frame(width: 48, height: 48).accessibilityHidden(true)
+                } else {
+                    PaneIcon(pane: .textTools).frame(width: 32, height: 32).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("TabType").font(InterfaceFont.title)
+                    Text("Open-source autocomplete for macOS.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                    if let forkBuild = Bundle.main.object(forInfoDictionaryKey: "TabTypeForkBuild") as? String {
+                        Text("Fork build \(forkBuild)")
+                            .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                        if let revision = Bundle.main.object(forInfoDictionaryKey: "TabTypeSourceRevision") as? String {
+                            Text("Source \(revision)")
+                                .font(InterfaceFont.secondary.monospaced()).foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
                     }
                 }
             }
-            UpdatesSection()
+            UpdatesSection(updater: updater)
             SettingsSection("Privacy") {
                 Label("Suggestions run on this Mac without a TabType account.", systemImage: "lock.shield")
                 Label("Optional iCloud sync shares encrypted settings and saved writing.", systemImage: "icloud")
-                Label("Detected password and credential fields are excluded.",
-                      systemImage: "key.slash")
+                Label("Detected password and credential fields are excluded.", systemImage: "key.slash")
             }
             SettingsSection("Open source") {
                 Text("TabType is available under the MIT license. Inspired by Cotypist.")
@@ -543,14 +615,10 @@ struct AboutPane: View {
             }
             SettingsSection("Third-party acknowledgments") {
                 ForEach(Self.acknowledgments, id: \.name) { ack in
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(ack.name).fontWeight(.medium)
-                        Text(ack.detail).font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                    }
+                    SettingDescription(title: ack.name, detail: ack.detail)
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     private static let acknowledgments: [(name: String, detail: String)] = [
@@ -566,18 +634,18 @@ struct AboutPane: View {
 
 /// How much writing TabType has learned from, with an erase button.
 private struct LearnedWritingRow: View {
-    @ObservedObject private var store = WritingStore.shared
+    @ObservedObject var store: WritingStore
     @State private var confirming = false
     @State private var eraseError: String?
 
     var body: some View {
         HStack {
-            Text(store.documentCount == 0
-                 ? "No saved writing yet."
-                 : "\(store.documentCount.formatted()) saved · \(store.characterCount.formatted()) characters")
-                .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+            SettingDescription(title: store.documentCount == 0
+                               ? "No saved writing yet"
+                               : "\(store.documentCount.formatted()) saved · \(store.characterCount.formatted()) characters",
+                               detail: "Turning learning off stops collection and reuse. Saved writing stays until it expires or you erase it.")
             Spacer()
-            Button("Erase…", role: .destructive) { confirming = true }
+            Button("Erase Saved Writing…", role: .destructive) { confirming = true }
                 .disabled(store.documentCount == 0)
         }
         .alert("Could not erase all saved writing", isPresented: Binding(

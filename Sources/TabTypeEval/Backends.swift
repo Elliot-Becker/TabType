@@ -121,9 +121,11 @@ final class DecoderBackend: CompletionBackend {
             lastConfidence = 0; lastWords = []; lastFollowsHint = false; lastHintSupport = 0
             return nil
         }
-        let text = assembler?.assemble(evalCase.promptContext(authorName: authorName, noisy: noisy,
-                                                               conversations: conversations))
-            ?? EvalPrompt.document(for: evalCase)
+        let source = assembler.map {
+            (assembler: $0, context: evalCase.promptContext(authorName: authorName, noisy: noisy,
+                                                            conversations: conversations))
+        }
+        let text = source.map { $0.assembler.assemble($0.context) } ?? EvalPrompt.document(for: evalCase)
         var options = self.options
         let hint = history?.hint(for: evalCase)
         var support = 0
@@ -133,7 +135,7 @@ final class DecoderBackend: CompletionBackend {
             if !history.scope.usesScopedRanking || hint.agreement >= 2.0 / 3.0 { support = hint.support }
             hintsOffered += 1
         }
-        let result = try CompletionDecoder.complete(text, model: runtime, options: options)
+        let result = try CompletionDecoder.complete(text, model: runtime, options: options, source: source)
         lastConfidence = result?.confidence ?? 0
         lastWords = result?.words ?? []
         lastFollowsHint = result?.followsHint ?? false
@@ -141,7 +143,8 @@ final class DecoderBackend: CompletionBackend {
         guard let result else { return nil }
         if result.followsHint { hintsUsed += 1 }
         let gate = style?.threshold(base: threshold, midword: PredictionStyle.isMidword(evalCase.prefix),
-            followsHint: result.followsHint, hintSupport: support, repeatedPhraseFactor: hintFactor)
+            followsHint: result.followsHint, hintSupport: support, repeatedPhraseFactor: hintFactor,
+            words: result.words)
             ?? ((result.followsHint && support >= 2) ? threshold * hintFactor : threshold)
         if result.confidence >= gate { return result.text }
         guard let history, history.scope.usesScopedRanking,

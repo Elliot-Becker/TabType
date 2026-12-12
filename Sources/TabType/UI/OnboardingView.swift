@@ -20,11 +20,11 @@ struct OnboardingView: View {
 
             VStack(spacing: 14) {
                 PermissionRow(screen: false, granted: trusted, action: onGrant)
-                Divider()
+                SettingsRule()
                 PermissionRow(screen: true, granted: screenOK, action: onGrantScreen)
             }
 
-            Divider()
+            SettingsRule()
             HStack(spacing: 16) {
                 Text(trusted ? "Next, choose a model." : "Allow Accessibility in System Settings to continue.")
                     .font(InterfaceFont.secondary).foregroundStyle(.secondary)
@@ -36,7 +36,7 @@ struct OnboardingView: View {
             }
         }
         .font(InterfaceFont.body)
-        .padding(24)
+        .padding(.horizontal, 28).padding(.bottom, 24).padding(.top, 8)
         .frame(width: 520)
         .fixedSize(horizontal: false, vertical: true)
         .onReceive(poll) { _ in
@@ -56,7 +56,7 @@ struct PermissionRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: screen ? "macwindow" : "accessibility")
-                .font(.title3).frame(width: 22).foregroundStyle(.secondary)
+                .font(.system(size: 16)).frame(width: 22).foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             SettingDescription(title: name + (screen ? " (optional)" : " (required)"),
                 detail: screen

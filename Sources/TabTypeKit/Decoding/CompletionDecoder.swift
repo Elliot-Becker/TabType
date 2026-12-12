@@ -47,6 +47,9 @@ public struct DecoderOptions: Sendable, Equatable, Hashable {
 public struct WordScore: Sendable, Equatable, Codable {
     public var text: String
     public var probability: Double
+    /// Store the match alone so replay can reproduce the gate without retaining
+    /// any more of the screen. Optional for pre-existing evaluation reports.
+    public var matchedContext: Bool? = nil
 }
 
 public struct CompletionResult: Sendable, Equatable {
@@ -163,24 +166,87 @@ public enum CompletionDecoder {
 
     /// - Parameter text: everything before the caret, as it should be continued
     ///   (context included). The typed text must be at its very end.
+    /// - Parameter source: Optional structured input for shortening an oversized
+    ///   prompt without breaking the template or cutting the typed word.
     /// - Parameter isCancelled: polled between decode steps; a true result aborts.
     public static func complete(_ text: String, model: TokenModel, options: DecoderOptions = DecoderOptions(),
+                                source: (assembler: PromptAssembler, context: PromptContext)? = nil,
                                 isCancelled: @escaping () -> Bool = { false }) throws -> CompletionResult? {
+        if isCancelled() { throw CancellationError() }
         var split = HealSplit.split(text)
         var promptTokens = model.tokenize(split.prompt, addSpecial: true)
-        // Heal bytes no single token can start (exotic scripts/byte runs): fall back
-        // to continuing the raw text unhealed.
-        if !split.heal.isEmpty, model.vocab.tokens(consistentWith: split.heal[...]).isEmpty {
+        var allowed = split.heal.isEmpty ? nil : model.vocab.tokens(consistentWith: split.heal[...])
+        // A tokenizer without a beginning-of-sequence token has no context to
+        // score a first-word heal. Continue the raw input in that case too.
+        if !split.heal.isEmpty, promptTokens.isEmpty || allowed?.isEmpty == true {
             split = HealSplit(prompt: text, heal: [])
             promptTokens = model.tokenize(text, addSpecial: true)
+            allowed = nil
         }
         guard !promptTokens.isEmpty else { return nil }
 
+        var shortened = false
+        if let source {
+            let limit = promptLimit(model: model, options: options, healBytes: split.heal.count)
+            if promptTokens.count > limit {
+                shortened = true
+                guard let fitted = try fitPrompt(source, model: model, limit: limit, heal: split.heal,
+                                                  isCancelled: isCancelled) else { return nil }
+                promptTokens = fitted
+            }
+        }
+        if isCancelled() { throw CancellationError() }
         var session = Session(model: model, options: options, heal: split.heal,
                               promptLength: promptTokens.count, isCancelled: isCancelled)
         defer { session.dropSequences() }
         let logits = try model.evaluatePrompt(promptTokens)
-        return try session.run(promptLogits: logits)
+        if isCancelled() { throw CancellationError() }
+        guard var result = try session.run(promptLogits: logits, allowed: allowed) else { return nil }
+        // Use only the budgeted, selected screen text. Do not consult omitted
+        // material for oversized prompts or the separate sectioned template.
+        if let source, !shortened, !source.assembler.sections,
+           !PredictionStyle.isMidword(source.context.typedText),
+           let screen = source.assembler.screenText(source.context),
+           ScoredPhrase.matchesContext(result.words, in: screen) {
+            result.words[0].matchedContext = true
+        }
+        return result
+    }
+
+    /// The unified cache also holds generated tokens from every live branch.
+    /// Reserve space for the search, counting at most one token per healed byte.
+    /// Even extreme experimental beam sizes leave half the window for input.
+    private static func promptLimit(model: TokenModel, options: DecoderOptions, healBytes: Int) -> Int {
+        let slots = model.maxSequences - 1
+        let starts = min(slots, options.candidates + (options.hint.isEmpty ? 0 : 1))
+        let first = starts * (healBytes + options.maxTokensPerWord)
+        let extraWords = options.extensionThreshold > 1 ? 0 : max(0, options.maxWords - 1)
+        let tail = min(slots, options.beamWidth) * extraWords * options.maxTokensPerWord
+        return model.contextLength - min(model.contextLength / 2, first + tail)
+    }
+
+    /// Reassemble oversized prompts on the model queue, retaining the original
+    /// template and caret bytes. Ordinary requests never pay for a second pass.
+    private static func fitPrompt(_ source: (assembler: PromptAssembler, context: PromptContext),
+                                  model: TokenModel, limit: Int, heal: [UInt8],
+                                  isCancelled: () -> Bool) throws -> [TokenID]? {
+        var assembler = source.assembler
+        var context = source.context
+        context.clipboard = nil
+        assembler.budgets.customInstructions = min(assembler.budgets.customInstructions, 160)
+        assembler.budgets.screenText = min(assembler.budgets.screenText, 600)
+        while true {
+            if isCancelled() { throw CancellationError() }
+            let smaller = assembler.assemble(context)
+            let next = heal.isEmpty ? HealSplit(prompt: smaller, heal: []) : HealSplit.split(smaller)
+            guard next.heal == heal else { return nil }
+            let tokens = model.tokenize(next.prompt, addSpecial: true)
+            guard !tokens.isEmpty else { return nil }
+            if tokens.count <= limit { return tokens }
+            guard assembler.budgets.typedText > 64 else { return nil }
+            assembler.budgets.typedText = max(64, assembler.budgets.typedText / 2)
+            assembler.budgets.screenText /= 2
+        }
     }
 }
 
@@ -192,6 +258,8 @@ private struct Candidate {
     /// All generated bytes, heal included.
     var bytes: [UInt8] = []
     var pendingHeal: ArraySlice<UInt8>
+    /// Only tokens contributing new bytes count against the suggested word cap.
+    var visibleTokenCount = 0
     /// Hint bytes this candidate still follows (only the hint candidate has any).
     var forced: ArraySlice<UInt8> = []
     var logProbability: Double = 0
@@ -259,9 +327,8 @@ private struct Session {
 
     // MARK: Stage A — first word, candidates in parallel
 
-    mutating func run(promptLogits: Logits) throws -> CompletionResult? {
+    mutating func run(promptLogits: Logits, allowed: [TokenID]?) throws -> CompletionResult? {
         let healSlice = heal[...]
-        let allowed = heal.isEmpty ? nil : vocab.tokens(consistentWith: healSlice)
         let norm = normalizer(promptLogits, allowed: allowed)
         let fanOut = min(options.candidates, model.maxSequences - 1)
         guard fanOut > 0 else { return nil }
@@ -273,6 +340,25 @@ private struct Session {
             .filter { exp(Double(promptLogits.values[Int($0)] - norm)) >= options.minFirstTokenProbability }
         if firsts.isEmpty, let best = firstTokens.first {
             firsts = [best]
+        }
+        // A common short token (" to") can crowd out every token that
+        // already covers what was typed (" tomo"). Give the strongest
+        // complete match one slot until the shorter paths have been tested.
+        if let allowed, fanOut > 1, !firsts.isEmpty,
+           firsts.allSatisfy({ vocab.pieces[Int($0)].count < heal.count }),
+           let covering = LogitMath.topK(promptLogits, k: 1, candidates: allowed, blocked: vocab.blocked,
+                                         matching: { vocab.pieces[Int($0)].count >= heal.count &&
+                                             !vocab.containsNewline($0) }).first {
+            // Test shorter paths relative to that match too. Otherwise a
+            // discarded fragment can still outweigh the full word by itself.
+            let score = promptLogits.values[Int(covering)]
+            firsts = firstTokens.filter {
+                exp(Double(promptLogits.values[Int($0)] - score)) >= options.minFirstTokenProbability
+            }
+            if !firsts.contains(covering) {
+                if firsts.count == fanOut { firsts.removeLast() }
+                firsts.append(covering)
+            }
         }
         var starts = firsts.map { (token: $0, followHint: false) }
         // Keep the ordinary path when it shares an opening token with the hint.
@@ -308,7 +394,16 @@ private struct Session {
             candidates.append(c)
             entries.append(BatchEntry(token: token, position: promptLength, sequence: seq))
         }
+        // Prompt logits expire at the next decode. Keep the probability of
+        // *all* untouched paths, including those pruned by the search.
+        let partials = Set(candidates.filter { !$0.pendingHeal.isEmpty }.map { $0.tokens[0] })
+        let otherMass = !partials.isEmpty ? allowed.map { ids in
+            Double(LogitMath.logSumExp(promptLogits, over: ids.filter { !partials.contains($0) }) - norm)
+        } : nil
         try feed(entries, into: &candidates, indices: Array(candidates.indices))
+        if let otherMass {
+            reweightPrefixes(&candidates, otherMass: otherMass)
+        }
 
         while candidates.contains(where: { !$0.finished }) {
             if isCancelled() { throw CancellationError() }
@@ -333,7 +428,7 @@ private struct Session {
                     }
                     continue
                 }
-                if candidates[i].pendingHeal.isEmpty, candidates[i].tokens.count >= options.maxTokensPerWord + 2 {
+                if candidates[i].pendingHeal.isEmpty, candidates[i].visibleTokenCount >= options.maxTokensPerWord {
                     candidates[i].finished = true
                     candidates[i].hitTokenLimit = true
                     continue
@@ -354,7 +449,10 @@ private struct Session {
         for (i, c) in candidates.enumerated() where !c.hitTokenLimit {
             guard let text = wordText(visibleBytes(c)), paths.insert(c.tokens).inserted else { continue }
             let probability = c.logProbability + c.forcedBoundaryLogProbability
-            let agrees = text.split(whereSeparator: \.isWhitespace).first.map(Self.hintWord) == hintWords.first
+            // "into" and "in to" have different insertions at the caret even
+            // though both continuations spell "to" once whitespace is stripped.
+            let agrees = text.hasPrefix(" ") == (options.hint.first == 0x20)
+                && text.split(whereSeparator: \.isWhitespace).first.map(Self.hintWord) == hintWords.first
             if let j = merged.firstIndex(where: { $0.text == text }) {
                 let previous = candidates[merged[j].index]
                 if probability > previous.logProbability + previous.forcedBoundaryLogProbability { merged[j].index = i }
@@ -563,15 +661,46 @@ private struct Session {
 
     // MARK: Steps
 
+    /// Estimate how plausible the remaining typed bytes are after each short
+    /// first token. The next step in choose() is conditional on matching them,
+    /// so ignoring this evidence would score even a very unlikely "mo" after
+    /// " to" as a certainty. Reuse the first batch without another model call.
+    private mutating func reweightPrefixes(_ candidates: inout [Candidate], otherMass: Double) {
+        var mass = otherMass
+        var evidence: [TokenID: Double] = [:]
+        for c in candidates where !c.pendingHeal.isEmpty {
+            let first = c.tokens[0]
+            // A history hint and the ordinary path may share this token.
+            guard evidence[first] == nil, let logits = c.logits else { continue }
+            let matches = vocab.tokens(consistentWith: c.pendingHeal)
+            let compatible = LogitMath.logSumExp(logits, over: matches)
+            let all = LogitMath.logSumExp(logits, blocked: nil, scratch: &scratch)
+            let adjustment = min(0, Double(compatible - all))
+            evidence[first] = adjustment
+            mass = logAddExp(mass, c.logProbability + adjustment)
+        }
+        guard mass.isFinite else { return }
+        for i in candidates.indices {
+            let first = candidates[i].tokens[0]
+            candidates[i].logProbability += (evidence[first] ?? 0) - mass
+        }
+    }
+
     /// The next token for a candidate: constrained to the remaining heal while it
     /// lasts, greedy afterwards. nil when the model wants to end here.
     mutating func choose(for c: Candidate) -> Choice? {
         guard let logits = c.logits else { return nil }
         if !c.pendingHeal.isEmpty {
             let allowed = vocab.tokens(consistentWith: c.pendingHeal)
-            guard let token = LogitMath.topK(logits, k: 1, candidates: allowed, blocked: vocab.blocked).first else {
-                return nil
-            }
+            // On the extra history path, a single token can straddle the caret
+            // ("pre" + "fer" when the author typed "pref"). Keep its probability
+            // conditional on the actual typed bytes alone, just as on step one.
+            let required = c.pendingHeal + c.forced
+            let token = LogitMath.topK(logits, k: 1, candidates: allowed, blocked: vocab.blocked) { id in
+                let piece = vocab.pieces[Int(id)]
+                return !vocab.containsNewline(id) && (required.starts(with: piece) || piece.starts(with: required))
+            }.first
+            guard let token else { return nil }
             let norm = LogitMath.logSumExp(logits, over: allowed)
             return Choice(token: token, logProbability: Double(logits.values[Int(token)] - norm))
         }
@@ -625,6 +754,7 @@ private struct Session {
             c.pendingHeal = piece.count >= c.pendingHeal.count ? [][...] : c.pendingHeal.dropFirst(piece.count)
         }
         let beyondHeal = piece[healed...]
+        if !beyondHeal.isEmpty { c.visibleTokenCount += 1 }
         if !c.forced.isEmpty, !beyondHeal.isEmpty {
             c.forced = c.forced.starts(with: beyondHeal) ? c.forced.dropFirst(beyondHeal.count) : [][...]
         }
@@ -668,6 +798,8 @@ private struct Session {
 }
 
 private func logAddExp(_ a: Double, _ b: Double) -> Double {
+    if a == -.infinity { return b }
+    if b == -.infinity { return a }
     let m = max(a, b)
     return m + log(exp(a - m) + exp(b - m))
 }

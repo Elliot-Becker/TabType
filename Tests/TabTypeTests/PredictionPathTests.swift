@@ -1,8 +1,47 @@
 import TabTypeKit
 import XCTest
+import CoreGraphics
+import Carbon.HIToolbox
 @testable import TabType
 
 final class PredictionPathTests: XCTestCase {
+    func testRefreshKeepsOnlyAVerifiedDocumentWordEnding() {
+        let text = "Here is the docum"
+        var field = ContextReader.Result(input: text, afterCursor: "", focused: nil, window: nil,
+                                         hasInput: true, hasAccessibleText: true)
+        func keep(_ suffix: String) -> Bool {
+            PredictionText.canKeepWordEnding(suffix, before: text, after: "", field: field)
+        }
+        XCTAssertTrue(keep("ent"))
+        XCTAssertTrue(keep("ent."))
+        XCTAssertFalse(keep("ent for Friday"))
+        XCTAssertFalse(keep(" on"))
+        XCTAssertFalse(keep(""))
+        field.afterCursor = "ent"
+        XCTAssertFalse(keep("ent"))
+        field.afterCursor = ""
+        field.hasSelection = true
+        XCTAssertFalse(keep("ent"))
+        field.hasSelection = false
+        field.input = "I found the docum"
+        XCTAssertFalse(keep("ent"))
+        field.input = text
+        field.hasAccessibleText = false
+        XCTAssertFalse(keep("ent"))
+    }
+
+    func testChatNavigationDoesNotTreatTypingOrPastingAsAThreadSwitch() {
+        for key in [kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket, kVK_ANSI_N, kVK_ANSI_T] {
+            XCTAssertTrue(Engine.isChatNavigation(keyCode: Int64(key), flags: .maskCommand))
+            XCTAssertFalse(Engine.isChatNavigation(keyCode: Int64(key), flags: []))
+        }
+        XCTAssertTrue(Engine.isChatNavigation(keyCode: Int64(kVK_Tab), flags: [.maskControl, .maskShift]))
+        XCTAssertTrue(Engine.isChatNavigation(keyCode: Int64(kVK_ANSI_O), flags: [.maskCommand, .maskShift]))
+        XCTAssertFalse(Engine.isChatNavigation(keyCode: Int64(kVK_Tab), flags: []))
+        XCTAssertFalse(Engine.isChatNavigation(keyCode: Int64(kVK_ANSI_V), flags: .maskCommand))
+        XCTAssertFalse(Engine.isChatNavigation(keyCode: Int64(kVK_LeftArrow), flags: .maskCommand))
+    }
+
     func testRightContextOverlapPreservesOneSpaceAndOnlyWholeWords() {
         XCTAssertEqual(PredictionText.trimSuffixOverlap("ship it on Friday ", afterCursor: " on Friday as planned"), "ship it")
         XCTAssertEqual(PredictionText.trimSuffixOverlap("meet with Sam", afterCursor: "Samuel is coming"), "meet with Sam")

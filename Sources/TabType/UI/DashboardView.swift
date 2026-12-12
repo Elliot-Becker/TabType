@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 struct DashboardView: View {
-    @ObservedObject private var stats = Statistics.shared
+    @ObservedObject var stats: Statistics
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.calendar) private var calendar
     @State private var interval = 7

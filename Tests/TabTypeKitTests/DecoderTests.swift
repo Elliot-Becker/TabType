@@ -67,6 +67,127 @@ final class CompletionDecoderTests: XCTestCase {
         XCTAssertEqual(r.text, "re")
     }
 
+    func testCommonShortTokenCannotCrowdOutTheTypedWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " to", " ", " tomorrow", "modify", " work", "tomo"], rules: [
+            "plan": [" to": 10, " ": 8, " tomorrow": 4],
+            "plan to": [" work": 12, "modify": 0],
+            "plan ": [" work": 14, "tomo": 0],
+        ])
+        let result = try XCTUnwrap(CompletionDecoder.complete("The plan tomo", model: m))
+        XCTAssertEqual(result.text, "rrow")
+        XCTAssertGreaterThan(result.confidence, 0.99)
+        XCTAssertLessThanOrEqual(result.confidence, 1)
+        XCTAssertTrue(m.liveCandidateSequences.isEmpty)
+    }
+
+    func testUnsearchedTokensStillCountAgainstPrefixConfidence() throws {
+        let m = FakeModel(pieces: ["<eos>", " to", " tomato", " tomorrow", "modify", " work"], rules: [
+            "plan": [" to": 10, " tomato": 4, " tomorrow": 4],
+            "plan to": [" work": 14, "modify": 0],
+        ])
+        var options = DecoderOptions()
+        options.candidates = 2
+        let result = try XCTUnwrap(CompletionDecoder.complete("The plan tom", model: m, options: options))
+        XCTAssertEqual(result.text, "ato")
+        XCTAssertEqual(result.confidence, 0.5, accuracy: 0.001)
+    }
+
+    func testStrongMultiTokenWordStillWinsAndHintDoesNotDuplicateItsMass() throws {
+        let m = FakeModel(pieces: ["<eos>", " pre", " preference", "fix", "lude"], rules: [
+            "a": [" pre": 5, " preference": 4],
+            "a pre": ["fix": 7, "lude": 5],
+        ])
+        var options = DecoderOptions()
+        options.hint = Array("ix".utf8)
+        let result = try XCTUnwrap(CompletionDecoder.complete("a pref", model: m, options: options))
+        XCTAssertEqual(result.text, "ix")
+        let prefixWeight = exp(1.0) / (1 + exp(-2.0))
+        XCTAssertEqual(result.confidence, prefixWeight / (1 + prefixWeight), accuracy: 0.001)
+        XCTAssertTrue(result.followsHint)
+    }
+
+    func testReplayingTheTypedPrefixDoesNotExhaustTheWordBudget() throws {
+        // A byte-heavy tokenizer can take many steps to repeat a known prefix.
+        // Only the final "y" needs to be predicted.
+        let pieces = [" d", "e", "f", "i", "n", "i", "t", "e", "l", "y"]
+        var rules: [String: [String: Float]] = [:]
+        var text = "Yes,"
+        for piece in pieces {
+            rules[text] = [piece: 8]
+            text += piece
+        }
+        let m = FakeModel(pieces: ["<eos>"] + Array(Set(pieces)).sorted(), rules: rules)
+        var options = DecoderOptions()
+        options.maxTokensPerWord = 1
+        let result = try XCTUnwrap(CompletionDecoder.complete("Yes, definitel", model: m, options: options))
+        XCTAssertEqual(result.text, "y")
+        XCTAssertEqual(result.generatedTokens, pieces.count)
+        XCTAssertTrue(m.liveCandidateSequences.isEmpty)
+    }
+
+    func testFirstWordWithoutABeginningTokenCanStillBeCompleted() throws {
+        let m = FakeModel(pieces: ["<eos>", "prof", "essional"], rules: ["prof": ["essional": 8]])
+        let result = try XCTUnwrap(CompletionDecoder.complete("prof", model: m))
+        XCTAssertEqual(result.text, "essional")
+    }
+
+    func testOrdinaryContextNeedsOneTokenizationAndKeepsAllInputs() throws {
+        let m = model(["Hi": [" there": 8]])
+        m.contextLength = 4096
+        let assembler = PromptAssembler(template: .base)
+        let input = PromptContext(typedText: "Hi ", screenText: "Meet at noon", clipboard: "Room 2")
+        let text = assembler.assemble(input)
+        let result = try CompletionDecoder.complete(text, model: m, source: (assembler, input))
+        XCTAssertEqual(result?.text, "there")
+        XCTAssertEqual(m.tokenizations, 1)
+        XCTAssertEqual(m.evaluatedPrompt, String(text.dropLast()))
+    }
+
+    func testLongMultilingualContextFitsSearchAndPreservesTemplateAndTypedWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " prefer"], rules: ["I": [" prefer": 8]])
+        m.contextLength = 1024
+        let assembler = PromptAssembler(template: .chatMLNoThink)
+        let input = PromptContext(typedText: String(repeating: "🌎 ", count: 300) + "I pref",
+                                  screenText: String(repeating: "你好 ", count: 450) + "Last message",
+                                  clipboard: "Old clipboard text")
+        let text = assembler.assemble(input)
+        XCTAssertGreaterThan(text.utf8.count, m.contextLength)
+        let result = try XCTUnwrap(CompletionDecoder.complete(text, model: m, source: (assembler, input)))
+        XCTAssertEqual(result.text, "er")
+        XCTAssertLessThanOrEqual(result.promptTokens + 4 * (5 + 8) + 9 * 3 * 8, m.contextLength)
+        XCTAssertTrue(m.evaluatedPrompt.hasPrefix(ModelTemplate.chatMLNoThink.userPrefix))
+        XCTAssertTrue(m.evaluatedPrompt.contains(ModelTemplate.chatMLNoThink.assistantPrefix))
+        XCTAssertTrue(m.evaluatedPrompt.contains("Last message"))
+        XCTAssertFalse(m.evaluatedPrompt.contains("Old clipboard text"))
+        XCTAssertTrue(m.evaluatedPrompt.hasSuffix("🌎 I"))
+        XCTAssertFalse(m.evaluatedPrompt.contains("�"))
+    }
+
+    func testOverBudgetBaseTranscriptKeepsTheLatestTurnAndActualSpeaker() throws {
+        let m = model(["Hi": [" there": 8]])
+        m.contextLength = 1024
+        let assembler = PromptAssembler(template: .base)
+        let messages = String(repeating: "Ren: Some earlier context\n", count: 55) + "Ren: Are you there?"
+        let input = PromptContext(typedText: "Hi ", authorName: "Sam Chen", screenText: messages, isConversation: true)
+        let result = try CompletionDecoder.complete(assembler.assemble(input), model: m, source: (assembler, input))
+        XCTAssertEqual(result?.text, "there")
+        XCTAssertTrue(m.evaluatedPrompt.hasSuffix("Ren: Are you there?\nSam: Hi"))
+        XCTAssertLessThan(m.evaluatedPrompt.utf8.count, m.contextLength)
+    }
+
+    func testSupersededOversizedInputStopsBeforeEvaluatingAnyPrompt() {
+        let m = model(["Hi": [" there": 8]])
+        m.contextLength = 1024
+        let assembler = PromptAssembler(template: .base)
+        let input = PromptContext(typedText: "Hi ", screenText: String(repeating: "🌎", count: 1000))
+        XCTAssertThrowsError(try CompletionDecoder.complete(assembler.assemble(input), model: m,
+            source: (assembler, input), isCancelled: { m.tokenizations > 0 })) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertEqual(m.evaluatedPrompt, "")
+        XCTAssertTrue(m.liveCandidateSequences.isEmpty)
+    }
+
     func testDifferentTokenizationsOfOneWordMerge() throws {
         // " there" directly, or " the" + "re": same visible word, probabilities add.
         let m = model(["Hi": [" there": 2, " the": 2], "the": ["re": 10]])
@@ -233,6 +354,32 @@ final class RetrievalHintTests: XCTestCase {
         let r = try XCTUnwrap(CompletionDecoder.complete("Hi the ", model: m, options: options))
         XCTAssertEqual(r.text, "design")
         XCTAssertFalse(r.followsHint)
+    }
+
+    func testHintCanDivergeOnTheTokenThatFinishesReplayingThePrefix() throws {
+        let m = FakeModel(pieces: ["<eos>", " pre", "fix", "fer"], rules: [
+            "I": [" pre": 8], "I pre": ["fix": 4, "fer": 3.6],
+        ])
+        var options = DecoderOptions()
+        XCTAssertEqual(try CompletionDecoder.complete("I pref", model: m)?.text, "ix")
+        options.hint = Array("er".utf8)
+        let result = try XCTUnwrap(CompletionDecoder.complete("I pref", model: m, options: options))
+        XCTAssertEqual(result.text, "er")
+        XCTAssertTrue(result.followsHint)
+        XCTAssertEqual(result.confidence, 0.4013, accuracy: 0.001)
+        XCTAssertEqual(result.alternatives.first?.text, "ix")
+    }
+
+    func testHistoryRespectsTheDifferenceBetweenFinishingAndStartingAWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " in", " into", " to"], rules: [
+            "We walked": [" in": 4, " into": 3.8], "We walked in": [" to": 8],
+        ])
+        var options = DecoderOptions()
+        options.hint = Array("to".utf8)
+        let result = try XCTUnwrap(CompletionDecoder.complete("We walked in", model: m, options: options))
+        XCTAssertEqual(result.text, "to")
+        XCTAssertEqual(result.alternatives.first?.text, " to")
+        XCTAssertTrue(result.followsHint)
     }
 
     func testIdenticalHintAndNormalPathsDoNotDoubleConfidence() throws {

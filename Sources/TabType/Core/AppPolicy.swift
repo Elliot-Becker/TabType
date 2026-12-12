@@ -30,12 +30,19 @@ struct AppPolicy {
     var isEnabled: Bool = true
     /// Never show/insert in password fields.
     var excludesSecureField: Bool = true
-    /// Whether to feed remembered on-screen context to the model for this app.
-    var includesScreenContext: Bool = true
-    /// When true, screen-memory context is used for this app even if the user hasn't
-    /// globally turned on `useScreenContext` — for chat/messaging apps where reading
-    /// recent conversation is the whole point, matching Cotypist-style behavior.
-    var forceScreenContext: Bool = false
+    /// Keep conversation identity separate from permission to read its messages.
+    /// An isolated chat must still be kept out of generic cross-app reuse.
+    enum ConversationMode { case none, isolated, visibleMessages }
+    var conversationMode: ConversationMode = .none
+    var isConversationApp: Bool { conversationMode != .none }
+    /// An explicit opt-out in a chat must also prevent a fallback to screenshots
+    /// when the user has enabled screen context for their other apps.
+    var includesScreenContext: Bool {
+        isEnabled && !terminalAgentOnly && conversationMode != .isolated
+    }
+    var transcriptViaAX: Bool { includesScreenContext && conversationMode == .visibleMessages }
+    /// Only Accessibility transcripts may bypass the global screenshot toggle.
+    var forceScreenContext: Bool { transcriptViaAX }
     /// Electron/web apps report caret bounds that lag ~0.3-0.5s behind the real
     /// caret during typing. Presentation there must wait for a typing pause (the
     /// Cotypist strategy — observed live): by idle time the bounds have caught up
@@ -44,11 +51,8 @@ struct AppPolicy {
     /// Code editors: suggest only in short chat inputs (sidebar panels), never the
     /// main editor surface — prose autocomplete there fights code completion.
     var chatPanelsOnly: Bool = false
-    /// Read a conversation using AX only. No screenshot fallback: screenshot
-    /// document context is controlled separately by the global opt-in.
-    var transcriptViaAX: Bool = false
-    /// Identifies messaging surfaces even when the user disables transcript reading.
-    var isConversationApp: Bool = false
+    /// A browser's app-level policy is the starting point for website rules.
+    var isBrowser = false
     /// Overrides the default screen-context character budget for this app (nil = use
     /// the global default). Chat apps get a larger budget so more transcript survives.
     var screenContextCap: Int?
@@ -103,6 +107,8 @@ extension AppPolicy {
         case chat = "Chat"
         case document = "Document"
         case codeEditor = "Code editor"
+        case browser = "Browser"
+        case terminal = "Terminal"
         case disabled = "Disabled"
         case standard = "Standard"
     }
@@ -111,9 +117,11 @@ extension AppPolicy {
     /// show through) — powers the badge in the Apps list.
     var profile: Profile {
         if !isEnabled { return .disabled }
+        if terminalAgentOnly { return .terminal }
         if chatPanelsOnly { return .codeEditor }
-        if transcriptViaAX || forceScreenContext { return .chat }
+        if isConversationApp { return .chat }
         if documentProfile { return .document }
+        if isBrowser { return .browser }
         return .standard
     }
 
@@ -123,31 +131,28 @@ extension AppPolicy {
     var summaryLines: [String] {
         guard isEnabled else { return ["Completions are turned off for this app."] }
         var lines: [String] = []
-        if let predictionStyle { lines.append("Prediction style: \(predictionStyle.rawValue.capitalized).") }
-        switch profile {
-        case .chat:
-            lines.append(transcriptViaAX
-                ? "Reads visible messages through the accessibility tree, even with screenshots off."
-                : "Reads nearby text on screen for conversation context.")
-        case .document:
+        if let predictionStyle { lines.append("Uses the \(predictionStyle.rawValue.capitalized) prediction style.") }
+        if isBrowser { lines.append("Applies website rules to the current tab.") }
+        if terminalAgentOnly { lines.append("Shows suggestions only inside an AI agent’s prompt.") }
+        if chatPanelsOnly { lines.append("Shows suggestions only in sidebar chats.") }
+        if documentProfile {
             lines.append("Reads the opening lines of the document and text around the cursor.")
-        case .codeEditor:
-            lines.append("Shows suggestions only in sidebar chats.")
-        case .standard:
-            lines.append(includesScreenContext
-                ? "Reads nearby text on screen if you enable screen context."
-                : "Uses only the text you’re typing.")
-        case .disabled:
-            break
         }
-        let cap = screenContextCap ?? AppPolicyStore.defaultContextCap
-        if includesScreenContext, profile != .codeEditor {
-            lines.append("Uses up to \(cap.formatted()) characters of context\(forceScreenContext ? " (always on for this app)" : "").")
+        let cap = (screenContextCap ?? AppPolicyStore.defaultContextCap).formatted()
+        if transcriptViaAX {
+            lines.append("Uses Accessibility to read visible messages without taking screenshots.")
+            lines.append("Includes up to \(cap) characters of conversation in each prediction.")
+        } else if isConversationApp {
+            lines.append("Conversation reading and screen context are off for this chat.")
+        } else if includesScreenContext {
+            lines.append("If screen context is on, uses up to \(cap) characters near the cursor.")
         }
         if laggyCaret {
             lines.append("Waits for a brief pause to align suggestions with your text.")
         }
-        if insertionStrategy == .paste {
+        if insertion.chunkSize == -1 {
+            lines.append("Types the first word and pastes the rest.")
+        } else if insertion.chunkSize == 0 || (insertion.chunkSize == nil && insertionStrategy == .paste) {
             lines.append("Pastes accepted text.")
         }
         if !allowsMidLine {
@@ -172,8 +177,7 @@ struct AppOverride: Codable, Equatable {
     var disableTabKey: Bool?
     var improveCompatibility: Bool = false
     var customInstructions: String = ""
-    /// Promote/demote conversation reading (AX transcript + always-on screen
-    /// context) for this app. nil = built-in default.
+    /// Read visible messages through Accessibility. nil = built-in default.
     var readConversation: Bool?
     /// "small" / "large" screen-context budget override; nil = default.
     var contextSize: String?
@@ -224,6 +228,8 @@ enum AppPolicyStore {
         "com.callpod.keepermac", "com.lastpass.LastPass",
     ]
 
+    static func isProtected(_ id: String) -> Bool { passwordManagers.contains(id) }
+
     /// Terminals — suggestions only inside an AI agent's prompt (see
     /// `TerminalPrompt`), never at the shell.
     private static let terminals: Set<String> = [
@@ -247,30 +253,26 @@ enum AppPolicyStore {
     ]
     private static let codeEditorBundlePrefixes = ["com.jetbrains."]
 
-    /// Apps with web/Electron composers whose AX bounds can lag the real caret
-    /// typing (observed ~0.5s in Claude Desktop) — inline ghost placement can't be
-    /// trusted there; suggestions render as a bubble above the caret instead.
-    private static let laggyCaretApps: Set<String> = [
+    /// These clients have both chat context and delayed caret updates. Keep the
+    /// two ChatGPT bundle identifiers together across app versions.
+    private static let delayedChatComposers: Set<String> = [
         "com.openai.codex", "com.openai.chat",
         "com.anthropic.claudefordesktop", "com.tinyspeck.slackmacgap",
-        "com.hnc.Discord", "net.whatsapp.WhatsApp", "notion.id", "md.obsidian",
-        "com.microsoft.VSCode", "com.spotify.client", "com.figma.Desktop",
-        "com.microsoft.teams2", "us.zoom.xos",
+        "com.hnc.Discord", "net.whatsapp.WhatsApp",
+        "com.microsoft.teams", "com.microsoft.teams2",
         "org.whispersystems.signal-desktop", "im.riot.app", "im.beeper",
         "Mattermost.Desktop", "org.zulip.zulip-electron", "com.facebook.archon",
     ]
 
-    /// Chat/messaging apps where recent conversation IS the context that matters —
-    /// screen memory is force-enabled here regardless of the global toggle, with a
-    /// larger character budget so more transcript survives into the prompt.
-    private static let chatApps: Set<String> = [
-        "com.anthropic.claudefordesktop", "com.tinyspeck.slackmacgap",
-        "com.hnc.Discord", "com.apple.MobileSMS", "net.whatsapp.WhatsApp",
-        "ru.keepcoder.Telegram", "org.whispersystems.signal-desktop",
-        "com.microsoft.teams2", "com.facebook.archon" /* Messenger */,
-        "im.riot.app" /* Element */, "im.beeper", "Mattermost.Desktop",
-        "org.zulip.zulip-electron", "com.skype.skype", "com.google.Chat",
-    ]
+    private static let laggyCaretApps = delayedChatComposers.union([
+        "notion.id", "md.obsidian", "com.microsoft.VSCode",
+        "com.spotify.client", "com.figma.Desktop", "us.zoom.xos",
+    ])
+
+    private static let chatApps = delayedChatComposers.union([
+        "com.apple.MobileSMS", "ru.keepcoder.Telegram", "org.telegram.desktop",
+        "com.skype.skype", "com.google.Chat",
+    ])
 
     /// Chat context budget (chars of transcript reaching the prompt).
     nonisolated static let chatContextCap = 1400
@@ -287,13 +289,13 @@ enum AppPolicyStore {
         return userLimited ? cap : max(cap, min(captureLookaheadLimit, cap * 3))
     }
 
-    /// Web chat services: a browser tab on one of these hosts gets the full chat
-    /// treatment (AX transcript + always-on context) — the DOM exposes messages
-    /// as accessibility static text, which reads far cleaner than OCR.
+    /// Recognize specific chat services without treating e.g. all of google.com
+    /// or openai.com as chat. Website rules may still turn reading off.
     static let chatDomains: Set<String> = [
         "claude.ai", "chatgpt.com", "chat.openai.com", "gemini.google.com",
         "web.whatsapp.com", "web.telegram.org", "discord.com", "app.slack.com",
-        "messenger.com", "teams.microsoft.com", "chat.google.com", "chat.deepseek.com", "aistudio.google.com",
+        "messenger.com", "teams.microsoft.com", "teams.cloud.microsoft", "teams.live.com",
+        "chat.google.com", "chat.deepseek.com", "aistudio.google.com",
         "poe.com", "perplexity.ai",
     ]
 
@@ -309,22 +311,19 @@ enum AppPolicyStore {
 
     static func policy(forBundleId id: String?) -> AppPolicy {
         guard let id else { return AppPolicy() }
-        if passwordManagers.contains(id) {
+        return policy(forBundleId: id, applying: userOverrides[id])
+    }
+
+    private static func policy(forBundleId id: String, applying override: AppOverride?) -> AppPolicy {
+        if isProtected(id) {
             return AppPolicy(isEnabled: false)
         }
         var policy = AppPolicy()
-        if terminals.contains(id) {
-            policy.terminalAgentOnly = true
-            policy.includesScreenContext = false   // the buffer above is the context
-            policy.allowsMidLine = true            // the prompt box's border follows the caret
-        }
+        policy.isBrowser = ContentAccessPolicy.isBrowser(id)
+        policy.terminalAgentOnly = terminals.contains(id)
         if pasteApps.contains(id) { policy.insertionStrategy = .paste }
         if chatApps.contains(id) {
-            policy.isConversationApp = true
-            policy.forceScreenContext = true
-            policy.screenContextCap = chatContextCap
-            // Chat transcripts read far cleaner from the AX tree than from OCR.
-            policy.transcriptViaAX = true
+            configureChat(&policy, read: true)
         }
         if documentApps.contains(id) {
             policy.documentProfile = true
@@ -347,7 +346,7 @@ enum AppPolicyStore {
         default: break
         }
 
-        if let o = userOverrides[id] {
+        if let o = override {
             if let e = o.enabled { policy.isEnabled = e }
             if let m = o.midLineEnabled { policy.allowsMidLine = m }
             if let d = o.disableTabKey { policy.disableTabKey = d }
@@ -372,34 +371,35 @@ enum AppPolicyStore {
         return policy
     }
 
-    /// The BUILT-IN context budget for an app, ignoring the user's own context
-    /// overrides — powers the honest "Default (N characters)" label in Settings.
+    /// Context budget before applying any user preferences.
     static func builtinContextCap(forBundleId id: String?) -> Int {
         guard let id else { return defaultContextCap }
-        var stripped = userOverrides
-        if var o = stripped[id] {
-            o.readConversation = nil
-            o.contextSize = nil
-            stripped[id] = o
-        }
-        let saved = userOverrides
-        userOverrides = stripped
-        defer { userOverrides = saved }
-        return policy(forBundleId: id).screenContextCap ?? defaultContextCap
+        return policy(forBundleId: id, applying: nil).screenContextCap ?? defaultContextCap
+    }
+
+    /// The value the picker would select if only the context size were reset.
+    static func defaultContextCap(forBundleId id: String) -> Int {
+        var preferences = userOverrides[id]
+        preferences?.contextSize = nil
+        return policy(forBundleId: id, applying: preferences).screenContextCap ?? defaultContextCap
+    }
+
+    private static func configureChat(_ policy: inout AppPolicy, read: Bool) {
+        guard !policy.terminalAgentOnly else { return }
+        policy.conversationMode = read ? .visibleMessages : .isolated
+        if policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
     }
 
     /// The user-facing context knobs (Apps pane): promote any app to full chat
     /// treatment, or resize its context budget.
     private static func applyContextOverrides(_ o: AppOverride, to policy: inout AppPolicy) {
-        if let read = o.readConversation {
-            policy.transcriptViaAX = read
-            policy.forceScreenContext = read
-            policy.isConversationApp = policy.isConversationApp || read
-            if read, policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
+        guard !policy.terminalAgentOnly else { return }
+        if let read = o.readConversation, read || policy.isConversationApp {
+            configureChat(&policy, read: read)
         }
         switch o.contextSize {
         case "small": policy.screenContextCap = 300; policy.userLimitedContext = true
-        case "large": policy.screenContextCap = chatContextCap
+        case "large": policy.screenContextCap = chatContextCap; policy.userLimitedContext = false
         default: break
         }
     }
@@ -418,11 +418,8 @@ enum AppPolicyStore {
         // Built-in web-chat services get the full chat treatment (before user
         // domain overrides, which stay the most specific and win last).
         if chatDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
-            policy.isConversationApp = true
             let read = id.flatMap { userOverrides[$0]?.readConversation } ?? true
-            policy.forceScreenContext = read
-            policy.transcriptViaAX = read
-            if policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
+            configureChat(&policy, read: read)
         }
         let matches = userOverrides.compactMap { key, value -> (String, String, AppOverride)? in
             guard key.hasPrefix("domain:"),
@@ -436,10 +433,11 @@ enum AppPolicyStore {
             return $0.1 < $1.1
         }
         if let (_, _, o) = matches.first {
-            if let e = o.enabled { policy.isEnabled = e }
+            // A website can further restrict an app, never undo an app denial.
+            if o.enabled == false { policy.isEnabled = false }
             if let m = o.midLineEnabled { policy.allowsMidLine = m }
             if let style = o.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) { policy.predictionStyle = style }
-            if let learn = o.learnFromWriting { policy.learnFromWriting = learn }
+            if let learn = o.learnFromWriting, policy.learnFromWriting != false { policy.learnFromWriting = learn }
             if !o.customInstructions.isEmpty {
                 policy.customInstructions = policy.customInstructions.isEmpty
                     ? o.customInstructions

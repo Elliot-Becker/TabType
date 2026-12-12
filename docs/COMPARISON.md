@@ -25,7 +25,7 @@ TabType's design follows Cotypist's, reconstructed from its observable behaviour
 - **Plain prompt layout.** Cotypist wraps prompt parts in delimited, token-budgeted sections; its delimiters are encrypted, and ours measured worse (recall 58.3 → 55.7%). The sectioned layout is kept as an experiment (`--sections`).
 - **Default model.** Qwen3-4B base on 16 GB+ Macs (Cotypist ships its own Gemma 4 E2B quantization). Run locally in TabType, Cotypist's model file was ~50 ms faster but saved 20% fewer characters on the author's writing (1.17 vs 1.46 per case) and 14% fewer on seed-v1 (3.12 vs 3.64), and is a larger file (3.4 vs 2.5 GB).
 - **Thresholds** are tuned on our eval (show: 0.15 at a word boundary, 0.08 mid-word; extend while each word ≥ 0.05) — Cotypist's values couldn't be recovered.
-- **Accessibility fallback** for chats when OCR finds nothing (Cotypist reads chats from the screen only).
+- **Accessibility for supported chats** reads visible conversation text by default. Turn this off per app in Apps. Screenshot text recognition has a separate opt-in.
 
 ### Done differently because there's no Apple Developer account
 - **Updates:** TabType checks its GitHub Releases and installs in place after verifying the release's SHA-256 and code-signing identity (Cotypist uses Sparkle).
@@ -43,7 +43,7 @@ TabType's design follows Cotypist's, reconstructed from its observable behaviour
 
 - **[Sombra](https://github.com/andlsac/Sombra)** — llama.cpp + macOS dictionary completions. Great lightweight approach; TabType shares the llama.cpp foundation and adds screen context above the field, a confidence-gated phrase search, instant Tab chains, and ghost text in the app's own font.
 - **[KeyType](https://github.com/johnbean393/KeyType)** — explores constrained/grammar decoding. Impressive technique; TabType prioritizes context quality and per-app UX parity instead.
-- **cotabby** — focused-window OCR context. TabType narrows it to the area above the field you're typing in, with an accessibility-tree fallback and per-app settings.
+- **cotabby** uses focused-window OCR context. TabType crops around the focused field, ranks nearby lines and supports per-app preferences.
 
 ## TabType vs GitHub Copilot / macOS predictive text
 

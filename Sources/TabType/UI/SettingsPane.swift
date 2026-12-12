@@ -99,3 +99,18 @@ enum SettingsPane: String, CaseIterable, Identifiable, Sendable {
         }
     }
 }
+
+/// One order for keyboard navigation and the visual sidebar. Filtering exposes
+/// matching settings without changing the saved disclosure state.
+enum SidebarItem: Hashable {
+    case pane(SettingsPane)
+    case settings
+
+    static func visible(query: String, expanded: Bool) -> [Self] {
+        let panes = SettingsPane.results(for: query).flatMap(\.1)
+        if !query.isEmpty { return panes.map(Self.pane) }
+        let home = panes.filter(\.isOverview).map(Self.pane)
+        let settings = expanded ? panes.filter { !$0.isOverview }.map(Self.pane) : []
+        return home + [.settings] + settings
+    }
+}

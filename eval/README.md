@@ -231,6 +231,23 @@ Findings:
 v2 numbers use the default decoder (4 candidates, extension 0.3, ≤4 words) and
 show threshold 0.2. Ungated, Gemma 4 E2B reaches 53.6% recall / 3.13 chars per case.
 
+## Paired comparisons with TabType 2.3.0
+
+On Apple silicon, build the release evaluator for commit `3047e699ab9f3bdacb3fa10ee35981c58a8264e6` in a separate checkout and the candidate in the current checkout. Run the following at the candidate root.
+
+```sh
+python3 -I eval/tools/compare_predictions.py \
+  --before ../TabType-2.3.0/.build/release/tabtype-eval \
+  --model /path/to/Qwen3-4B-Base.i1-Q4_K_M.gguf \
+  --out /tmp/tabtype-comparison
+```
+
+The script checks model and fixture hashes, matching evaluation settings and case order. Both builds run on the same Mac. Use `comparison.json` for counts. Look at correct and incorrect first chunks together. Hiding every uncertain suggestion can improve precision while saving less typing. An exact match also misses plausible alternatives.
+
+Keep the 192 seed and 144 holdout examples separate from the targeted checks. The 44 context cases include fields where silence is correct. The eight focused-screen cases provide prepared text. The eight long conversation cases exercise relevance selection with six corrections and two confirmations. None of the model comparisons reads a user's screen. The native Vision test processes an in-memory image separately.
+
+Run inference on a Mac with working Metal support. In verification, the hosted Mac stalled during its first model evaluation. The hosted workflow runs the Swift suite, renders test windows and checks the installer. It does not download model weights. For the native inference tests, place or link the GGUF in the checkout's ignored `models/` folder and run `swift test --filter LlamaIntegrationTests`. The adapter test additionally requires a compatible adapter.
+
 ## Phase 0 baseline (seed-v1, 192 cases)
 
 | | v1 MLX · Qwen3-4B-Instruct 4-bit | llama.cpp greedy spike · Gemma 4 E2B base Q4_K_M |

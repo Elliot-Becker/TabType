@@ -11,9 +11,8 @@ public enum ScreenSelection: String, Sendable, Equatable {
 
 /// Picks which whole lines of over-budget screen text reach the prompt.
 ///
-/// Deterministic and cheap: one pass to collect keywords from the typed text, one
-/// pass to score each line. When no line older than the newest-only window shares
-/// a keyword, the result is exactly the newest-only selection.
+/// Transcripts prioritize the latest turn. For screenshots, the line closest
+/// to the caret can be in the middle of the page. Both keep reading order.
 public enum ScreenContextSelector {
     /// Share of the budget older relevant lines may take; the rest stays newest-first.
     static let relevantShare = 0.5
@@ -22,81 +21,134 @@ public enum ScreenContextSelector {
 
     /// The newest-only cut: the last `budget` characters, starting on a whole line.
     public static func newest(_ text: String, budget: Int) -> String {
+        guard budget > 0 else { return "" }
         guard text.count > budget else { return text }
-        var cut = String(text.suffix(budget))
-        if let newline = cut.firstIndex(of: "\n") { cut = String(cut[cut.index(after: newline)...]) }
-        return cut
+        let cut = text.suffix(budget)
+        if text[text.index(before: cut.startIndex)] != "\n", let newline = cut.firstIndex(of: "\n") {
+            return String(cut[cut.index(after: newline)...])
+        }
+        return String(cut)
     }
 
+    /// - nearestFirst: OCR line indices in order of proximity to the caret.
+    ///   Omit for transcripts. If redaction removed lines, discard stale indices.
     /// - fallback: the newest-only cut to return when no older line is relevant
     ///   (defaults to `newest`; the app passes its own line-based cut).
     public static func select(_ text: String, budget: Int, typedText: String, extraQuery: [String] = [],
+                              nearestFirst: [Int]? = nil,
                               fallback: ((String, Int) -> String)? = nil) -> String {
-        let control = fallback?(text, budget) ?? newest(text, budget: budget)
-        guard text.count > budget else { return control }
+        guard budget > 0 else { return "" }
+        guard text.count > budget else { return text }
+        // Do not bring a superseded answer back into a crowded transcript.
+        // Document labels such as "Destination:" are not speakers.
+        let text = nearestFirst == nil ? removingSupersededTurns(text) : text
+        guard text.count > budget else { return text }
         let lines = text.components(separatedBy: "\n")
-        // Lines the newest-only cut already keeps (it always ends with whole lines).
-        var keptByControl = 0
+        let byDistance = nearestFirst.flatMap { order in
+            order.count == lines.count && Set(order) == Set(lines.indices) ? order : nil
+        }
+        let priority = byDistance ?? Array(lines.indices.reversed())
+        func render(_ indices: Set<Int>) -> String {
+            indices.sorted().map { lines[$0] }.joined(separator: "\n")
+        }
+        var kept = Set<Int>()
         var used = 0
-        for line in lines.reversed() {
-            let cost = line.count + (keptByControl == 0 ? 0 : 1)
-            guard used + cost <= budget else { break }
+        for i in priority {
+            let cost = lines[i].count + (kept.isEmpty ? 0 : 1)
+            guard used + cost <= budget else {
+                if byDistance == nil || kept.isEmpty { break }
+                continue
+            }
             used += cost
-            keptByControl += 1
+            kept.insert(i)
         }
-        let firstKept = lines.count - keptByControl
+        func control() -> String {
+            if let first = byDistance?.first {
+                return kept.isEmpty ? String(lines[first].suffix(budget)) : render(kept)
+            }
+            return fallback?(text, budget) ?? newest(text, budget: budget)
+        }
+        guard let anchor = priority.first(where: { !lines[$0].trimmingCharacters(in: .whitespaces).isEmpty }),
+              kept.contains(anchor) else { return control() }
         let query = keywords(typedText: typedText, extra: extraQuery)
-        guard !query.words.isEmpty || query.partial != nil else { return control }
+        guard !query.words.isEmpty || query.partial != nil else { return control() }
 
-        // Score only lines the newest-only cut drops.
-        var scored: [(index: Int, score: Int)] = []
-        for i in 0..<firstKept {
-            let line = lines[i]
-            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-            let s = score(line, query)
-            if s > 0 { scored.append((i, s)) }
+        // Include near and recent matches so an older mention cannot displace
+        // a more recent correction just because the older one was dropped.
+        var scored: [(index: Int, score: Int, rank: Int)] = []
+        for (rank, i) in priority.enumerated() where i != anchor {
+            let s = score(lines[i], query, skipSpeaker: byDistance == nil)
+            if s > 0 { scored.append((i, s, rank)) }
         }
-        guard !scored.isEmpty else { return control }
-        // Highest score first; newer wins ties.
-        scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index > $1.index }
-
-        var chosen = Set<Int>()
-        var total = 0
-        func cost(_ i: Int) -> Int { lines[i].count + (chosen.isEmpty ? 0 : 1) }
-        // The newest non-empty line always stays.
-        guard let newestIndex = lines.lastIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
-              lines[newestIndex].count <= budget else { return control }
-        chosen.insert(newestIndex); total = lines[newestIndex].count
+        guard scored.contains(where: { !kept.contains($0.index) }) else { return control() }
+        scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.rank < $1.rank }
+        var chosen: Set<Int> = [anchor]
+        var total = lines[anchor].count
         let relevantBudget = Int(Double(budget) * relevantShare)
         var relevantUsed = 0
-        for (i, _) in scored where !chosen.contains(i) {
-            let c = cost(i)
+        for (i, _, _) in scored {
+            let c = lines[i].count + 1
             guard relevantUsed + c <= relevantBudget, total + c <= budget else { continue }
             chosen.insert(i); total += c; relevantUsed += c
         }
-        guard relevantUsed > 0 else { return control }
-        // Fill with the newest lines until the budget runs out.
-        for i in stride(from: newestIndex - 1, through: 0, by: -1) where !chosen.contains(i) {
-            let c = cost(i)
-            guard total + c <= budget else { break }
+        guard relevantUsed > 0 else { return control() }
+        for i in priority where !chosen.contains(i) {
+            let c = lines[i].count + 1
+            guard total + c <= budget else {
+                if byDistance == nil { break }
+                continue
+            }
             chosen.insert(i); total += c
         }
-        return chosen.sorted().map { lines[$0] }.joined(separator: "\n")
+        return render(chosen)
+    }
+
+    /// Only discard a single short statement when its author immediately
+    /// restates it as an explicit correction with the same opening words.
+    /// Preserve replies, different topics, and multi-sentence messages.
+    static func removingSupersededTurns(_ text: String) -> String {
+        guard text.range(of: "correction", options: [.caseInsensitive, .literal]) != nil else { return text }
+        func message(_ line: Substring) -> (speaker: Substring, body: Substring)? {
+            guard let colon = line.prefix(33).firstIndex(of: ":"), colon != line.startIndex else { return nil }
+            let body = line[line.index(after: colon)...]
+            guard body.first == " " else { return nil }
+            return (line[..<colon], body.dropFirst())
+        }
+        var kept: [Substring] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            defer { kept.append(line) }
+            guard let previous = kept.last, let old = message(previous), let new = message(line),
+                  old.speaker == new.speaker, old.body.count <= 160,
+                  !old.body.dropLast().contains(where: { ".!?".contains($0) }) else { continue }
+            let cue = new.body.prefix(12).lowercased()
+            guard cue.hasPrefix("correction: ") || cue.hasPrefix("correction. ") else { continue }
+            let first = tokenize(String(old.body)).map { $0.text.lowercased() }
+            let second = tokenize(String(new.body.dropFirst(12))).map { $0.text.lowercased() }
+            let shared = zip(first, second).prefix(while: { $0 == $1 })
+            if shared.count >= 3, shared.contains(where: { $0.0.count >= 3 && !stopwords.contains($0.0) }) {
+                kept.removeLast()
+            }
+        }
+        return kept.joined(separator: "\n")
     }
 
     struct Query {
         var words: [String: Int]
-        /// The half-typed last word (lowercased, ≥ 3 letters), matched as a prefix.
+        /// A possible partial word or reference (e.g. gate B2 for B22).
         var partial: String?
+        let initials: Set<UInt8>
     }
 
     static func keywords(typedText: String, extra: [String]) -> Query {
         let window = String(typedText.suffix(queryWindow))
-        let endsMidword = !(window.last.map { $0.isWhitespace || $0.isPunctuation } ?? true)
-        var tokens = tokenize(window)
+        let endsMidword = window.last.map { $0.isLetter || $0.isNumber } ?? false
+        let tokens = tokenize(window)
         var partial: String?
-        if endsMidword, let last = tokens.popLast(), last.text.count >= 3, last.text.allSatisfy(\.isLetter) {
-            partial = last.text.lowercased()
+        // A cursor immediately after a word does not mean that word is
+        // unfinished. Keep the exact token in the query as well as its prefix.
+        if endsMidword, let last = tokens.last?.text.lowercased(), !stopwords.contains(last),
+           last.count >= 3 || (last.count >= 2 && last.contains(where: \.isNumber)) {
+            partial = last
         }
         var words: [String: Int] = [:]
         let recentStart = max(0, tokens.count - 12)
@@ -113,26 +165,54 @@ public enum ScreenContextSelector {
             for token in tokenize(value) {
                 let lower = token.text.lowercased()
                 guard lower.count >= 3, !stopwords.contains(lower) else { continue }
-                words[lower] = max(words[lower] ?? 0, 2)
+                words[lower] = max(words[lower] ?? 0, 1)
             }
         }
-        return Query(words: words, partial: partial)
+        var initials = Set(words.keys.compactMap { $0.utf8.first })
+        if let first = partial?.utf8.first { initials.insert(first) }
+        return Query(words: words, partial: partial, initials: initials)
     }
 
-    static func score(_ line: String, _ query: Query) -> Int {
+    static func score(_ line: String, _ query: Query, skipSpeaker: Bool = true) -> Int {
         var seen = Set<String>()
         var total = 0
-        // Skip a "Name:" speaker label so a name alone doesn't make a line relevant.
+        // Only transcripts have speaker labels. A document prefix like
+        // "Destination:" can be the very keyword we're looking for.
         var body = Substring(line)
-        if let colon = line.firstIndex(of: ":"), line.distance(from: line.startIndex, to: colon) <= 32,
+        if skipSpeaker, let colon = line.firstIndex(of: ":"), line.distance(from: line.startIndex, to: colon) <= 32,
            line[line.index(after: colon)...].hasPrefix(" ") {
             body = line[line.index(after: colon)...]
         }
-        for token in tokenize(String(body)) {
-            let lower = token.text.lowercased()
-            guard seen.insert(lower).inserted else { continue }
-            if let w = query.words[lower] { total += w }
-            if let p = query.partial, lower.count > p.count, lower.hasPrefix(p) { total += 2 }
+        func count(_ lower: String) {
+            if let weight = query.words[lower] {
+                if seen.insert(lower).inserted { total += weight }
+            } else if let p = query.partial, lower.count > p.count, lower.hasPrefix(p),
+                      seen.insert(lower).inserted { total += 2 }
+        }
+        // Avoid allocating every word of a long transcript on the typing path.
+        // A plain ASCII line needs only the words whose first byte could match.
+        // Quotes and other scripts retain the shared Unicode tokenizer.
+        let scanned = body.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            guard bytes.allSatisfy({ $0 < 128 && $0 != 39 }) else { return false }
+            var start = 0
+            for end in 0...bytes.count {
+                if end < bytes.count {
+                    let byte = bytes[end]
+                    if (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) { continue }
+                }
+                if start < end {
+                    let initial = bytes[start]
+                    let lower = (65...90).contains(initial) ? initial + 32 : initial
+                    if query.initials.contains(lower) {
+                        count(String(decoding: bytes[start..<end], as: UTF8.self).lowercased())
+                    }
+                }
+                start = end + 1
+            }
+            return true
+        }
+        if scanned != true {
+            for token in tokenize(String(body)) { count(token.text.lowercased()) }
         }
         return total
     }
@@ -144,6 +224,10 @@ public enum ScreenContextSelector {
         var current = ""
         var afterStop = true
         func flush() {
+            // Only an internal apostrophe is accepted below. Trim closing
+            // quotes without allocating a CharacterSet for every screen word.
+            while current.last == "'" { current.removeLast() }
+            if current.hasSuffix("'s") { current.removeLast(2) }
             guard !current.isEmpty else { return }
             tokens.append(Token(text: current, capitalized: current.first?.isUppercase ?? false,
                                 sentenceStart: afterStop))
@@ -151,20 +235,17 @@ public enum ScreenContextSelector {
             current = ""
         }
         for ch in text {
-            if ch.isLetter || ch.isNumber || (ch == "'" && !current.isEmpty) {
+            if ch.isLetter || ch.isNumber {
                 current.append(ch)
+            } else if (ch == "'" || ch == "’") && !current.isEmpty {
+                current.append("'")
             } else {
                 flush()
                 if ch == "." || ch == "!" || ch == "?" || ch == "\n" || ch == ":" { afterStop = true }
             }
         }
         flush()
-        return tokens.map { t in
-            var t = t
-            if t.text.hasSuffix("'s") { t.text.removeLast(2) }
-            t.text = t.text.trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-            return t
-        }.filter { !$0.text.isEmpty }
+        return tokens
     }
 
     static let stopwords: Set<String> = [

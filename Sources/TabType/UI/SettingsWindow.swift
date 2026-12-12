@@ -20,12 +20,37 @@ enum SettingsWindow {
                                                    size: NSSize? = nil, minimum: NSSize? = nil) -> NSWindow {
         let hosting = NSHostingView(rootView: content)
         let initial = size ?? hosting.fittingSize
-        // Let AppKit draw and track all three controls, including their group
-        // hover, Option-click zoom, inactive and full-screen appearances.
+        // A regular unified toolbar opts into the full-size macOS window chrome.
+        // AppKit owns the traffic lights, including its hover glyphs and zoom menu.
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: initial),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.collectionBehavior.insert(.fullScreenPrimary)
+        window.title = title
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.toolbarStyle = .unified
+        let toolbar = NSToolbar(identifier: size == nil ? "Welcome" : "Workspace")
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window.toolbar = toolbar
+        window.backgroundColor = .textBackgroundColor
+        if size != nil, let content = window.contentView {
+            // Run the sidebar up behind the real window controls. Its contents
+            // still start below the toolbar, even in full screen.
+            let material = NSVisualEffectView()
+            material.material = .sidebar
+            material.blendingMode = .behindWindow
+            material.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(material)
+            NSLayoutConstraint.activate([
+                material.widthAnchor.constraint(equalToConstant: SettingsPageLayout.sidebarWidth),
+                material.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                material.topAnchor.constraint(equalTo: content.topAnchor),
+                material.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+        }
         hosting.sizingOptions = []
         hosting.safeAreaRegions = []
         hosting.translatesAutoresizingMaskIntoConstraints = false
@@ -37,9 +62,12 @@ enum SettingsWindow {
             hosting.topAnchor.constraint(equalTo: guide.topAnchor),
             hosting.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
         ])
-        window.contentMinSize = minimum ?? initial
+        let inset = max(0, window.frame.height - window.contentLayoutRect.height)
+        // With full-size content the frame includes the toolbar.
+        let limit = minimum ?? NSSize(width: initial.width, height: initial.height + inset)
+        window.contentMinSize = limit
+        if size == nil { window.setContentSize(limit) }
         window.isReleasedWhenClosed = false
-        window.title = title
         window.animationBehavior = .documentWindow
         let name = size == nil ? "TabType.Welcome" : "TabType.Settings"
         if !window.setFrameUsingName(name) { window.center() }

@@ -35,7 +35,19 @@ jobs:
           openssl version
           bash Scripts/test-update-signatures.sh
       - name: Run the Swift suite
+        env:
+          TABTYPE_LAYOUT_ARTIFACTS: ${{ runner.temp }}/layout
         run: swift test
+      - name: Save the test window renders
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-layout
+          path: ${{ runner.temp }}/layout/*.png
+          if-no-files-found: error
+          retention-days: 5
+      - name: Check the native writing vault with a disposable item
+        timeout-minutes: 3
+        run: TABTYPE_TEST_KEYCHAIN=1 swift test --skip-build --filter WritingSecurityTests.testNativeKeychain
       - name: Exercise a local update with disposable test apps
         run: |
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin

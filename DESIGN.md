@@ -2,7 +2,7 @@
 
 Opening TabType brings up Dashboard after Accessibility is granted. Launching at login keeps the workspace in the background. The menu bar offers Dashboard and Settings separately. Command-comma returns to the last pane visited outside Dashboard.
 
-Keep Dashboard, Statistics and Personalization visible next to the Settings disclosure. Group the remaining panes under Writing, Access & privacy, and Support. Search includes collapsed groups. Keep the interactive writing sample at the end of Setup.
+Keep Dashboard, Statistics and Personalization above the Settings disclosure. Separate Writing, Access & privacy, and Support with fine rules and give each group a spoken name. Expand in place from the top over 280 ms. The chevron follows the reveal. Reduce Motion makes this change immediate. Search includes collapsed groups. Keep the interactive writing sample at the end of Setup.
 
 ## Dashboard
 
@@ -16,19 +16,19 @@ Use a single system accent, monochrome icons, semantic system surfaces, and nati
 
 Use the current macOS menu font as the base for `InterfaceFont`. Keep headings semibold, supporting text at least 12 points, and shortcut hints consistent across Settings, welcome, and floating previews.
 
-Share `PaneArtwork` between sidebar rows and corresponding menu commands. Each 17-point sidebar icon responds once to hover or keyboard selection, returning to rest after 720 to 1,000 ms. Let the current gesture finish before replaying it. Keep menu icons still and disable motion with Reduce Motion. Use SF Symbols for other actions.
+Share `PaneArtwork` between sidebar rows and corresponding menu commands. Each 17-point icon plays when its row is clicked or activated with the keyboard, including a second click on the same selection. Moving the pointer over rows leaves the icons still. Keep menu icons still and disable motion with Reduce Motion. Use SF Symbols for other actions.
 
-Use standard AppKit title bars in Settings and welcome. Let macOS draw and track the three window buttons as a group, including inactive, hover, zoom, and full-screen states.
+Use a regular unified toolbar and hide the duplicate title in Settings and welcome. AppKit draws and tracks the three standard buttons, including their inactive state, hover symbols, zoom menu, clicks and full-screen behavior. Keep the sidebar material continuous behind the buttons.
 
-Keep the outer navigation column at 224 points and let the detail column resize with the window. Native split-view hosting shifted its header outside the content area on the tested macOS build; the ordinary stack keeps the headers inside AppKit's content layout guide without a fixed title-bar spacer. The Apps pane retains its inner resizable list.
+Keep the navigation column at 216 points. Anchor content below the AppKit toolbar, with the pane title, summary and settings sharing the same leading edge. Use 30 points of horizontal padding in the main column and 18 in narrow inspectors. Separate rows with one physical pixel. Put choices at the trailing edge beside their labels and allow long explanations to wrap. Stack only if the control would crowd its label. Apps retains a resizable list with the selected app's details always visible when there are matches.
 
-Verify the built native window in light and dark appearances, at its minimum and normal sizes, with long panes scrolled and search/keyboard navigation exercised. Screenshots are evidence of the tested build only; they do not certify accessibility or prediction quality.
+Verify the built window in both appearances, at its minimum and normal sizes. Exercise long panes, search and keyboard navigation. The Mac workflow renders the test window with fictional activity, a sample profile and fixed app identifiers. Review motion, VoiceOver and live typing separately.
 
 ## Menu bar and typing
 
 Keep the status header short enough to scan while writing. Use the native menu for actions and refresh its commands when it opens. Download progress can change in the header without rebuilding the menu under the keyboard selection.
 
-When a newer release has a disk image and a checksum, show an accent dot on the status button and include the version in its accessible label. The first command below the header opens About. Downloading requires a separate click there. Keep a known update visible across relaunches and failed checks while automatic checks are enabled.
+In builds with an update feed, show Check for Updates directly below the status header. Change that row in place to show a newly available version, add the accent dot to the closed status button, and announce the version in its accessible label. A known update survives relaunch and network failures while automatic checks are enabled. The command opens About. Starting an installation requires a separate click.
 
 Match the host app’s type and baseline for inline suggestions. Reserve glass for floating choices, search and the writing sample. Use the system material fallback on macOS 14 and 15. Respect Reduce Transparency and Reduce Motion. Key hints should reflect remapped keys and apps that reserve Tab. A notice should never look like a suggestion that can be accepted.
 
@@ -39,7 +39,7 @@ Run `swift test` on macOS with Xcode. The layout tests exercise pane selection a
 - Open Dashboard from the menu. Compare seven and thirty days, select individual dates, and confirm accepting a suggestion updates today's counts. Pause in the banner and resume from the menu.
 - With a test update available, inspect the closed menu icon and VoiceOver label. Click the dot and choose Update Available. Verify that About opens without starting a download.
 - Open Settings with ⌘, and search with ⌘F. Try “Model”, “history erase”, a missing result and Escape. Follow a menu link while filtering, then close and reopen Settings.
-- Compare menu and sidebar text and icon weight. Hover over each window button and check that the whole group responds. Check sidebar icon motion with the pointer, arrow keys, and Reduce Motion.
+- Compare menu and sidebar text and icon weight. Check the standard window buttons as a group. Move across sidebar rows without triggering animation, click a row twice and select with the arrow keys. Rapidly open and close Settings, then repeat with Reduce Motion.
 - Check the welcome window before and after granting Accessibility. Continue to Setup with Screen Recording off. Check a model download, cancellation, retry and the loaded name.
 - Inspect the menu with suggestions off, paused globally and paused in one app. Check a long model name and keyboard navigation during a download.
 - In a test document, compare inline text, the floating fallback, word alternatives, emoji tones and a macro. Try remapping accept, reserving Tab for the app, and moving to a display to the left of the primary screen.

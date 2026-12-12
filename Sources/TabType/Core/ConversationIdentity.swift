@@ -11,13 +11,14 @@ struct ConversationIdentity: Equatable, Sendable {
     }
 
     private static let labeledChatApps: Set<String> = [
-        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "org.whispersystems.signal-desktop",
-        "com.microsoft.teams2", "im.riot.app", "im.beeper", "Mattermost.Desktop",
+        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "org.telegram.desktop", "org.whispersystems.signal-desktop",
+        "com.microsoft.teams", "com.microsoft.teams2", "im.riot.app", "im.beeper", "Mattermost.Desktop",
         "org.zulip.zulip-electron", "com.skype.skype", "com.google.Chat",
     ]
 
     private static let labeledChatHosts: Set<String> = [
-        "web.whatsapp.com", "web.telegram.org", "teams.microsoft.com", "chat.google.com",
+        "web.whatsapp.com", "web.telegram.org", "teams.microsoft.com", "teams.cloud.microsoft",
+        "teams.live.com", "chat.google.com",
     ]
 
     private static let genericLabels: Set<String> = [

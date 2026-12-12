@@ -14,6 +14,14 @@ Fork-labelled apps disable release checks and installation unless they also carr
 
 ## In-app updates from this fork
 
+### Confirm the update notification
+
+The installed app controls how an update appears. Version 2.2.2 predates the status dot. Version 2.3.0 includes the dot but can take most of a day to discover a release. To check immediately in either version, use **Settings → About → Check Now**.
+
+On the new build, use **Check for Updates…** in the status menu. Automatic checks are due hourly and a network failure can retry after ten minutes. Test with a simulated newer release and confirm that the command changes in place to **Update Available · [version]…** and the closed icon gains a dot. Opening the command must leave installation to **Download & Install** in About. Verify the two indicators clear after installing the same version and that turning off automatic checks preserves manual checks.
+
+### Eligibility
+
 Builds made with `TABTYPE_UPDATE_REPO=<owner>/<name>` carry a signed `TabTypeUpdateRepo` key and check that repository's GitHub releases instead of upstream. Only the bundle `app.tabtype.TabType` ever updates itself; test copies with other identifiers never do. An update is installed only when all of these hold:
 
 - the release is not a draft or pre-release, its tag is a plain version (`v2.3.0`), and it is newer than the running copy;

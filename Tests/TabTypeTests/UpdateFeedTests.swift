@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import TabType
 
@@ -160,7 +161,7 @@ final class UpdateFeedTests: XCTestCase {
         XCTAssertThrowsError(try UpdateFeed.checkCandidate(wrong, release: release, installedVersion: "2.2.0", channel: forkChannel))
     }
 
-    // MARK: Menu notifications and daily checks
+    // MARK: Menu notifications and automatic checks
 
     private func feed(_ entries: [[String: Any]]) throws -> Data {
         try JSONSerialization.data(withJSONObject: entries)
@@ -242,10 +243,12 @@ final class UpdateFeedTests: XCTestCase {
         let history = UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel)
         XCTAssertTrue(history.isDue(at: now))
         history.record(release, at: now)
-        XCTAssertFalse(history.isDue(at: now.addingTimeInterval(3600)))
-        XCTAssertTrue(history.isDue(at: now.addingTimeInterval(24 * 3600)))
+        XCTAssertFalse(history.isDue(at: now.addingTimeInterval(3599)))
+        XCTAssertTrue(history.isDue(at: now.addingTimeInterval(3600)))
         XCTAssertEqual(UpdateHistory(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).available, release)
-        XCTAssertNil(UpdateHistory(defaults: defaults, currentVersion: "2.3.0", channel: forkChannel).available)
+        let upgraded = UpdateHistory(defaults: defaults, currentVersion: "2.3.0", channel: forkChannel)
+        XCTAssertNil(upgraded.available)
+        XCTAssertTrue(upgraded.isDue(at: now))
         history.automatic = false
         XCTAssertFalse(history.isDue(at: now.addingTimeInterval(24 * 3600)))
         history.record(release, at: now)
@@ -334,6 +337,109 @@ final class UpdateFeedTests: XCTestCase {
         await updater.check()
         XCTAssertEqual(updater.state.availableRelease?.version, "2.3.0")
         XCTAssertNil(Updater(defaults: defaults, currentVersion: "2.2.2", channel: forkChannel).state.availableRelease)
+    }
+
+    @MainActor
+    func testOfflineLaunchRetriesWithoutCheckingOnEveryMenuOpen() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let newer = try feed([release("v2.3.1")])
+        var requests = 0
+        let updater = Updater(defaults: defaults, currentVersion: "2.3.0", channel: forkChannel) { _ in
+            requests += 1
+            if requests == 1 { throw URLError(.notConnectedToInternet) }
+            return newer
+        }
+        let first = try XCTUnwrap(updater.checkIfDue())
+        await first.value
+        guard case .failed = updater.state else { return XCTFail("Expected an offline launch") }
+        let now = Date()
+        XCTAssertNil(updater.checkIfDue(at: now))
+        XCTAssertNil(updater.checkIfDue(at: now.addingTimeInterval(300)))
+        let retry = try XCTUnwrap(updater.checkIfDue(at: now.addingTimeInterval(600)))
+        await retry.value
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(updater.state.availableRelease?.version, "2.3.1")
+        XCTAssertNil(updater.checkIfDue(at: now.addingTimeInterval(1200)))
+    }
+
+    // MARK: Native menu
+
+    @MainActor
+    func testLiveMenuCommandAndStatusBadgeFollowTheSameFutureRelease() async throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let newer = try feed([release("v2.4.0", draft: true), release("v2.3.1")])
+        let current = try feed([release("v2.3.0")])
+        var replies = [newer, Data("offline".utf8), current]
+        let updater = Updater(defaults: defaults, currentVersion: "2.3.0", channel: forkChannel) { _ in
+            replies.removeFirst()
+        }
+        var visits = 0
+        let button = NSButton(frame: NSRect(x: 0, y: 0, width: 36, height: 22))
+        let controller = UpdateMenuController(updater: updater, button: button) { visits += 1 }
+        let command = try XCTUnwrap(controller.item)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(NSMenuItem())
+        menu.addItem(command)
+        menu.addItem(.separator())
+        XCTAssertTrue(controller.badge.isHidden)
+        XCTAssertEqual(command.title, "Check for Updates…")
+
+        let first = try XCTUnwrap(updater.checkIfDue())
+        await first.value
+        button.layoutSubtreeIfNeeded()
+        XCTAssertFalse(controller.badge.isHidden)
+        XCTAssertTrue(button.bounds.contains(controller.badge.frame))
+        XCTAssertEqual(button.accessibilityLabel(), "TabType 2.3.1 update available")
+        XCTAssertTrue(menu.item(at: 1) === command)
+        XCTAssertEqual(command.title, "Update Available · 2.3.1…")
+        XCTAssertTrue(command.isEnabled)
+        XCTAssertNotNil(command.image)
+        menu.performActionForItem(at: 1)
+        XCTAssertEqual(visits, 1)
+        XCTAssertFalse(updater.state.isBusy, "Reviewing a release must never start an install")
+
+        controller.warning = "Paused"
+        await updater.check()
+        XCTAssertFalse(controller.badge.isHidden)
+        XCTAssertEqual(button.toolTip, "TabType 2.3.1 update available\nPaused")
+        XCTAssertEqual(command.title, "Update Available · 2.3.1…")
+        await updater.check()
+        XCTAssertTrue(controller.badge.isHidden)
+        XCTAssertEqual(button.toolTip, "Paused")
+        XCTAssertEqual(command.title, "Check for Updates…")
+        XCTAssertEqual(menu.numberOfItems, 3)
+        XCTAssertTrue(menu.item(at: 1) === command)
+    }
+
+    @MainActor
+    func testMenuChecksOnDemandWithoutEnablingAutomaticChecks() async throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let newer = try feed([release("v2.3.1")])
+        let updater = Updater(defaults: defaults, currentVersion: "2.3.0", channel: forkChannel) { _ in newer }
+        updater.automatic = false
+        var visits = 0
+        let controller = UpdateMenuController(updater: updater, button: nil) { visits += 1 }
+        let menu = NSMenu()
+        menu.addItem(try XCTUnwrap(controller.item))
+        menu.performActionForItem(at: 0)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while updater.state.availableRelease == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(visits, 1)
+        XCTAssertFalse(updater.automatic)
+        XCTAssertEqual(controller.item?.title, "Update Available · 2.3.1…")
+        let disabled = Updater(defaults: defaults, currentVersion: "2.3.0", channel: nil)
+        XCTAssertNil(UpdateMenuController(updater: disabled, button: nil) {}.item)
     }
 }
 

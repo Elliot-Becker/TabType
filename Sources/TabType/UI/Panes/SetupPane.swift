@@ -10,22 +10,17 @@ struct SetupPane: View {
     private var complete: Bool { trusted && models.isLoaded }
 
     var body: some View {
-        Form {
-            Section {
+        SettingsPage {
+            SettingsSection(complete ? "Setup complete" : "Finish setup",
+                            link: PaneLink(title: "Manage Models", destination: .engine)) {
                 PermissionRow(screen: false, granted: trusted) {
                     _ = AccessibilityBridge.requestTrust()
                 }
                 ModelStatusRow()
                 Toggle("Show suggestions", isOn: $settings.isEnabled)
-            } header: {
-                HStack {
-                    Text(complete ? "Setup complete" : "Finish setup").font(InterfaceFont.heading)
-                    Spacer()
-                    PaneLink(title: "Manage Models", destination: .engine)
-                }
             }
 
-            Section {
+            SettingsSection("Optional", link: PaneLink(title: "Review Context", destination: .context)) {
                 PermissionRow(screen: true, granted: screenOK) {
                     _ = ScreenContextProvider.shared.requestPermission()
                 }
@@ -36,12 +31,6 @@ struct SetupPane: View {
                 Toggle(isOn: $settings.disableMacOSPredictiveText) {
                     SettingDescription(title: "Disable macOS predictive text",
                         detail: "Helps prevent duplicate suggestions.")
-                }
-            } header: {
-                HStack {
-                    Text("Optional").font(InterfaceFont.heading)
-                    Spacer()
-                    PaneLink(title: "Review Context", destination: .context)
                 }
             }
 
@@ -57,7 +46,6 @@ struct SetupPane: View {
                 }
             }
         }
-        .formStyle(.grouped)
         .onReceive(poll) { _ in
             trusted = AccessibilityBridge.isTrusted()
             screenOK = ScreenContextProvider.shared.hasPermission()

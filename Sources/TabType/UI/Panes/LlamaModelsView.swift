@@ -96,24 +96,27 @@ struct ModelSettingsView: View {
     @State private var deleting: TabTypeKit.ModelCatalog.Entry?
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("Current model") {
                 ModelStatusRow()
             }
 
-            Section {
-                ForEach(models.entries.filter { !$0.id.hasPrefix("custom:") }, id: \.id) { entry in
-                    row(entry)
+            SettingsSection("Available models") {
+                let offered = models.entries.filter { !$0.id.hasPrefix("custom:") }
+                if offered.isEmpty {
+                    Text(models.catalog.models.isEmpty
+                        ? "The model catalog is unavailable. You can still add a local model below."
+                        : "No catalog models match the \(models.ramGB) GB of memory available on this Mac.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                } else {
+                    ForEach(offered, id: \.id) { entry in row(entry) }
+                    Text("Base models continue your text. Instruct models follow directions more closely but suggest less often.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("Available models").font(InterfaceFont.heading)
-            } footer: {
-                Text("Base models continue your text. Instruct models follow directions more closely but suggest less often.")
-                    .font(InterfaceFont.secondary)
             }
 
             let custom = models.entries.filter { $0.id.hasPrefix("custom:") }
-            Section {
+            SettingsSection("Custom models") {
                 ForEach(custom, id: \.id) { row($0) }
                 HStack {
                     Text(custom.isEmpty ? "Add a trusted .gguf file to the models folder."
@@ -126,11 +129,8 @@ struct ModelSettingsView: View {
                         NSWorkspace.shared.open(models.store.directory)
                     }
                 }
-            } header: {
-                Text("Custom models").font(InterfaceFont.heading)
             }
         }
-        .formStyle(.grouped)
         .confirmationDialog("Delete downloaded model?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), presenting: deleting) { entry in

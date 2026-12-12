@@ -202,9 +202,12 @@ enum UpdateFeed {
 
 typealias UpdateRelease = UpdateFeed.Release
 
-/// Store the last successful check and its result together, so relaunching during
-/// the daily check interval keeps the menu badge. No update binary is cached.
+/// Store the last successful check and its result together, so relaunching
+/// between checks keeps the menu badge. No update binary is cached.
 struct UpdateHistory {
+    static let checkInterval: TimeInterval = 60 * 60
+    static let retryInterval: TimeInterval = 10 * 60
+
     let defaults: UserDefaults
     let currentVersion: String
     let channel: UpdateFeed.Channel?
@@ -240,11 +243,18 @@ struct UpdateHistory {
         return release
     }
 
-    func isDue(at now: Date = Date()) -> Bool {
+    func isDue(at now: Date = Date(), lastFailure: Date? = nil) -> Bool {
         guard automatic else { return false }
+        if let lastFailure {
+            let elapsed = now.timeIntervalSince(lastFailure)
+            return elapsed < 0 || elapsed >= Self.retryInterval
+        }
         guard let last else { return true }
+        // A check that found the version we just installed belongs to the
+        // previous app. Look for any follow-up release on first launch.
+        if let release = last.available, !UpdateFeed.isNewer(release.version, than: currentVersion) { return true }
         let elapsed = now.timeIntervalSince(last.date)
-        return elapsed < 0 || elapsed >= 20 * 3600
+        return elapsed < 0 || elapsed >= Self.checkInterval
     }
 
     func record(_ release: UpdateRelease?, at date: Date = Date()) {

@@ -8,7 +8,15 @@ struct ScreenOCRLayout {
         let confidence: Float
     }
 
+    /// Retain positions as indices only. The smaller prompt budget is applied
+    /// later, after typing supplies a query and the screenshot is gone.
+    struct Reading: Sendable {
+        let text: String
+        let nearestFirst: [Int]
+    }
+
     let region: CGRect
+    let ocrRegion: CGRect
     private let field: CGRect?
     private let caret: CGRect?
     private let column: CGRect?
@@ -52,6 +60,16 @@ struct ScreenOCRLayout {
         } else {
             column = nil
         }
+
+        // Keep a little room for glyphs crossing the column edge. A missing
+        // caret AND field must never turn a focused read into full-window OCR.
+        if let column {
+            let padded = CGRect(x: column.minX - 28, y: region.minY,
+                                width: column.width + 56, height: region.height)
+            ocrRegion = region.intersection(padded)
+        } else {
+            ocrRegion = caretCropped ? .null : region
+        }
     }
 
     /// Vision returns normalized bottom-left coordinates in the actual OCR image.
@@ -62,7 +80,11 @@ struct ScreenOCRLayout {
     }
 
     func context(from lines: [Line], excluding draft: String, cap: Int, columnar: Bool = false) -> String? {
-        guard cap > 0 else { return nil }
+        reading(from: lines, excluding: draft, cap: cap, columnar: columnar)?.text
+    }
+
+    func reading(from lines: [Line], excluding draft: String, cap: Int, columnar: Bool = false) -> Reading? {
+        guard cap > 0, !ocrRegion.isEmpty else { return nil }
         let draftKey = OCRCleaner.normalized(draft)
         let candidates = lines.filter { line in
             let bounds = line.bounds
@@ -75,7 +97,7 @@ struct ScreenOCRLayout {
             let intersectsField = field?.intersects(bounds) ?? false
             if composer, intersectsField { return false }
             if let caret, bounds.minY <= caret.midY && caret.midY <= bounds.maxY { return false }
-            if intersectsField, draftKey.count >= 4 {
+            if intersectsField || field == nil, draftKey.count >= 4 {
                 let key = OCRCleaner.normalized(line.text)
                 if key.count >= 4, draftKey.contains(key) { return false }
             }
@@ -93,17 +115,19 @@ struct ScreenOCRLayout {
         }
         guard let nearest = ranked.first else { return nil }
         if nearest.text.count > cap {
-            return OCRCleaner.clipped(nearest.text, cap: cap, takingTail: true)
+            return Reading(text: OCRCleaner.clipped(nearest.text, cap: cap, takingTail: true), nearestFirst: [0])
         }
-        var selected: [(index: Int, text: String)] = []
+        var selected: [(index: Int, text: String, rank: Int)] = []
         var remaining = cap
         for line in ranked {
             if line.text.count <= remaining {
-                selected.append((line.index, line.text))
+                selected.append((line.index, line.text, selected.count))
                 remaining -= line.text.count + 1
             }
         }
-        return selected.sorted { $0.index < $1.index }.map { $0.text }.joined(separator: "\n")
+        selected.sort { $0.index < $1.index }
+        let nearestFirst = selected.indices.sorted { selected[$0].rank < selected[$1].rank }
+        return Reading(text: selected.map(\.text).joined(separator: "\n"), nearestFirst: nearestFirst)
     }
 
     private func distance(to bounds: CGRect) -> CGFloat {

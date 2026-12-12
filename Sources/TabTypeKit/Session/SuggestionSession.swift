@@ -23,9 +23,14 @@ public struct SuggestionSession: Sendable {
     public struct AcceptOptions: Equatable, Sendable {
         public var includeTrailingPunctuation: Bool
         public var includeTrailingSpace: Bool
-        public init(includeTrailingPunctuation: Bool = false, includeTrailingSpace: Bool = false) {
+        public init(includeTrailingPunctuation: Bool = false, includeTrailingSpace: Bool = false,
+                    afterCursor: String = "") {
             self.includeTrailingPunctuation = includeTrailingPunctuation
+            // In the middle of a line the last space separates the accepted
+            // text from an existing word. Leaving it for another Tab would join
+            // the words and reserve Tab for an invisible suggestion.
             self.includeTrailingSpace = includeTrailingSpace
+                || afterCursor.first?.isLetter == true || afterCursor.first?.isNumber == true
         }
     }
 
@@ -74,8 +79,10 @@ public struct SuggestionSession: Sendable {
     public mutating func typeThrough(_ chars: String) -> String? {
         if let ghost, !chars.isEmpty, ghost.text.hasPrefix(chars), ghost.text.count > chars.count {
             let rest = String(ghost.text.dropFirst(chars.count))
-            self.ghost = nextGhost(rest, isRemainder: ghost.isRemainder)
-            return rest
+            if rest.contains(where: { !$0.isWhitespace }) {
+                self.ghost = nextGhost(rest, isRemainder: ghost.isRemainder)
+                return rest
+            }
         }
         ghost = nil
         return nil
@@ -95,7 +102,7 @@ public struct SuggestionSession: Sendable {
     /// now holds `currentInput`.
     public func evaluate(_ suggestion: String, requestedInput: String, currentInput: String,
                          now: Date = Date()) -> Verdict {
-        guard !suggestion.isEmpty else { return .empty }
+        guard suggestion.contains(where: { !$0.isWhitespace }) else { return .empty }
         if requestedInput != currentInput { return .stale(rekick: !isProtectingRemainder) }
         if isProtectingRemainder { return .held }
         if let accepted = lastAccepted, now.timeIntervalSince(accepted.at) < 3,
