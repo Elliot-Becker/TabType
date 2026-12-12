@@ -18,6 +18,7 @@ final class SettingsLayoutTests: XCTestCase {
         let settings = AppSettings(defaults: fixtures)
         settings.authorName = "Jamie Chen"
         let stats = try makeActivity(in: fixtures)
+        let updater = try makeUpdater(in: fixtures)
         let apps = [
             ("ChatGPT", "com.openai.codex", "bubble.left.and.text.bubble.right"),
             ("Claude", "com.anthropic.claudefordesktop", "asterisk"),
@@ -33,7 +34,7 @@ final class SettingsLayoutTests: XCTestCase {
         let previousActivation = NSApp.activationPolicy()
         if rendering {
             NSApp.setActivationPolicy(.regular)
-            NSApp.activate()
+            if !NSApp.isRunning { NSApp.finishLaunching() }
         }
         let engine = Engine()
         let navigator = SettingsNavigator.shared
@@ -48,7 +49,8 @@ final class SettingsLayoutTests: XCTestCase {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             for size in [SettingsWindow.minimumContentSize, NSSize(width: 860, height: 620), SettingsWindow.normalContentSize] {
                 navigator.pendingSection = .general
-                let view = SettingsView(statistics: stats, runningApps: apps).environmentObject(settings)
+                let view = SettingsView(statistics: stats, updater: updater, runningApps: apps)
+                    .environmentObject(settings)
                     .environmentObject(LlamaModelManager.shared)
                     .environmentObject(engine)
                 let window = SettingsWindow.make(rootView: view)
@@ -57,7 +59,9 @@ final class SettingsLayoutTests: XCTestCase {
                 window.setContentSize(size)
                 if rendering {
                     window.makeKeyAndOrderFront(nil)
+                    window.makeMain()
                     window.makeFirstResponder(nil)
+                    NSApp.activate()
                 }
                 for pane in [SettingsPane.general] + SettingsPane.allCases.filter({ $0 != .general }) {
                     navigator.pendingSection = pane
@@ -80,6 +84,22 @@ final class SettingsLayoutTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// An isolated feed with no request to GitHub and no installable file.
+    private func makeUpdater(in defaults: UserDefaults) throws -> Updater {
+        let channel = UpdateFeed.Channel(repo: "example/TabType", configured: true)
+        let root = "https://github.com/\(channel.repo)/releases"
+        let history = UpdateHistory(defaults: defaults, currentVersion: "2.3.0", channel: channel)
+        history.record(UpdateRelease(version: "2.3.1", tag: "v2.3.1",
+            page: try XCTUnwrap(URL(string: root + "/tag/v2.3.1")),
+            dmg: try XCTUnwrap(URL(string: root + "/download/v2.3.1/TabType-2.3.1.dmg")),
+            size: 1, sha256: String(repeating: "0", count: 64)))
+        let updater = Updater(defaults: defaults, currentVersion: history.currentVersion, channel: channel) { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        XCTAssertEqual(updater.state.availableRelease?.version, "2.3.1")
+        return updater
     }
 
     /// Isolated activity for exercising nonempty charts at both window sizes.
@@ -175,6 +195,37 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertNil(button.toolTip)
     }
 
+    /// Exercise the actual status-bar button in the disposable test session.
+    /// A local test run must leave the developer's menu bar alone.
+    func testHostedStatusButtonWithAnUpdate() throws {
+        guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" else { return }
+        _ = NSApplication.shared
+        let suite = "TabType.Menu." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        defer { NSStatusBar.system.removeStatusItem(status) }
+        let button = try XCTUnwrap(status.button)
+        button.image = NSImage(systemSymbolName: "character.cursor.ibeam", accessibilityDescription: "TabType")
+        let updater = try makeUpdater(in: defaults)
+        var didOpen = false
+        let controller = UpdateMenuController(updater: updater, button: button) { didOpen = true }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(NSMenuItem())
+        menu.addItem(try XCTUnwrap(controller.item))
+        status.menu = menu
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        button.layoutSubtreeIfNeeded()
+        XCTAssertFalse(controller.badge.isHidden)
+        XCTAssertTrue(button.bounds.contains(controller.badge.frame))
+        XCTAssertEqual(button.accessibilityLabel(), "TabType 2.3.1 update available")
+        XCTAssertEqual(status.menu?.item(at: 1)?.title, "Update Available · 2.3.1…")
+        menu.performActionForItem(at: 1)
+        XCTAssertTrue(didOpen)
+        XCTAssertFalse(updater.state.isBusy)
+    }
+
     func testMenuTypographyAndTemplateArtwork() {
         _ = NSApplication.shared
         XCTAssertEqual(InterfaceFont.menu, NSFont.menuFont(ofSize: 0))
@@ -201,6 +252,12 @@ final class SettingsLayoutTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let theme = appearance == .aqua ? "light" : "dark"
         let name = "\(pane.rawValue)-\(theme)-\(Int(size.width)).png"
+        if pane == .general, size == SettingsWindow.normalContentSize {
+            let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+            let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
+            let span = zoom.convert(zoom.bounds, to: nil).midX - close.convert(close.bounds, to: nil).midX
+            print("Window review \(theme) active \(NSApp.isActive) key \(window.isKeyWindow) close \(close.bounds.size) span \(span)")
+        }
         let view = try XCTUnwrap(window.contentView?.superview)
         view.layoutSubtreeIfNeeded()
         let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))

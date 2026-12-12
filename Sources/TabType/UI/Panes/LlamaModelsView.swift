@@ -102,11 +102,17 @@ struct ModelSettingsView: View {
             }
 
             SettingsSection("Available models") {
-                ForEach(models.entries.filter { !$0.id.hasPrefix("custom:") }, id: \.id) { entry in
-                    row(entry)
+                let offered = models.entries.filter { !$0.id.hasPrefix("custom:") }
+                if offered.isEmpty {
+                    Text(models.catalog.models.isEmpty
+                        ? "The model catalog is unavailable. You can still add a local model below."
+                        : "No catalog models match the \(models.ramGB) GB of memory available on this Mac.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                } else {
+                    ForEach(offered, id: \.id) { entry in row(entry) }
+                    Text("Base models continue your text. Instruct models follow directions more closely but suggest less often.")
+                        .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 }
-                Text("Base models continue your text. Instruct models follow directions more closely but suggest less often.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
 
             let custom = models.entries.filter { $0.id.hasPrefix("custom:") }

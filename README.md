@@ -58,7 +58,7 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - Type-through, **word alternatives** (⌃⌥Space), Esc to dismiss — and TabType only *listens* to the keyboard: Tab is taken from the app only while a suggestion is showing
 
 **Context awareness** — suggestions that fit what you're doing
-- Reads the conversation or document **above the field you're typing in** (on-device OCR, like Cotypist) — chats, email, docs — with the accessibility tree as a fallback; captures when you pause, waits for a chat's first capture, and keeps a message's context steady while you type it
+- Supported chat apps and websites use Accessibility to read visible messages by default. Turn off **Settings → Apps → [app] → Read conversation** to exclude that chat app’s messages from context. TabType respects that choice even with screenshots enabled.
 - **Document-aware long-form context**: in writing apps it reads a large window around your cursor *plus* the document's opening lines
 - **Per-app transparency**: Settings → Apps shows exactly what each app gets — and lets you change it
 - **Learns from your writing** (opt-in): an encrypted local index of what you've written nudges suggestions toward your names, phrases and sign-offs; turning it on imports your existing writing history once
@@ -82,7 +82,7 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - **On battery power**: on-demand only, shorter suggestions, or a smaller model
 - **Sync between Macs** via iCloud Drive, end-to-end encrypted with your passphrase
 - **Dashboard** shows your completed words, how often you accepted suggestions and how long they took to appear. Compare 7 or 30 days and pause or resume suggestions from the same window.
-- **In-app updates** for this fork appear as a dot on the menu bar icon. Choose **Update Available** to see the version in About. You decide when to download it. TabType checks the file checksum and app signature before installation.
+- **In-app updates** appear as a dot on the menu bar icon and a versioned command below the status header. Use **Check for Updates…** at any time. Automatic checks run about once an hour when enabled. Choose **Download & Install** in About to begin. TabType verifies the download and app signature before installation.
 
 ## 🔬 What changed in v2.1 — and why
 
@@ -120,7 +120,7 @@ v2.0 worked, but next to Cotypist it felt worse: the ghost sat in the wrong plac
 | Found | Changed |
 |---|---|
 | Context went stale: captures froze while typing and none ran at a pause — Slack had no context for 334 of 406 predictions | Capture 1.1 s after the last keystroke; keep screen context even on a message's first words |
-| OCR read a band around the caret, which lost left-aligned incoming chat bubbles | OCR the area **above the field** you're typing in (≤ 800 pt, the field's column ± 70 pt), the accessibility tree as a fallback |
+| Nearby text could include a sidebar or the unfinished draft | Use visible messages in supported chats. For optional screenshot context, crop around the focused field and prioritize nearby lines before assembling a suggestion. |
 | Context changed under you mid-message, rewriting the prompt (and the model's cache) | Capture when you pause; a message keeps the context it started with, refreshed after 2 s idle, on Return or focus change |
 | The first suggestion in a chat had no context yet | Wait up to 0.3 s for a chat's first capture |
 | "Name: …" conversation framing helped labelled transcripts but hurt OCR text (31.8 → 33.4% chat recall without it) | Frame as a conversation only when the text really is a transcript |
@@ -154,7 +154,7 @@ On real chat, suggestion quality is limited by how predictable people are: about
 
 Enable **Settings → Personalization → Learn from what I write** to reuse your phrasing in the current app or website. In Messages, Slack, and other supported chats, TabType can learn from messages you send when accessibility metadata identifies the conversation. Apps may expose a display name in place of a stable ID, so recipient matching depends on what each app makes available. Per-app choices in **Settings → Apps** override the global learning setting.
 
-Chat context comes from the active composer’s accessibility tree. With screen context enabled, TabType reads text near the caret in supported windows using on-device OCR. Context is refreshed as you change fields, windows, conversations, or browser pages.
+In **Settings → Context**, screenshot text recognition and appearance matching have independent switches. Both require Screen Recording permission. Text recognition uses Apple Vision locally to read nearby document text. Chat context uses Accessibility independently. When you change fields, windows, conversations or browser pages, TabType checks whether the previous context still belongs to your draft.
 
 ## 🆚 How TabType compares
 
@@ -165,7 +165,7 @@ Chat context comes from the active composer’s accessibility tree. With screen 
 | Runs on-device | ✅ | ✅ | ⚠️ mixed |
 | Works in any app (prose) | ✅ | ✅ | ❌ code / single-word |
 | Learns your voice | ✅ | ✅ | ❌ |
-| Screen / conversation context | ✅ OCR + AX fallback | ✅ | ❌ |
+| Screen / conversation context | ✅ Optional OCR and Accessibility chat context | ✅ | ❌ |
 | In-app updates | ✅ GitHub Releases, verified | ✅ | ✅ |
 | Notarized | ❌ (alpha, no paid developer account) | ✅ | ✅ |
 
@@ -179,7 +179,7 @@ There are a few other open-source macOS autocomplete projects — each great in 
 |---|:---:|:---:|:---:|:---:|
 | Open source | ✅ MIT | ✅ | ✅ | ✅ |
 | Inference backend | llama.cpp (Qwen3 base) | llama.cpp | on-device LLM | on-device LLM |
-| Context: screen OCR | ✅ above the field | ✅ | — | ✅ focused window |
+| Context from screen text | ✅ Near the focused field | ✅ | — | ✅ focused window |
 | Context: accessibility-tree fallback | ✅ | — | — | — |
 | Learns from your writing (encrypted index) | ✅ | dictionary | — | — |
 | Phrase search + confidence gate + token healing | ✅ | — | — | — |
@@ -204,7 +204,7 @@ There are a few other open-source macOS autocomplete projects — each great in 
 
 Open **TabType → Dashboard** from the menu bar to see your activity. Each press to accept text counts once, even when you take one suggestion word by word. The daily chart keeps up to 30 days of counts on this Mac without saving what you wrote. It starts with your first suggestion in this version. Your earlier totals stay at the top. **Statistics → Reset Statistics** clears both. Press **⌘,** to return to the last settings pane you used.
 
-Already on this project’s 2.2.2 release? Open **Settings → About → Check Now**. Earlier builds that follow the original project need one manual installation from [this fork’s releases](https://github.com/Elliot-Becker/TabType/releases).
+If you’re running 2.2.2 or 2.3.0 from this project, choose **Settings → About → Check Now**. Older builds that follow the original project need one manual installation from [this fork’s releases](https://github.com/Elliot-Becker/TabType/releases).
 
 **Requirements:** Apple Silicon Mac (M1 or later), macOS 14+.
 
@@ -238,7 +238,7 @@ The pipeline, end to end:
 
 ```
 KeystrokeMonitor (listen-only tap) + HotKeyCenter (Tab etc. while a ghost is up)
-   → ContextReader + local field copy / ScreenContextProvider (OCR above the field)
+   → ContextReader + local field copy / ScreenContextProvider (visible messages or optional nearby OCR)
                                                                    (what you typed + surrounding context)
    → PromptAssembler + ModelTemplate                               (budgeted, cache-friendly prompt)
    → InferenceEngine / LlamaRuntime (llama.cpp, prefix-cached KV)  (local generation, 9-wide beam)

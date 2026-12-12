@@ -525,7 +525,7 @@ struct StatisticsPane: View {
 }
 
 struct UpdatesSection: View {
-    @ObservedObject private var updater = Updater.shared
+    @ObservedObject var updater: Updater
 
     var body: some View {
         SettingsSection("Updates") {
@@ -576,6 +576,8 @@ struct UpdatesSection: View {
 }
 
 struct AboutPane: View {
+    let updater: Updater
+
     var body: some View {
         SettingsPage {
             HStack(spacing: 14) {
@@ -599,7 +601,7 @@ struct AboutPane: View {
                     }
                 }
             }
-            UpdatesSection()
+            UpdatesSection(updater: updater)
             SettingsSection("Privacy") {
                 Label("Suggestions run on this Mac without a TabType account.", systemImage: "lock.shield")
                 Label("Optional iCloud sync shares encrypted settings and saved writing.", systemImage: "icloud")

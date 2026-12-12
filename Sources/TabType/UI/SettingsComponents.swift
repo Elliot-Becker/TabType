@@ -144,19 +144,11 @@ struct SettingsChoice<Value: Hashable>: View {
                 }
             }
             .pickerStyle(.inline)
-        } label: {
-            HStack(spacing: 8) {
-                Text(value)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-            }
-            .font(InterfaceFont.body)
-            .frame(minHeight: 22)
-            .contentShape(Rectangle())
-        }
+        } label: { Text(value).font(InterfaceFont.body) }
         .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .menuIndicator(.visible)
         .fixedSize()
+        .frame(minHeight: 22)
         .accessibilityLabel(title)
         .accessibilityValue(value)
     }

@@ -5,10 +5,12 @@ import TabTypeKit
 
 struct SettingsView: View {
     let statistics: Statistics
+    let updater: Updater
     let runningApps: [AppsSettingsView.RunningApp]?
 
-    init(statistics: Statistics = .shared, runningApps: [AppsSettingsView.RunningApp]? = nil) {
+    init(statistics: Statistics = .shared, updater: Updater = .shared, runningApps: [AppsSettingsView.RunningApp]? = nil) {
         self.statistics = statistics
+        self.updater = updater
         self.runningApps = runningApps
     }
 
@@ -283,7 +285,7 @@ struct SettingsView: View {
         case .apps: AppsSettingsView(runningApps: runningApps)
         case .advanced: AdvancedSettingsView()
         case .statistics: StatisticsPane(stats: statistics)
-        case .about: AboutPane()
+        case .about: AboutPane(updater: updater)
         }
     }
 }
@@ -317,7 +319,8 @@ struct GeneralSettingsView: View {
                     }
                 }
                 SettingsRow("Prediction style", detail: predictionDetail) {
-                    SettingsChoice("Prediction style", selection: $settings.predictionStyle, options: PredictionStyle.allCases.map { ($0, $0.rawValue.capitalized) })
+                    SettingsChoice("Prediction style", selection: $settings.predictionStyle,
+                                   options: PredictionStyle.allCases.map { ($0, $0.rawValue.capitalized) })
                 }
                 SettingsRow("Suggestion length") {
                     SettingsChoice("Suggestion length", selection: $settings.completionLength, options: [
@@ -330,7 +333,8 @@ struct GeneralSettingsView: View {
             }
             SettingsSection("Appearance") {
                 SettingsRow("Suggestion display", detail: settings.suggestionDisplayStyle.explanation) {
-                    SettingsChoice("Suggestion display", selection: $settings.suggestionDisplayStyle, options: SuggestionDisplayStyle.allCases.map { ($0, $0.title) })
+                    SettingsChoice("Suggestion display", selection: $settings.suggestionDisplayStyle,
+                                   options: SuggestionDisplayStyle.allCases.map { ($0, $0.title) })
                     .accessibilityIdentifier("settings.suggestionDisplay")
                 }
                 HStack(spacing: 12) {

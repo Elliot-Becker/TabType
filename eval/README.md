@@ -231,6 +231,25 @@ Findings:
 v2 numbers use the default decoder (4 candidates, extension 0.3, ≤4 words) and
 show threshold 0.2. Ungated, Gemma 4 E2B reaches 53.6% recall / 3.13 chars per case.
 
+## Paired comparisons with TabType 2.3.0
+
+On Apple silicon, build the release evaluator for commit `3047e699ab9f3bdacb3fa10ee35981c58a8264e6` in a separate checkout and the candidate in the current checkout. Run the following at the candidate root.
+
+```sh
+python3 -I eval/tools/compare_predictions.py \
+  --before ../TabType-2.3.0/.build/release/tabtype-eval \
+  --model /path/to/Qwen3-4B-Base.i1-Q4_K_M.gguf \
+  --out /tmp/tabtype-comparison
+```
+
+The script checks model and fixture hashes, matching evaluation settings and case order. Both builds run on the same Mac. Use `comparison.json` for counts. Look at correct and incorrect first chunks together. Hiding every uncertain suggestion can improve precision while saving less typing. An exact match also misses plausible alternatives.
+
+Keep the 192 seed and 144 holdout examples separate from the targeted checks. The 44 context cases include fields where silence is correct. The eight focused-screen cases provide prepared text. The eight long conversation cases exercise relevance selection with six corrections and two confirmations. None of the model comparisons reads a user's screen. The native Vision test processes an in-memory image separately.
+
+To run the comparison in the Mac workflow, include `[benchmark]` in a release branch commit message. The regular build skips this model download. A comparison does not publish a release.
+
+Use `[integration]` to exercise the real inference, cache and model download tests with the catalog's Qwen 3 0.6B model on a disposable Mac. These use synthetic prompts and the same pinned model checksum as the app.
+
 ## Phase 0 baseline (seed-v1, 192 cases)
 
 | | v1 MLX · Qwen3-4B-Instruct 4-bit | llama.cpp greedy spike · Gemma 4 E2B base Q4_K_M |
