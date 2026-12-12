@@ -31,6 +31,17 @@ final class ScreenContextSelectorRegressionTests: XCTestCase {
                        ScreenContextSelector.newest(screen, budget: 64))
     }
 
+    func testFastAndUnicodeMatchingAgreeOnWholeWordsAndPrefixes() {
+        let query = ScreenContextSelector.keywords(typedText: "Trip to Lisbon B2", extra: ["boarding"])
+        for line in ["Gate B22", "boarding LISBON Lisbon", "Lisbon: nothing here", "B2 / B21 / B21",
+                     "Mia: Boarding at b23", "LISBON-B22", "Trip…", "trip", ""] {
+            XCTAssertEqual(ScreenContextSelector.score(line, query),
+                           ScreenContextSelector.score(line + " •", query), line)
+        }
+        XCTAssertGreaterThan(ScreenContextSelector.score("Gate B22", query), 0)
+        XCTAssertEqual(ScreenContextSelector.score("Lisbon: nothing here", query), 0)
+    }
+
     func testOldMentionCannotDisplaceNewerCorrectionOnSameTopic() {
         let latest = "Mia: The elevator is broken.\nSam: What should we do now?"
         let screen = "Mia: The elevator is fixed.\n" + latest

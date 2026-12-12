@@ -10,8 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  # A quick follow-up UI check should not throw away an in-flight model comparison.
-  group: tabtype-mac-${{ github.ref }}-${{ contains(github.event.head_commit.message, '[benchmark]') && github.sha || 'verify' }}
+  group: tabtype-mac-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -38,7 +37,6 @@ jobs:
       - name: Run the Swift suite
         env:
           TABTYPE_LAYOUT_ARTIFACTS: ${{ runner.temp }}/layout
-        timeout-minutes: 6
         run: swift test
       - name: Save the test window renders
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -50,16 +48,6 @@ jobs:
       - name: Check the native writing vault with a disposable item
         timeout-minutes: 3
         run: TABTYPE_TEST_KEYCHAIN=1 swift test --skip-build --filter WritingSecurityTests.testNativeKeychain
-      - name: Check model downloads and resume
-        if: contains(github.event.head_commit.message, '[integration]')
-        timeout-minutes: 5
-        run: TABTYPE_NETWORK_TESTS=1 swift test --skip-build --filter ModelDownloaderNetworkTests
-      - name: Exercise the inference engine and cache on a local model
-        if: contains(github.event.head_commit.message, '[integration]')
-        timeout-minutes: 12
-        run: |
-          swift run tabtype-eval download qwen3-0.6b-base --dir "$PWD/models" > "$RUNNER_TEMP/download.log"
-          swift test --skip-build --filter LlamaIntegrationTests
       - name: Exercise a local update with disposable test apps
         run: |
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -74,37 +62,3 @@ jobs:
           bash Scripts/build.sh app
           ditto -x -k dist/TabType.zip "$RUNNER_TEMP/unpacked"
           codesign --verify --deep --strict "$RUNNER_TEMP/unpacked/TabType.app"
-
-  benchmark:
-    name: Compare suggestions against 2.3.0
-    if: contains(github.event.head_commit.message, '[benchmark]')
-    runs-on: macos-26
-    timeout-minutes: 65
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-          ref: 3047e699ab9f3bdacb3fa10ee35981c58a8264e6
-          path: .build-baseline
-      - name: Build both evaluators
-        run: |
-          (cd .build-baseline && swift build -c release --product tabtype-eval)
-          swift build -c release --product tabtype-eval
-      - name: Compare the same model on fictional cases
-        run: |
-          .build/release/tabtype-eval download qwen3-4b-base --dir "$RUNNER_TEMP/models" > "$RUNNER_TEMP/download.log"
-          python3 -I eval/tools/compare_predictions.py \
-            --model "$RUNNER_TEMP/models/Qwen3-4B-Base.i1-Q4_K_M.gguf" \
-            --before .build-baseline/.build/release/tabtype-eval \
-            --out "$RUNNER_TEMP/quality"
-      - name: Save the comparison
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: prediction-quality
-          path: ${{ runner.temp }}/quality/*.json
-          if-no-files-found: error
-          retention-days: 7

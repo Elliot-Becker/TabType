@@ -246,9 +246,7 @@ The script checks model and fixture hashes, matching evaluation settings and cas
 
 Keep the 192 seed and 144 holdout examples separate from the targeted checks. The 44 context cases include fields where silence is correct. The eight focused-screen cases provide prepared text. The eight long conversation cases exercise relevance selection with six corrections and two confirmations. None of the model comparisons reads a user's screen. The native Vision test processes an in-memory image separately.
 
-To run the comparison in the Mac workflow, include `[benchmark]` in a release branch commit message. The regular build skips this model download. A comparison does not publish a release.
-
-Use `[integration]` to exercise the real inference, cache and model download tests with the catalog's Qwen 3 0.6B model on a disposable Mac. These use synthetic prompts and the same pinned model checksum as the app.
+Run inference on a Mac with working Metal support. In verification, the hosted Mac stalled during its first model evaluation. The hosted workflow runs the Swift suite, renders test windows and checks the installer. It does not download model weights. For the native inference tests, place or link the GGUF in the checkout's ignored `models/` folder and run `swift test --filter LlamaIntegrationTests`. The adapter test additionally requires a compatible adapter.
 
 ## Phase 0 baseline (seed-v1, 192 cases)
 

@@ -136,6 +136,7 @@ public enum ScreenContextSelector {
         var words: [String: Int]
         /// A possible partial word or reference (e.g. gate B2 for B22).
         var partial: String?
+        let initials: Set<UInt8>
     }
 
     static func keywords(typedText: String, extra: [String]) -> Query {
@@ -167,7 +168,9 @@ public enum ScreenContextSelector {
                 words[lower] = max(words[lower] ?? 0, 1)
             }
         }
-        return Query(words: words, partial: partial)
+        var initials = Set(words.keys.compactMap { $0.utf8.first })
+        if let first = partial?.utf8.first { initials.insert(first) }
+        return Query(words: words, partial: partial, initials: initials)
     }
 
     static func score(_ line: String, _ query: Query, skipSpeaker: Bool = true) -> Int {
@@ -180,18 +183,36 @@ public enum ScreenContextSelector {
            line[line.index(after: colon)...].hasPrefix(" ") {
             body = line[line.index(after: colon)...]
         }
-        // Ranking only needs lowercase words. Split the common case in one
-        // pass without building per-character strings or capitalization flags.
-        let tokens: [String]
-        if body.contains("'") || body.contains("’") {
-            tokens = tokenize(String(body)).map { $0.text.lowercased() }
-        } else {
-            tokens = body.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        func count(_ lower: String) {
+            if let weight = query.words[lower] {
+                if seen.insert(lower).inserted { total += weight }
+            } else if let p = query.partial, lower.count > p.count, lower.hasPrefix(p),
+                      seen.insert(lower).inserted { total += 2 }
         }
-        for lower in tokens {
-            guard seen.insert(lower).inserted else { continue }
-            if let w = query.words[lower] { total += w }
-            else if let p = query.partial, lower.count > p.count, lower.hasPrefix(p) { total += 2 }
+        // Avoid allocating every word of a long transcript on the typing path.
+        // A plain ASCII line needs only the words whose first byte could match.
+        // Quotes and other scripts retain the shared Unicode tokenizer.
+        let scanned = body.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            guard bytes.allSatisfy({ $0 < 128 && $0 != 39 }) else { return false }
+            var start = 0
+            for end in 0...bytes.count {
+                if end < bytes.count {
+                    let byte = bytes[end]
+                    if (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) { continue }
+                }
+                if start < end {
+                    let initial = bytes[start]
+                    let lower = (65...90).contains(initial) ? initial + 32 : initial
+                    if query.initials.contains(lower) {
+                        count(String(decoding: bytes[start..<end], as: UTF8.self).lowercased())
+                    }
+                }
+                start = end + 1
+            }
+            return true
+        }
+        if scanned != true {
+            for token in tokenize(String(body)) { count(token.text.lowercased()) }
         }
         return total
     }
