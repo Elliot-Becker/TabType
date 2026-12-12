@@ -341,6 +341,25 @@ private struct Session {
         if firsts.isEmpty, let best = firstTokens.first {
             firsts = [best]
         }
+        // A common short token (" to") can crowd out every token that
+        // already covers what was typed (" tomo"). Give the strongest
+        // complete match one slot until the shorter paths have been tested.
+        if let allowed, fanOut > 1, !firsts.isEmpty,
+           firsts.allSatisfy({ vocab.pieces[Int($0)].count < heal.count }),
+           let covering = LogitMath.topK(promptLogits, k: 1, candidates: allowed, blocked: vocab.blocked,
+                                         matching: { vocab.pieces[Int($0)].count >= heal.count &&
+                                             !vocab.containsNewline($0) }).first {
+            // Test shorter paths relative to that match too. Otherwise a
+            // discarded fragment can still outweigh the full word by itself.
+            let score = promptLogits.values[Int(covering)]
+            firsts = firstTokens.filter {
+                exp(Double(promptLogits.values[Int($0)] - score)) >= options.minFirstTokenProbability
+            }
+            if !firsts.contains(covering) {
+                if firsts.count == fanOut { firsts.removeLast() }
+                firsts.append(covering)
+            }
+        }
         var starts = firsts.map { (token: $0, followHint: false) }
         // Keep the ordinary path when it shares an opening token with the hint.
         // Two continuations can begin with the same tokenizer fragment.
@@ -375,7 +394,16 @@ private struct Session {
             candidates.append(c)
             entries.append(BatchEntry(token: token, position: promptLength, sequence: seq))
         }
+        // Prompt logits expire at the next decode. Keep the probability of
+        // *all* untouched paths, including those pruned by the search.
+        let partials = Set(candidates.filter { !$0.pendingHeal.isEmpty }.map { $0.tokens[0] })
+        let otherMass = !partials.isEmpty ? allowed.map { ids in
+            Double(LogitMath.logSumExp(promptLogits, over: ids.filter { !partials.contains($0) }) - norm)
+        } : nil
         try feed(entries, into: &candidates, indices: Array(candidates.indices))
+        if let otherMass {
+            reweightPrefixes(&candidates, otherMass: otherMass)
+        }
 
         while candidates.contains(where: { !$0.finished }) {
             if isCancelled() { throw CancellationError() }
@@ -633,6 +661,31 @@ private struct Session {
 
     // MARK: Steps
 
+    /// Estimate how plausible the remaining typed bytes are after each short
+    /// first token. The next step in choose() is conditional on matching them,
+    /// so ignoring this evidence would score even a very unlikely "mo" after
+    /// " to" as a certainty. Reuse the first batch without another model call.
+    private mutating func reweightPrefixes(_ candidates: inout [Candidate], otherMass: Double) {
+        var mass = otherMass
+        var evidence: [TokenID: Double] = [:]
+        for c in candidates where !c.pendingHeal.isEmpty {
+            let first = c.tokens[0]
+            // A history hint and the ordinary path may share this token.
+            guard evidence[first] == nil, let logits = c.logits else { continue }
+            let matches = vocab.tokens(consistentWith: c.pendingHeal)
+            let compatible = LogitMath.logSumExp(logits, over: matches)
+            let all = LogitMath.logSumExp(logits, blocked: nil, scratch: &scratch)
+            let adjustment = min(0, Double(compatible - all))
+            evidence[first] = adjustment
+            mass = logAddExp(mass, c.logProbability + adjustment)
+        }
+        guard mass.isFinite else { return }
+        for i in candidates.indices {
+            let first = candidates[i].tokens[0]
+            candidates[i].logProbability += (evidence[first] ?? 0) - mass
+        }
+    }
+
     /// The next token for a candidate: constrained to the remaining heal while it
     /// lasts, greedy afterwards. nil when the model wants to end here.
     mutating func choose(for c: Candidate) -> Choice? {
@@ -745,6 +798,8 @@ private struct Session {
 }
 
 private func logAddExp(_ a: Double, _ b: Double) -> Double {
+    if a == -.infinity { return b }
+    if b == -.infinity { return a }
     let m = max(a, b)
     return m + log(exp(a - m) + exp(b - m))
 }

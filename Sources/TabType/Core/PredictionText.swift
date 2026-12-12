@@ -1,4 +1,13 @@
 enum PredictionText {
+    /// A refresh may leave a visible word ending alone, never a prediction
+    /// about the next word or a phrase that used earlier screen context.
+    static func canKeepWordEnding(_ suggestion: String, before: String, after: String,
+                                  field: ContextReader.Result) -> Bool {
+        guard field.hasAccessibleText, !field.hasSelection, field.input == before, field.afterCursor == after,
+              before.last?.isLetter == true, suggestion.first?.isLetter == true else { return false }
+        return suggestion.drop(while: { $0.isLetter }).allSatisfy { ".,!?;:…".contains($0) }
+    }
+
     static func splitsWord(before: String, after: String) -> Bool {
         isWordCharacter(before.last) && isWordCharacter(after.first)
     }

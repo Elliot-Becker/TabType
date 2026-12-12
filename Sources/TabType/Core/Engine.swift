@@ -1,6 +1,7 @@
 import AppKit
 import TabTypeKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Combine
 
 /// Central orchestrator: wires keystrokes → context → prediction → ghost-text
@@ -227,10 +228,7 @@ final class Engine: ObservableObject {
             recordWriting(sent, draft: draft, as: .message)
         }
         writingDraft = nil
-        buffer = ""
-        dropPendingEdits()
         resetConversationContext()
-        clearSuggestion()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
             guard !PowerMonitor.shared.shouldPauseCapture, ContentAccessPolicy.isCurrent(origin) else { return }
             ScreenContextProvider.shared.refreshIfStale(origin: origin, afterSend: true)
@@ -311,12 +309,15 @@ final class Engine: ObservableObject {
         return true
     }
 
-    /// Some chats reuse the exact same composer after sending or switching
-    /// threads. Invalidate its old text immediately, before the delayed refresh.
+    /// A chat app can reuse a single field for two threads. If the new field
+    /// has no readable value, the old keystrokes cannot be its text.
     private func resetConversationContext() {
+        buffer = ""
+        dropPendingEdits()
+        inlineCommand.cancel()
+        clearSuggestion()
+        pauseCapture?.cancel()
         ScreenContextProvider.shared.discardHistory()
-        cancelContextWait()
-        lastPredictedRequest = nil
         lastReq = nil
         lastReqOrigin = nil
         lastPrewarmRequest = nil
@@ -342,9 +343,21 @@ final class Engine: ObservableObject {
             // Keep an accepted phrase stable, but discard the continuation
             // computed against an older conversation, even for that phrase.
             self.lookahead = nil
+            let requested = self.lastPredictedRequest != nil
             self.lastPredictedRequest = nil
             guard !self.session.isProtectingRemainder,
-                  waiting || self.currentSuggestion != nil || !self.buffer.isEmpty || self.inFlight != nil else { return }
+                  waiting || self.currentSuggestion != nil || requested || self.inFlight != nil else { return }
+            // A screenshot can arrive just as the writer is about to press
+            // Tab. Keep a visible word ending only in an unchanged document.
+            // A chat, a new selection or an unreadable field always rechecks.
+            if !origin.isConversation, self.lastReq?.screenRevision == nil, self.overlay.isVisible,
+               let anchor = self.suggestionAnchor, let suggestion = self.currentSuggestion,
+               AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host).documentProfile,
+               ContentAccessPolicy.isCurrent(anchor.origin) {
+                let field = ContextReader.gather(origin: origin, fallbackBuffer: "", inputChars: self.expectedLimit)
+                if PredictionText.canKeepWordEnding(suggestion, before: anchor.before, after: anchor.after,
+                                                     field: field) { return }
+            }
             self.clearSuggestion()
             Log.shared.debug("engine.fresh_screen_context_for")
             self.schedulePrediction()
@@ -445,11 +458,11 @@ final class Engine: ObservableObject {
                 let hadSuggestion = self.currentSuggestion != nil
                 if !origin.isConversation { self.refreshWritingDraft(in: origin) }
                 self.watchForSend(in: origin)
-                self.dropPendingEdits()   // a click can move the caret
                 let unknownConversation = origin.isConversation && origin.conversation == nil
                 if unknownConversation {
                     self.resetConversationContext()
-                    self.clearSuggestion()
+                } else {
+                    self.dropPendingEdits()   // a click can move the caret
                 }
                 // Even without a ghost, a click can move text focus (e.g. web
                 // navigation) — the accessory button must follow.
@@ -474,13 +487,11 @@ final class Engine: ObservableObject {
                         // Electron apps (caret offset reads nil on both sides).
                         if self.currentSuggestion != nil {
                             self.clearSuggestion()
-                            self.lastPredictedRequest = nil
                         }
                     }
                     guard self.currentSuggestion != nil else { return }
                     if beforeCaret != AccessibilityBridge.caretOffset(of: now.element) {
                         self.clearSuggestion()
-                        self.lastPredictedRequest = nil
                     }
                 }
             }
@@ -959,6 +970,13 @@ final class Engine: ObservableObject {
                 return .swallow
             }
         }
+        // Back, forward and new-chat shortcuts can reuse the same text field
+        // without a focus notification. They are navigation, not empty edits.
+        if origin.isConversation, origin.conversation == nil,
+           Self.isChatNavigation(keyCode: keyCode, flags: flags) {
+            resetConversationContext()
+            return .passthrough
+        }
         // Navigation / editing keys that invalidate a shown suggestion but pass through.
         let navKeys: Set<Int64> = [36, 76, 123, 124, 125, 126, 116, 121, 115, 119] // enter, arrows, page/home/end
         if navKeys.contains(keyCode) {
@@ -971,6 +989,17 @@ final class Engine: ObservableObject {
             return .passthrough
         }
         return .notControl
+    }
+
+    nonisolated static func isChatNavigation(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        if flags.contains(.maskControl), keyCode == kVK_Tab { return true }
+        guard flags.contains(.maskCommand) else { return false }
+        switch Int(keyCode) {
+        case kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket, kVK_ANSI_N, kVK_ANSI_T: return true
+        case kVK_ANSI_O: return flags.contains(.maskShift)
+        case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow: return flags.contains(.maskAlternate)
+        default: return false
+        }
     }
 
     // MARK: - Editing
@@ -2177,7 +2206,6 @@ final class Engine: ObservableObject {
         let insertPolicy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
         guard let field = currentFieldText(in: origin, policy: insertPolicy) else { return false }
         guard !field.hasSelection, field.input == anchor.before, field.afterCursor == anchor.after else {
-            lastPredictedRequest = nil
             clearSuggestion()
             return false
         }
@@ -2235,7 +2263,6 @@ final class Engine: ObservableObject {
             guard let actual = self.currentFieldText(in: origin, policy: insertPolicy) else { return }
             guard !actual.hasSelection, !actual.hasAccessibleText
                    || (actual.input == anchor.before && actual.afterCursor == anchor.after) else {
-                self.lastPredictedRequest = nil
                 self.clearSuggestion()
                 return
             }
@@ -2319,14 +2346,9 @@ final class Engine: ObservableObject {
         seedRead?.cancel()
         labsTimer?.cancel()
         fieldObserver = nil
-        pendingPlacement = nil
-        inFlight = nil
-        deferredWhileInFlight = false
-        lastPredictedRequest = nil
         pauseCapture?.cancel()
         prewarmTask?.cancel()
         lastPrewarmRequest = nil
-        cancelContextWait()
         fieldRead = nil
         pendingKeys.removeAll()
         buffer = ""
@@ -2351,6 +2373,11 @@ final class Engine: ObservableObject {
         debounceWork?.cancel()
         scheduleToken += 1   // invalidate any in-flight host-publish poll
         if !keepGeneration {
+            // Dismissal ends the intent to predict. In particular, a context
+            // refresh must not revive a dismissed ghost, and a backspace
+            // after typing through a word may revisit the very same request.
+            lastPredictedRequest = nil
+            cancelContextWait()
             router.cancelInFlight()
             inFlight = nil
             deferredWhileInFlight = false

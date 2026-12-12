@@ -67,6 +67,45 @@ final class CompletionDecoderTests: XCTestCase {
         XCTAssertEqual(r.text, "re")
     }
 
+    func testCommonShortTokenCannotCrowdOutTheTypedWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " to", " ", " tomorrow", "modify", " work", "tomo"], rules: [
+            "plan": [" to": 10, " ": 8, " tomorrow": 4],
+            "plan to": [" work": 12, "modify": 0],
+            "plan ": [" work": 14, "tomo": 0],
+        ])
+        let result = try XCTUnwrap(CompletionDecoder.complete("The plan tomo", model: m))
+        XCTAssertEqual(result.text, "rrow")
+        XCTAssertGreaterThan(result.confidence, 0.99)
+        XCTAssertLessThanOrEqual(result.confidence, 1)
+        XCTAssertTrue(m.liveCandidateSequences.isEmpty)
+    }
+
+    func testUnsearchedTokensStillCountAgainstPrefixConfidence() throws {
+        let m = FakeModel(pieces: ["<eos>", " to", " tomato", " tomorrow", "modify", " work"], rules: [
+            "plan": [" to": 10, " tomato": 4, " tomorrow": 4],
+            "plan to": [" work": 14, "modify": 0],
+        ])
+        var options = DecoderOptions()
+        options.candidates = 2
+        let result = try XCTUnwrap(CompletionDecoder.complete("The plan tom", model: m, options: options))
+        XCTAssertEqual(result.text, "ato")
+        XCTAssertEqual(result.confidence, 0.5, accuracy: 0.001)
+    }
+
+    func testStrongMultiTokenWordStillWinsAndHintDoesNotDuplicateItsMass() throws {
+        let m = FakeModel(pieces: ["<eos>", " pre", " preference", "fix", "lude"], rules: [
+            "a": [" pre": 5, " preference": 4],
+            "a pre": ["fix": 7, "lude": 5],
+        ])
+        var options = DecoderOptions()
+        options.hint = Array("ix".utf8)
+        let result = try XCTUnwrap(CompletionDecoder.complete("a pref", model: m, options: options))
+        XCTAssertEqual(result.text, "ix")
+        let prefixWeight = exp(1.0) / (1 + exp(-2.0))
+        XCTAssertEqual(result.confidence, prefixWeight / (1 + prefixWeight), accuracy: 0.001)
+        XCTAssertTrue(result.followsHint)
+    }
+
     func testReplayingTheTypedPrefixDoesNotExhaustTheWordBudget() throws {
         // A byte-heavy tokenizer can take many steps to repeat a known prefix.
         // Only the final "y" needs to be predicted.
