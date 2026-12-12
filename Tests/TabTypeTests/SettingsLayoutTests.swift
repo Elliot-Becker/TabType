@@ -42,6 +42,7 @@ final class SettingsLayoutTests: XCTestCase {
                     XCTAssertEqual(defaults.string(forKey: "settings.lastPane"), pane.rawValue, context)
                     let content = window.contentLayoutRect
                     let root = try XCTUnwrap(window.contentView)
+                    try captureIfRequested(window, pane: pane, size: size, appearance: appearance)
                     let field = try XCTUnwrap(findSearch(in: root), "Native settings search field in " + context)
                     let frame = field.convert(field.bounds, to: nil)
                     XCTAssertGreaterThan(frame.width, 0)
@@ -85,6 +86,11 @@ final class SettingsLayoutTests: XCTestCase {
             defer { window.close() }
             window.contentView?.layoutSubtreeIfNeeded()
             XCTAssertTrue(window.styleMask.contains([.titled, .closable, .miniaturizable, .resizable]))
+            XCTAssertEqual(window.toolbarStyle, .unified)
+            XCTAssertNotNil(window.toolbar)
+            XCTAssertEqual(window.titleVisibility, .hidden)
+            XCTAssertTrue(window.titlebarAppearsTransparent)
+            XCTAssertTrue(window.styleMask.contains(.fullSizeContentView))
             for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
                 let button = try XCTUnwrap(window.standardWindowButton(type))
                 XCTAssertFalse(button.isHidden)
@@ -128,6 +134,24 @@ final class SettingsLayoutTests: XCTestCase {
             XCTAssertFalse(bounds.isEmpty, pane.rawValue)
             XCTAssertTrue(rect.contains(bounds), pane.rawValue)
         }
+    }
+
+    /// Render only this test window on GitHub's disposable macOS runner.
+    /// Never read the desktop, the active app or a developer's real settings.
+    private func captureIfRequested(_ window: NSWindow, pane: SettingsPane, size: NSSize,
+                                    appearance: NSAppearance.Name) throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["GITHUB_ACTIONS"] == "true", let directory = env["TABTYPE_LAYOUT_ARTIFACTS"],
+              size == SettingsWindow.normalContentSize || size == SettingsWindow.minimumContentSize else { return }
+        let folder = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let theme = appearance == .aqua ? "light" : "dark"
+        let name = "\(pane.rawValue)-\(theme)-\(Int(size.width)).png"
+        let view = try XCTUnwrap(window.contentView?.superview)
+        view.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: folder.appendingPathComponent(name))
     }
 
     private func findSearch(in view: NSView) -> NSTextField? {

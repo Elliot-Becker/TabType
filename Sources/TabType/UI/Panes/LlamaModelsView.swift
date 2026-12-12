@@ -96,24 +96,21 @@ struct ModelSettingsView: View {
     @State private var deleting: TabTypeKit.ModelCatalog.Entry?
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("Current model") {
                 ModelStatusRow()
             }
 
-            Section {
+            SettingsSection("Available models") {
                 ForEach(models.entries.filter { !$0.id.hasPrefix("custom:") }, id: \.id) { entry in
                     row(entry)
                 }
-            } header: {
-                Text("Available models").font(InterfaceFont.heading)
-            } footer: {
                 Text("Base models continue your text. Instruct models follow directions more closely but suggest less often.")
-                    .font(InterfaceFont.secondary)
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
 
             let custom = models.entries.filter { $0.id.hasPrefix("custom:") }
-            Section {
+            SettingsSection("Custom models") {
                 ForEach(custom, id: \.id) { row($0) }
                 HStack {
                     Text(custom.isEmpty ? "Add a trusted .gguf file to the models folder."
@@ -126,11 +123,8 @@ struct ModelSettingsView: View {
                         NSWorkspace.shared.open(models.store.directory)
                     }
                 }
-            } header: {
-                Text("Custom models").font(InterfaceFont.heading)
             }
         }
-        .formStyle(.grouped)
         .confirmationDialog("Delete downloaded model?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), presenting: deleting) { entry in

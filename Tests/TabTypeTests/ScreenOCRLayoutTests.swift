@@ -80,4 +80,67 @@ final class ScreenOCRLayoutTests: XCTestCase {
             visionBounds: CGRect(x: 0.2, y: 0.5, width: 0.3, height: 0.25), imageRegion: imageRegion)
         XCTAssertEqual(bounds, CGRect(x: -800, y: 245, width: 300, height: 125))
     }
+
+    func testFocusedOCRRequiresAnAnchorAndExcludesSidebarsBeforeRecognition() {
+        let missing = ScreenOCRLayout(window: window, field: nil, caret: nil, caretCropped: true)
+        XCTAssertTrue(missing.ocrRegion.isEmpty)
+        XCTAssertNil(missing.context(from: [line("An unrelated open document.", x: -600, y: 250)],
+                                     excluding: "", cap: 300))
+        let offscreen = ScreenOCRLayout(window: window,
+            field: CGRect(x: 500, y: 600, width: 400, height: 100),
+            caret: CGRect(x: 560, y: 620, width: 1, height: 18), caretCropped: true)
+        XCTAssertTrue(offscreen.ocrRegion.isEmpty)
+
+        let field = CGRect(x: -690, y: 690, width: 480, height: 110)
+        let layout = ScreenOCRLayout(window: window, field: field, caret: nil, caretCropped: true)
+        XCTAssertGreaterThan(layout.ocrRegion.minX, -800)
+        XCTAssertLessThan(layout.ocrRegion.maxX, -100)
+        XCTAssertLessThan(layout.ocrRegion.minX, field.minX)
+        XCTAssertGreaterThan(layout.ocrRegion.maxX, field.maxX)
+        XCTAssertEqual(layout.ocrRegion.maxY, field.minY)
+        let normalized = CGRect(x: 0.25, y: 0, width: 0.5, height: 0.1)
+        let bounds = ScreenOCRLayout.windowBounds(visionBounds: normalized, imageRegion: layout.ocrRegion)
+        XCTAssertEqual(bounds.midX, field.midX)
+        XCTAssertEqual(bounds.maxY, field.minY)
+    }
+
+    func testScreenshotKeepsNearbyFactThroughTheSmallerPromptBudget() throws {
+        let field = CGRect(x: -720, y: 100, width: 610, height: 680)
+        let caret = CGRect(x: -660, y: 490, width: 1, height: 20)
+        let layout = ScreenOCRLayout(window: window, field: field, caret: caret, caretCropped: true)
+        let capture = try XCTUnwrap(layout.reading(from: [
+            line("Old address in Lisbon.", x: -660, y: 180),
+            line("Meet in the west lobby.", x: -660, y: 460),
+            line("I'm writing my reply.", x: -660, y: 490),
+            line("The side entrance is closed.", x: -660, y: 540),
+            line("Related articles you might enjoy.", x: -660, y: 670),
+            line("News from our other offices.", x: -660, y: 710),
+        ], excluding: "I'm writing my reply.", cap: 180))
+        let near = "Meet in the west lobby.\nThe side entrance is closed."
+        XCTAssertGreaterThan(capture.text.count, near.count)
+        // Both the first read before typing and the query-aware second read must preserve proximity.
+        for typed: String? in [nil, "Thanks, I will "] {
+            XCTAssertEqual(ScreenContextProvider.cut(capture.text, cap: near.count, typed: typed,
+                nearestFirst: capture.nearestFirst), near)
+        }
+        let relevant = ScreenContextProvider.cut(capture.text, cap: near.count, typed: "Lisbon",
+            nearestFirst: capture.nearestFirst)
+        XCTAssertEqual(relevant, "Old address in Lisbon.\nMeet in the west lobby.")
+    }
+
+    func testCaretOnlyReadingDropsDraftAndChromeButKeepsShortReferences() {
+        let caret = CGRect(x: -500, y: 590, width: 1, height: 20)
+        let layout = ScreenOCRLayout(window: window, field: nil, caret: caret, caretCropped: true)
+        let result = layout.context(from: [
+            line("Meet at the airport.", x: -600, y: 300),
+            line("Gate B22", x: -600, y: 330),
+            line("Today 3:45 PM", x: -600, y: 360),
+            line("Reply   Forward  Archive", x: -600, y: 390),
+            line("Jump to latest", x: -600, y: 420),
+            line("Type a message…", x: -600, y: 450),
+            line("I'll be there soon", x: -600, y: 550),
+        ], excluding: "I'll be there soon\nThanks", cap: 300)
+        XCTAssertEqual(result, "Meet at the airport.\nGate B22")
+        XCTAssertEqual(OCRCleaner.readableLine("Please type a message first."), "Please type a message first.")
+    }
 }

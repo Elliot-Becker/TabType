@@ -105,6 +105,28 @@ final class SuggestionSessionTests: XCTestCase {
         XCTAssertNil(s.ghost)
     }
 
+    func testTypingTheLastVisibleWordDoesNotReserveTabForAnInvisibleSpace() {
+        var session = SuggestionSession()
+        session.register("can meet ", isNew: true)
+        _ = session.accept(whole: false, options: defaults)
+        XCTAssertNil(session.typeThrough(" meet"))
+        XCTAssertNil(session.ghost)
+        XCTAssertFalse(session.isProtectingRemainder)
+        XCTAssertEqual(session.evaluate(" ", requestedInput: "can meet", currentInput: "can meet"), .empty)
+    }
+
+    func testWordAcceptanceKeepsARequiredSeparatorBeforeExistingText() {
+        var session = SuggestionSession()
+        session.register("meet ", isNew: true)
+        let after = "tomorrow?"
+        let accepted = session.accept(whole: false, options: .init(afterCursor: after))
+        XCTAssertEqual("Can we " + (accepted?.insert ?? "") + after, "Can we meet tomorrow?")
+        XCTAssertNil(session.ghost)
+        XCTAssertFalse(SuggestionSession.AcceptOptions(afterCursor: " tomorrow?").includeTrailingSpace)
+        XCTAssertFalse(SuggestionSession.AcceptOptions(afterCursor: "?").includeTrailingSpace)
+        XCTAssertTrue(SuggestionSession.AcceptOptions(afterCursor: "2027").includeTrailingSpace)
+    }
+
     func testClearReleasesTheHold() {
         var s = SuggestionSession()
         s.register("at it", isNew: true)

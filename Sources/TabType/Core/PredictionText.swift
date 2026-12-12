@@ -9,16 +9,24 @@ enum PredictionText {
         guard let first = after.first, !first.isNewline, !suggestion.isEmpty else { return suggestion }
         let rightHasSpace = after.count != afterCursor.count
         let clean = String(suggestion.reversed().drop(while: { $0.isWhitespace }).reversed())
-        let limit = min(80, clean.count, after.count)
-        if limit > 0 {
+        func removingOverlap(from candidate: String) -> String? {
+            let limit = min(80, candidate.count, after.count)
             for length in stride(from: limit, through: 1, by: -1) {
                 let overlap = after.prefix(length)
-                guard clean.hasSuffix(overlap) else { continue }
-                let rest = clean.dropLast(length)
+                guard candidate.hasSuffix(overlap) else { continue }
+                let rest = candidate.dropLast(length)
                 guard !isWordCharacter(rest.last) || !isWordCharacter(overlap.first),
                       !isWordCharacter(overlap.last) || !isWordCharacter(after.dropFirst(length).first) else { continue }
                 return rightHasSpace ? String(rest.reversed().drop(while: { $0.isWhitespace }).reversed()) : String(rest)
             }
+            return nil
+        }
+        if let trimmed = removingOverlap(from: clean) { return trimmed }
+        // A predicted sentence ending may differ from the punctuation already
+        // in the document. Keep the original "on Friday?" after "on Friday.".
+        if first.isLetter || first.isNumber, let last = clean.last, ".,!?;:…".contains(last) {
+            let words = clean.reversed().drop(while: { ".,!?;:…".contains($0) }).reversed()
+            if let trimmed = removingOverlap(from: String(words)) { return trimmed }
         }
         return rightHasSpace ? clean : suggestion
     }

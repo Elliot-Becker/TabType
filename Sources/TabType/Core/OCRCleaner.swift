@@ -10,10 +10,13 @@ enum OCRCleaner {
     private static let chrome: NSRegularExpression = {
         let patterns = [
             #"\d{1,2}:\d{2}(\s?[AP]M)?"#,
-            #"(?:today|yesterday)( at \d{1,2}:\d{2}(\s?[AP]M)?)?"#,
+            #"(?:today|yesterday)( (?:at )?\d{1,2}:\d{2}(\s?[AP]M)?)?"#,
             #"(?:a few seconds|a minute|\d+\s*(?:second|minute|hour|day|week)s?) ago"#,
-            #"active now|last seen .{0,30}|\d+ new messages?"#,
+            #"active now|last seen .{0,30}|\d+ (?:new |unread )?messages?"#,
             #".{1,30} is typing(?:…|\.{3})|(?:seen|read|delivered) by .{1,40}"#,
+            #"reply(?: reply all)? forward(?: archive)?|jump to (?:present|latest)"#,
+            #"(?:type|write|send) a message(?:…|\.{3})?|start a (?:new )?(?:thread|chat)"#,
+            #"open in (?:a )?new (?:window|tab)|press (?:return|enter) to send"#,
         ]
         return try! NSRegularExpression(pattern: "^(?:" + patterns.joined(separator: "|") + ")$",
                                         options: [.caseInsensitive])
@@ -33,8 +36,12 @@ enum OCRCleaner {
         let hasUnspacedScript = unspacedScript.firstMatch(in: text, range: range) != nil
         let ending = text.reversed().drop(while: { "\"'’”)]»".contains($0) }).first
         let hasPunctuation = ending.map { ".!?,;:…。！？，；：｡؟".contains($0) } == true
-        let hasProse = text.split(separator: " ").count >= 3
-        return hasUnspacedScript || hasPunctuation || hasProse ? text : nil
+        let words = text.split(separator: " ")
+        // Short facts like "Gate B22" and "Room 12A" are often the only
+        // place a reference is shown. Keep ordinary two-word controls filtered.
+        let hasReference = words.count == 2 && words[1].contains(where: \.isNumber)
+            && words[1].contains(where: \.isLetter)
+        return hasUnspacedScript || hasPunctuation || words.count >= 3 || hasReference ? text : nil
     }
 
     static func clean(_ lines: [String]) -> String {
@@ -78,6 +85,7 @@ enum OCRCleaner {
     }
 
     static func clipped(_ text: String, cap: Int, takingTail: Bool) -> String {
+        guard cap > 0 else { return "" }
         guard text.count > cap else { return text }
         if takingTail {
             let part = text.suffix(cap)

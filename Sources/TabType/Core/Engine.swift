@@ -2167,7 +2167,8 @@ final class Engine: ObservableObject {
         }
         let options = SuggestionSession.AcceptOptions(
             includeTrailingPunctuation: settings.includeTrailingPunctuation,
-            includeTrailingSpace: settings.includeTrailingSpace)
+            includeTrailingSpace: settings.includeTrailingSpace,
+            afterCursor: field.afterCursor)
         let accepted = session.text ?? ""
         guard let (toInsert, remainder) = session.accept(whole: whole, options: options) else {
             Log.shared.debug("engine.accept_nothing_to_accept")

@@ -67,6 +67,31 @@ final class CompletionDecoderTests: XCTestCase {
         XCTAssertEqual(r.text, "re")
     }
 
+    func testReplayingTheTypedPrefixDoesNotExhaustTheWordBudget() throws {
+        // A byte-heavy tokenizer can take many steps to repeat a known prefix.
+        // Only the final "y" needs to be predicted.
+        let pieces = [" d", "e", "f", "i", "n", "i", "t", "e", "l", "y"]
+        var rules: [String: [String: Float]] = [:]
+        var text = "Yes,"
+        for piece in pieces {
+            rules[text] = [piece: 8]
+            text += piece
+        }
+        let m = FakeModel(pieces: ["<eos>"] + Array(Set(pieces)).sorted(), rules: rules)
+        var options = DecoderOptions()
+        options.maxTokensPerWord = 1
+        let result = try XCTUnwrap(CompletionDecoder.complete("Yes, definitel", model: m, options: options))
+        XCTAssertEqual(result.text, "y")
+        XCTAssertEqual(result.generatedTokens, pieces.count)
+        XCTAssertTrue(m.liveCandidateSequences.isEmpty)
+    }
+
+    func testFirstWordWithoutABeginningTokenCanStillBeCompleted() throws {
+        let m = FakeModel(pieces: ["<eos>", "prof", "essional"], rules: ["prof": ["essional": 8]])
+        let result = try XCTUnwrap(CompletionDecoder.complete("prof", model: m))
+        XCTAssertEqual(result.text, "essional")
+    }
+
     func testDifferentTokenizationsOfOneWordMerge() throws {
         // " there" directly, or " the" + "re": same visible word, probabilities add.
         let m = model(["Hi": [" there": 2, " the": 2], "the": ["re": 10]])
@@ -233,6 +258,32 @@ final class RetrievalHintTests: XCTestCase {
         let r = try XCTUnwrap(CompletionDecoder.complete("Hi the ", model: m, options: options))
         XCTAssertEqual(r.text, "design")
         XCTAssertFalse(r.followsHint)
+    }
+
+    func testHintCanDivergeOnTheTokenThatFinishesReplayingThePrefix() throws {
+        let m = FakeModel(pieces: ["<eos>", " pre", "fix", "fer"], rules: [
+            "I": [" pre": 8], "I pre": ["fix": 4, "fer": 3.6],
+        ])
+        var options = DecoderOptions()
+        XCTAssertEqual(try CompletionDecoder.complete("I pref", model: m)?.text, "ix")
+        options.hint = Array("er".utf8)
+        let result = try XCTUnwrap(CompletionDecoder.complete("I pref", model: m, options: options))
+        XCTAssertEqual(result.text, "er")
+        XCTAssertTrue(result.followsHint)
+        XCTAssertEqual(result.confidence, 0.4013, accuracy: 0.001)
+        XCTAssertEqual(result.alternatives.first?.text, "ix")
+    }
+
+    func testHistoryRespectsTheDifferenceBetweenFinishingAndStartingAWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " in", " into", " to"], rules: [
+            "We walked": [" in": 4, " into": 3.8], "We walked in": [" to": 8],
+        ])
+        var options = DecoderOptions()
+        options.hint = Array("to".utf8)
+        let result = try XCTUnwrap(CompletionDecoder.complete("We walked in", model: m, options: options))
+        XCTAssertEqual(result.text, "to")
+        XCTAssertEqual(result.alternatives.first?.text, " to")
+        XCTAssertTrue(result.followsHint)
     }
 
     func testIdenticalHintAndNormalPathsDoNotDoubleConfidence() throws {

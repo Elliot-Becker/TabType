@@ -9,11 +9,93 @@ final class AppPolicyTests: XCTestCase {
         await MainActor.run { AppPolicyStore.userOverrides = [:] }
     }
 
-    func testOpenAIComposersUseConservativeCaretPolicy() {
+    func testChatGPTIsAChatOnDesktopAndOnTheWeb() {
         for id in ["com.openai.codex", "com.openai.chat"] {
             let p = AppPolicyStore.policy(forBundleId: id)
+            XCTAssertEqual(p.profile, .chat, id)
+            XCTAssertTrue(p.isConversationApp, id)
+            XCTAssertTrue(p.transcriptViaAX, id)
+            XCTAssertTrue(p.includesScreenContext, id)
+            XCTAssertEqual(p.screenContextCap, AppPolicyStore.chatContextCap, id)
             XCTAssertTrue(p.laggyCaret, id)
             XCTAssertFalse(p.allowsMidLine, id)
+        }
+        for host in ["chatgpt.com", "www.chatgpt.com", "chat.openai.com"] {
+            let p = AppPolicyStore.policy(forBundleId: "company.thebrowser.dia", host: host)
+            XCTAssertEqual(p.profile, .chat, host)
+            XCTAssertTrue(p.transcriptViaAX, host)
+            XCTAssertEqual(p.screenContextCap, AppPolicyStore.chatContextCap, host)
+        }
+        for id in ["com.openai.codex.helper", "com.example.chat"] {
+            XCTAssertEqual(AppPolicyStore.policy(forBundleId: id).profile, .standard)
+        }
+        for host in ["openai.com", "chatgpt.com.example.org", "notchatgpt.com"] {
+            let p = AppPolicyStore.policy(forBundleId: "company.thebrowser.dia", host: host)
+            XCTAssertEqual(p.profile, .browser, host)
+            XCTAssertFalse(p.transcriptViaAX, host)
+        }
+    }
+
+    func testChatOptOutKeepsConversationIsolationAndPreventsScreenshotFallback() {
+        let off = AppOverride(readConversation: false)
+        AppPolicyStore.userOverrides = [
+            "com.openai.codex": off, "com.apple.Safari": off, "domain:chat.openai.com": off,
+        ]
+        for p in [
+            AppPolicyStore.policy(forBundleId: "com.openai.codex"),
+            AppPolicyStore.policy(forBundleId: "com.apple.Safari", host: "chatgpt.com"),
+            AppPolicyStore.policy(forBundleId: "com.google.Chrome", host: "chat.openai.com"),
+        ] {
+            XCTAssertEqual(p.profile, .chat)
+            XCTAssertTrue(p.isConversationApp)
+            XCTAssertFalse(p.transcriptViaAX)
+            XCTAssertFalse(p.forceScreenContext)
+            XCTAssertFalse(p.includesScreenContext)
+            XCTAssertTrue(p.summaryLines.contains { $0.contains("screenshots are off") })
+        }
+        // An ordinary page still follows the separate global screen setting.
+        let ordinary = AppPolicyStore.policy(forBundleId: "com.apple.Safari", host: "example.org")
+        XCTAssertEqual(ordinary.profile, .browser)
+        XCTAssertTrue(ordinary.includesScreenContext)
+        XCTAssertFalse(ordinary.forceScreenContext)
+    }
+
+    func testChatAliasesAndRecipientMetadataAgree() {
+        for id in ["com.microsoft.teams", "com.microsoft.teams2", "ru.keepcoder.Telegram", "org.telegram.desktop"] {
+            XCTAssertEqual(AppPolicyStore.policy(forBundleId: id).profile, .chat, id)
+            XCTAssertTrue(ConversationIdentity.supports(bundleId: id, pageURL: nil), id)
+        }
+        for host in ["teams.microsoft.com", "teams.cloud.microsoft", "teams.live.com"] {
+            XCTAssertEqual(AppPolicyStore.policy(forBundleId: "com.apple.Safari", host: host).profile, .chat, host)
+            XCTAssertTrue(ConversationIdentity.supports(bundleId: "com.apple.Safari",
+                pageURL: URL(string: "https://\(host)/")), host)
+        }
+    }
+
+    func testTerminalAndBrowserHaveDistinctPolicies() {
+        AppPolicyStore.userOverrides = ["com.apple.Terminal": AppOverride(readConversation: true)]
+        let terminal = AppPolicyStore.policy(forBundleId: "com.apple.Terminal")
+        XCTAssertEqual(terminal.profile, .terminal)
+        XCTAssertTrue(terminal.terminalAgentOnly)
+        XCTAssertFalse(terminal.transcriptViaAX)
+        XCTAssertFalse(terminal.includesScreenContext)
+        XCTAssertTrue(terminal.summaryLines.contains { $0.contains("agent") })
+        XCTAssertEqual(AppPolicyStore.policy(forBundleId: "company.thebrowser.dia").profile, .browser)
+        XCTAssertEqual(AppPolicyStore.policy(forBundleId: "com.microsoft.VSCode").profile, .codeEditor)
+    }
+
+    func testAppDenialsWinOverWebsiteAllows() {
+        let enable = AppOverride(enabled: true)
+        AppPolicyStore.userOverrides = [
+            "com.apple.Safari": AppOverride(enabled: false),
+            "com.apple.Passwords": enable, "domain:chatgpt.com": enable,
+        ]
+        XCTAssertTrue(AppPolicyStore.isProtected("com.apple.Passwords"))
+        XCTAssertFalse(AppPolicyStore.isProtected("com.apple.Safari"))
+        for id in ["com.apple.Safari", "com.apple.Passwords"] {
+            let p = AppPolicyStore.policy(forBundleId: id, host: "chatgpt.com")
+            XCTAssertEqual(p.profile, .disabled)
+            XCTAssertFalse(p.includesScreenContext)
         }
     }
 
@@ -69,12 +151,36 @@ final class AppPolicyTests: XCTestCase {
 
     func testSummaryLinesReflectResolvedPolicy() {
         let chat = AppPolicyStore.policy(forBundleId: "com.tinyspeck.slackmacgap")
-        XCTAssertTrue(chat.summaryLines.contains { $0.contains("accessibility tree") })
+        XCTAssertTrue(chat.summaryLines.contains { $0.contains("Accessibility") && $0.contains("without taking screenshots") })
         var o = AppOverride()
         o.enabled = false
         AppPolicyStore.userOverrides = ["com.tinyspeck.slackmacgap": o]
         let disabled = AppPolicyStore.policy(forBundleId: "com.tinyspeck.slackmacgap")
         XCTAssertEqual(disabled.summaryLines, ["Completions are turned off for this app."])
+    }
+
+    func testContextSizePickerResetsOnlyTheSize() {
+        let id = "com.example.editor"
+        let preferences = AppOverride(readConversation: true, contextSize: "small")
+        AppPolicyStore.userOverrides = [id: preferences]
+        XCTAssertEqual(AppPolicyStore.builtinContextCap(forBundleId: id), AppPolicyStore.defaultContextCap)
+        XCTAssertEqual(AppPolicyStore.defaultContextCap(forBundleId: id), AppPolicyStore.chatContextCap)
+        XCTAssertEqual(AppPolicyStore.policy(forBundleId: id).screenContextCap, 300)
+        XCTAssertEqual(AppPolicyStore.userOverrides[id], preferences)
+    }
+
+    func testBrowserContextSizeOverrideFollowsTheCurrentSite() {
+        let id = "com.google.Chrome"
+        AppPolicyStore.userOverrides = [
+            id: AppOverride(contextSize: "small"),
+            "domain:chatgpt.com": AppOverride(contextSize: "large"),
+        ]
+        let ordinary = AppPolicyStore.policy(forBundleId: id, host: "example.org")
+        XCTAssertEqual(ordinary.screenContextCap, 300)
+        XCTAssertTrue(ordinary.userLimitedContext)
+        let chat = AppPolicyStore.policy(forBundleId: id, host: "chatgpt.com")
+        XCTAssertEqual(chat.screenContextCap, AppPolicyStore.chatContextCap)
+        XCTAssertFalse(chat.userLimitedContext)
     }
 
     func testBuiltinContextCapIgnoresUserContextOverrides() {

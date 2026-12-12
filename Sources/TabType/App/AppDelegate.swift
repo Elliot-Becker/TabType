@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
-    private let updateBadge = UpdateBadgeView()
+    private var updateMenu: UpdateMenuController?
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var trustTimer: Timer?
@@ -23,10 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         setupStatusItem()
         setupApplicationMenu()
         startSecureInputWatch()
-        // Updates from GitHub Releases: at launch and then daily (Settings ▸ About).
+        // Ask GitHub only when due, even if the menu never opens.
         Updater.shared.checkIfDue()
         SyncManager.shared.start()   // no-op unless sync between Macs is on
-        Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in
+        Timer.scheduledTimer(withTimeInterval: UpdateHistory.retryInterval, repeats: true) { _ in
             MainActor.assumeIsolated { _ = Updater.shared.checkIfDue() }
         }
 
@@ -152,13 +152,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 ?? NSImage(systemSymbolName: "character.cursor.ibeam", accessibilityDescription: "TabType")
                 ?? NSImage(systemSymbolName: "keyboard", accessibilityDescription: "TabType")
             button.image?.isTemplate = true
-            updateBadge.attach(to: button)
         }
-        // Only change the closed icon here. Mutating menu items while AppKit
-        // tracks the pointer or keyboard would move the current selection.
-        Updater.shared.$state.map(\.availableRelease).removeDuplicates()
-            .sink { [weak self] release in self?.updateStatusDescription(release) }
-            .store(in: &cancellables)
+        updateMenu = UpdateMenuController(updater: .shared, button: statusItem.button) { [weak self] in
+            self?.openAbout()
+        }
         statusItem.isVisible = settings.showMenuBarIcon
         statusMenu.delegate = self
         // Honor the isEnabled we set in item(...) — with auto-enable on, AppKit
@@ -169,8 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     /// Refresh the commands at open, including pauses that expired while closed.
-    /// Only the header observes download progress, keeping keyboard selection stable.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        Updater.shared.checkIfDue()
         rebuildMenu()
     }
 
@@ -199,10 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         header.view = host
         header.isEnabled = false
         menu.addItem(header)
-        if let release = Updater.shared.state.availableRelease {
-            // Show notes and an explicit install button in About.
-            menu.addItem(item(release.menuTitle, icon: "arrow.down.circle", action: #selector(openAbout)))
-        }
+        if let command = updateMenu?.item { menu.addItem(command) }
         if !trusted {
             menu.addItem(item("Allow Accessibility…", icon: "accessibility", action: #selector(showOnboarding)))
         }
@@ -290,13 +284,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     private var secureInputTimer: Timer?
 
-    private func updateStatusDescription(_ release: UpdateRelease?) {
-        let warning = secureInputActive
-            ? "\(secureInputHolder ?? "Another app") has Secure Input on. TabType can’t see keystrokes until it turns off."
-            : nil
-        updateBadge.show(version: release?.version, warning: warning)
-    }
-
     func startSecureInputWatch() {
         secureInputTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -306,7 +293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 guard active != self.secureInputActive || holder != self.secureInputHolder else { return }
                 self.secureInputActive = active
                 self.secureInputHolder = holder
-                self.updateStatusDescription(Updater.shared.state.availableRelease)
+                self.updateMenu?.warning = active
+                    ? "\(holder ?? "Another app") has Secure Input on. TabType can’t see keystrokes until it turns off."
+                    : nil
                 if active {
                     Log.shared.info("appdelegate.secure_input_active_held_by")
                 }

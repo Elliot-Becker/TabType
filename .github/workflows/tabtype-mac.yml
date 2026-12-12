@@ -35,7 +35,16 @@ jobs:
           openssl version
           bash Scripts/test-update-signatures.sh
       - name: Run the Swift suite
+        env:
+          TABTYPE_LAYOUT_ARTIFACTS: ${{ runner.temp }}/layout
         run: swift test
+      - name: Save the test window renders
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-layout
+          path: ${{ runner.temp }}/layout/*.png
+          if-no-files-found: error
+          retention-days: 5
       - name: Exercise a local update with disposable test apps
         run: |
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -50,3 +59,36 @@ jobs:
           bash Scripts/build.sh app
           ditto -x -k dist/TabType.zip "$RUNNER_TEMP/unpacked"
           codesign --verify --deep --strict "$RUNNER_TEMP/unpacked/TabType.app"
+
+  benchmark:
+    name: Compare suggestions against 2.3.0
+    if: contains(github.event.head_commit.message, '[benchmark]')
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: 3047e699ab9f3bdacb3fa10ee35981c58a8264e6
+          path: .build-baseline
+      - name: Build both evaluators
+        run: |
+          (cd .build-baseline && swift build -c release --product tabtype-eval)
+          swift build -c release --product tabtype-eval
+      - name: Compare the same model on fictional cases
+        run: |
+          .build/release/tabtype-eval download qwen3-4b-base --dir "$RUNNER_TEMP/models" > "$RUNNER_TEMP/download.log"
+          python3 -I eval/tools/compare_predictions.py \
+            --model "$RUNNER_TEMP/models/Qwen3-4B-Base.i1-Q4_K_M.gguf" \
+            --before .build-baseline/.build/release/tabtype-eval \
+            --out "$RUNNER_TEMP/quality"
+      - name: Save the comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: prediction-quality
+          path: ${{ runner.temp }}/quality/*.json
+          if-no-files-found: error
+          retention-days: 7

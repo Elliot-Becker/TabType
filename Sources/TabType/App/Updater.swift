@@ -45,6 +45,7 @@ final class Updater: ObservableObject {
     @Published private(set) var state: State = .idle
     private let history: UpdateHistory
     private var automaticCheck: Task<Void, Never>?
+    private var lastFailure: Date?
     private let fetch: @MainActor (URL) async throws -> Data
 
     var automatic: Bool {
@@ -53,6 +54,7 @@ final class Updater: ObservableObject {
             guard !isLocalFork, newValue != automatic else { return }
             objectWillChange.send()
             history.automatic = newValue
+            lastFailure = nil
             if newValue {
                 checkIfDue()
             } else {
@@ -86,7 +88,7 @@ final class Updater: ObservableObject {
     }
 
     private static func fetchReleases(from url: URL) async throws -> Data {
-        var request = URLRequest(url: url, timeoutInterval: 30)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
@@ -103,10 +105,12 @@ final class Updater: ObservableObject {
         UpdateFeed.channel(bundleID: bundleID, forkBuild: forkBuild, updateRepo: updateRepo) != nil
     }
 
-    /// At launch and daily, when automatic checks are on.
+    /// Automatic requests share a cooldown, even if the menu is opened repeatedly.
+    /// Manual checks always bypass it.
     @discardableResult
-    func checkIfDue() -> Task<Void, Never>? {
-        guard automaticCheck == nil, !state.isBusy, history.isDue() else { return nil }
+    func checkIfDue(at now: Date = Date()) -> Task<Void, Never>? {
+        guard automaticCheck == nil, !state.isBusy,
+              history.isDue(at: now, lastFailure: lastFailure) else { return nil }
         automaticCheck = Task {
             await check()
             // Opting out clears the handle and may already have started a new check.
@@ -129,15 +133,19 @@ final class Updater: ObservableObject {
             guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 throw URLError(.cannotParseResponse)
             }
+            lastFailure = nil
             switch UpdateFeed.select(from: list, channel: channel, currentVersion: currentVersion) {
             case .available(let release): state = .available(release)
             case .upToDate: state = .upToDate
-            case .noRelease: state = .failed("No release found", nil)
+            case .noRelease:
+                lastFailure = Date()
+                state = .failed("No release found", nil)
             }
             history.record(state.availableRelease)
             Log.shared.info("updater.updates_latest")
         } catch {
             guard !Task.isCancelled else { return }
+            lastFailure = Date()
             state = .failed("Couldn't check for updates", last)
             Log.shared.info("updater.updates_check_failed")
         }

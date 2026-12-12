@@ -65,46 +65,82 @@ struct PaneIcon: View {
     }
 }
 
-struct PaneRow: View {
-    let pane: SettingsPane
+/// Buttons only change their ink on hover. Motion belongs to activation, which
+/// also covers a second click on an already selected destination.
+struct SidebarButtonStyle: ButtonStyle {
     let selected: Bool
-    var title: String? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovering = false
-    @State private var play = 0
-    @State private var nextStart = ContinuousClock.now
+    @Environment(\.colorSchemeContrast) private var contrast
 
-    // Re-entering a moving row should let its current gesture finish.
-    private func animateOnce() {
-        let now = ContinuousClock.now
-        guard !reduceMotion, now >= nextStart else { return }
-        nextStart = now.advanced(by: .seconds(pane.iconDuration))
-        play += 1
-    }
-
-    var body: some View {
-        HStack(spacing: 9) {
-            if reduceMotion {
-                PaneIcon(pane: pane)
-            } else {
-                KeyframeAnimator(initialValue: CGFloat.zero, trigger: play) { progress in
-                    PaneIcon(pane: pane, progress: progress)
-                } keyframes: { _ in
-                    MoveKeyframe(CGFloat.zero)
-                    LinearKeyframe(CGFloat(1), duration: pane.iconDuration)
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.primary)
+            .background(.primary.opacity(configuration.isPressed ? 0.19 : selected ? 0.115 : 0),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                if selected && contrast == .increased {
+                    RoundedRectangle(cornerRadius: 9).strokeBorder(.primary)
                 }
             }
-            Text(title ?? pane.rawValue).font(InterfaceFont.body)
+    }
+}
+
+struct PaneRow: View {
+    let item: SidebarItem
+    let expanded: Bool
+    let activation: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 10) {
+            switch item {
+            case .pane(let pane):
+                if reduceMotion {
+                    PaneIcon(pane: pane)
+                } else {
+                    KeyframeAnimator(initialValue: CGFloat.zero, trigger: activation) { progress in
+                        PaneIcon(pane: pane, progress: progress)
+                    } keyframes: { _ in
+                        MoveKeyframe(CGFloat.zero)
+                        LinearKeyframe(CGFloat(1), duration: pane.iconDuration)
+                    }
+                }
+                Text(pane.rawValue)
+            case .settings:
+                Image(systemName: "switch.2").font(.system(size: 15))
+                    .frame(width: 17).accessibilityHidden(true)
+                Text("Settings")
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .accessibilityHidden(true)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 3)
+        .font(InterfaceFont.body)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
         .contentShape(Rectangle())
-        .onHover { inside in
-            hovering = inside
-            if inside { animateOnce() }
-        }
-        .onChange(of: selected) { _, active in
-            if active && !hovering { animateOnce() }
-        }
+    }
+}
+
+/// Reveal an unchanged stack from its top edge. The children's height stays
+/// constant, including during fast reversals of the disclosure animation.
+struct SidebarReveal: Layout {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let stack = subviews.first else { return .zero }
+        let size = stack.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: size.width, height: size.height * max(0, min(progress, 1)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
+                              proposal: ProposedViewSize(width: bounds.width, height: nil))
     }
 }

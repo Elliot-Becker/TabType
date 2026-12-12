@@ -34,4 +34,18 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertEqual(search("recording screen"), [.setup, .context])
         XCTAssertTrue(search("unrelatedsetting").isEmpty)
     }
+
+    func testDisclosureKeyboardOrderMatchesSearchAndExcludesHiddenButtons() {
+        let top: [SidebarItem] = [.pane(.dashboard), .pane(.statistics), .pane(.personalization), .settings]
+        XCTAssertEqual(SidebarItem.visible(query: "", expanded: false), top)
+        let all = SidebarItem.visible(query: "", expanded: true)
+        XCTAssertEqual(Array(all.prefix(4)), top)
+        XCTAssertEqual(all[4], .pane(.general))
+        XCTAssertEqual(all.last, .pane(.about))
+        XCTAssertEqual(Set(all).count, SettingsPane.allCases.count + 1)
+        for expanded in [false, true] {
+            XCTAssertEqual(SidebarItem.visible(query: "history erase", expanded: expanded), [.pane(.personalization)])
+            XCTAssertEqual(SidebarItem.visible(query: "notfoundhere", expanded: expanded), [])
+        }
+    }
 }

@@ -8,28 +8,28 @@ struct ContextPane: View {
     @State private var screenPermission = ScreenContextProvider.shared.hasPermission()
 
     var body: some View {
-        Form {
-            SettingsSection("Conversation context") {
+        SettingsPage {
+            SettingsSection("Conversation context", link: PaneLink(title: "Review Apps and Websites", destination: .apps)) {
                 SettingDescription(title: "Accessibility",
-                    detail: "TabType uses Accessibility to read visible messages in supported chats, even when screenshots are off.")
-                PaneLink(title: "Review Apps and Websites", destination: .apps)
+                    detail: "Supported chats can use visible messages even when screenshots are off. Change Read conversation for each app in Apps.")
             }
-            SettingsSection("Screen Recording") {
+            SettingsSection("Screen Recording", link: PaneLink(title: "Check Permissions", destination: .setup)) {
                 Toggle(isOn: $settings.useScreenContext) {
-                    SettingDescription(title: "Read document context from screenshots",
-                        detail: "Read nearby text in the active window. Screenshots are processed locally and discarded.")
+                    SettingDescription(title: "Read nearby text from screenshots",
+                        detail: "Recognize text in the active window to improve suggestions. Screenshots stay on this Mac and are discarded after processing.")
                 }
                 Toggle(isOn: $settings.useScreenshotAppearance) {
                     SettingDescription(title: "Match suggestion appearance",
-                        detail: "Sample screenshots near the cursor to match text color and position. macOS may show a recording indicator.")
+                        detail: "Sample the area around the cursor to match text color and position. This works separately from reading text. macOS may show a recording indicator.")
                 }
                 if !screenPermission && (settings.useScreenContext || settings.useScreenshotAppearance) {
-                    Button("Allow Screen Recording…") {
-                        _ = ScreenContextProvider.shared.requestPermission()
-                        screenPermission = ScreenContextProvider.shared.hasPermission()
+                    SettingsRow("Screen Recording access needed", detail: "macOS requires permission for either screenshot feature.") {
+                        Button("Allow Screen Recording…") {
+                            _ = ScreenContextProvider.shared.requestPermission()
+                            screenPermission = ScreenContextProvider.shared.hasPermission()
+                        }
                     }
                 }
-                PaneLink(title: "Check Permissions", destination: .setup)
             }
             SettingsSection("Clipboard") {
                 Toggle(isOn: $settings.useClipboardContext) {
@@ -38,7 +38,6 @@ struct ContextPane: View {
                 }
             }
         }
-        .formStyle(.grouped)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             screenPermission = ScreenContextProvider.shared.hasPermission()
         }
@@ -51,57 +50,65 @@ struct TextToolsPane: View {
     @EnvironmentObject var settings: AppSettings
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("Alternatives and synonyms") {
-                Toggle("Show alternatives after a pause", isOn: $settings.alternativesAfterDelay)
+                Toggle(isOn: $settings.alternativesAfterDelay) {
+                    SettingDescription(title: "Show alternatives after a pause",
+                                       detail: "Press \(settings.wordAlternativesKey.hint) to see alternatives without waiting.")
+                }
                 Toggle("Show synonyms for selected words after a pause", isOn: $settings.synonymsAfterDelay)
                 HStack {
                     Text("Delay")
+                    Spacer()
                     Slider(value: $settings.labsDelay, in: 0.5...4, step: 0.5)
+                        .frame(width: 150)
                         .accessibilityLabel("Alternatives and synonyms delay")
                         .accessibilityValue(String(format: "%.1f seconds", settings.labsDelay))
                     Text(String(format: "%.1f s", settings.labsDelay)).monospacedDigit()
                         .foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
                 }
                 .disabled(!settings.alternativesAfterDelay && !settings.synonymsAfterDelay)
-                Text("Press \(settings.wordAlternativesKey.hint) to see alternatives without waiting.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             SettingsSection("Autocorrect") {
-                Toggle("Fix typos automatically", isOn: $settings.autocorrectEnabled)
-                    .onChange(of: settings.autocorrectEnabled) { _, on in
-                        if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
-                    }
-                Picker("Language", selection: $settings.autocorrectLanguage) {
-                    Section("Western") {
-                        ForEach(["en", "es", "fr", "de", "it", "pt"], id: \.self) {
-                            Text(SpellChecker.displayName($0)).tag($0)
+                Toggle(isOn: $settings.autocorrectEnabled) {
+                    SettingDescription(title: "Fix typos automatically",
+                                       detail: "Correct obvious typos when you finish a word. Password fields are excluded.")
+                }
+                .onChange(of: settings.autocorrectEnabled) { _, on in
+                    if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
+                }
+                Toggle(isOn: $settings.skipOnTypo) {
+                    SettingDescription(title: "Pause suggestions on typos",
+                                       detail: "Wait until you correct the word at the cursor.")
+                }
+                .onChange(of: settings.skipOnTypo) { _, on in
+                    if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
+                }
+                SettingsRow("Language") {
+                    Picker("Language", selection: $settings.autocorrectLanguage) {
+                        Section("Western") {
+                            ForEach(["en", "es", "fr", "de", "it", "pt"], id: \.self) {
+                                Text(SpellChecker.displayName($0)).tag($0)
+                            }
+                        }
+                        Section("Indian") {
+                            ForEach(["hi", "bn", "ta", "te", "ml", "ur"], id: \.self) {
+                                Text(SpellChecker.displayName($0)).tag($0)
+                            }
                         }
                     }
-                    Section("Indian") {
-                        ForEach(["hi", "bn", "ta", "te", "ml", "ur"], id: \.self) {
-                            Text(SpellChecker.displayName($0)).tag($0)
-                        }
+                    .disabled(!settings.autocorrectEnabled && !settings.skipOnTypo)
+                    .onChange(of: settings.autocorrectLanguage) { _, lang in
+                        SpellChecker.shared.loadIfNeeded(language: lang)
                     }
                 }
-                .disabled(!settings.autocorrectEnabled)
-                .onChange(of: settings.autocorrectLanguage) { _, lang in
-                    SpellChecker.shared.loadIfNeeded(language: lang)
-                }
-                Text("Correct obvious typos when you finish a word. Password fields are excluded.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                Toggle("Pause suggestions on typos", isOn: $settings.skipOnTypo)
-                    .onChange(of: settings.skipOnTypo) { _, on in
-                        if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
-                    }
-                Text("Wait until you correct the word at the cursor.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             SettingsSection("Macros") {
-                Toggle("Inline macros", isOn: $settings.macrosEnabled)
-                Text("Type a command and press \(settings.acceptWordKey.hint) to insert the result.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                Toggle(isOn: $settings.macrosEnabled) {
+                    SettingDescription(title: "Inline macros",
+                                       detail: "Type a command and press \(settings.acceptWordKey.hint) to insert the result.")
+                }
+                Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
                     macroRow("/date, /time, /now", "current date / time")
                     macroRow("/uuid, /dice, /coin", "random value")
                     macroRow("/random 100", "random 0–100")
@@ -112,7 +119,6 @@ struct TextToolsPane: View {
                 .padding(.vertical, 4)
             }
         }
-        .formStyle(.grouped)
     }
 
     private func macroRow(_ cmd: String, _ desc: String) -> some View {
@@ -127,15 +133,14 @@ struct ShortcutsPane: View {
     @EnvironmentObject var settings: AppSettings
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("While typing") {
-                KeyRecorderRow(title: "Accept word", binding: $settings.acceptWordKey)
+                KeyRecorderRow(title: "Accept word", binding: $settings.acceptWordKey,
+                               detail: "Hold Option with the accept key to pass it through to the app.")
                 KeyRecorderRow(title: "Accept all", binding: $settings.acceptAllKey)
                 KeyRecorderRow(title: "Dismiss", binding: $settings.dismissKey)
                 KeyRecorderRow(title: "Word alternatives", binding: $settings.wordAlternativesKey)
                 KeyRecorderRow(title: "Request a suggestion", binding: $settings.forceActivateKey)
-                Text("Hold Option with the accept key to pass it through to the app. For example, ⌥Tab moves between fields.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
             SettingsSection("App controls") {
                 KeyRecorderRow(title: "Pause in current app (5 min)", binding: $settings.appPauseKey)
@@ -143,18 +148,20 @@ struct ShortcutsPane: View {
             }
             SettingsSection("Accepting a word") {
                 Toggle("Include trailing space", isOn: $settings.includeTrailingSpace)
-                Toggle("Include trailing punctuation", isOn: $settings.includeTrailingPunctuation)
-                Text("When off, press the accept key again to insert punctuation.")
-                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                Toggle(isOn: $settings.includeTrailingPunctuation) {
+                    SettingDescription(title: "Include trailing punctuation",
+                                       detail: "When off, press the accept key again to insert punctuation.")
+                }
             }
             SettingsSection("Behavior") {
-                Picker("When you dismiss a suggestion", selection: $settings.escapeBehavior) {
-                    Text("Dismiss the suggestion").tag("dismiss")
-                    Text("Pause suggestions briefly").tag("pause")
+                SettingsRow("When you dismiss a suggestion") {
+                    Picker("When you dismiss a suggestion", selection: $settings.escapeBehavior) {
+                        Text("Dismiss the suggestion").tag("dismiss")
+                        Text("Pause suggestions briefly").tag("pause")
+                    }
                 }
             }
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -163,12 +170,16 @@ private struct KeyRecorderRow: View {
     let title: String
     @Binding var binding: KeyBinding
     var allowNone: Bool = false
+    var detail: String? = nil
 
     var body: some View {
-        LabeledContent(title) {
+        HStack(spacing: 8) {
+            if let detail { SettingDescription(title: title, detail: detail) }
+            else { Text(title) }
+            Spacer(minLength: 8)
             HStack(spacing: 8) {
                 KeyRecorder(binding: $binding)
-                    .frame(minWidth: 94)
+                    .frame(width: 108)
                     .accessibilityLabel(title)
                     .accessibilityValue(binding.hint)
                 if allowNone && binding.isSet {
@@ -286,7 +297,7 @@ struct PersonalizationPane: View {
     @State private var resetInstructions = false
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("Writing preferences") {
                 LabeledContent("Your name") {
                     TextField("Optional", text: $settings.authorName)
@@ -348,7 +359,6 @@ struct PersonalizationPane: View {
             WritingPrivacyControls()
             SyncSection()
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -356,8 +366,8 @@ struct PersonalizationPane: View {
 struct EmojiPane: View {
     @EnvironmentObject var settings: AppSettings
     var body: some View {
-        Form {
-            Section {
+        SettingsPage {
+            SettingsSection {
                 Toggle("Suggest emoji", isOn: $settings.emojiEnabled)
                 Toggle("Convert emoticons to emoji", isOn: $settings.emoticonsEnabled)
                 HStack(spacing: 10) {
@@ -388,7 +398,6 @@ struct EmojiPane: View {
                     .disabled(settings.emojiGender == "any" || settings.emojiGender == "neutral")
             }
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -398,7 +407,7 @@ struct StatisticsPane: View {
     @State private var confirmingReset = false
 
     var body: some View {
-        Form {
+        SettingsPage {
             SettingsSection("Usage") {
                 HStack(spacing: 14) {
                     metric("Words completed", stats.wordsCompleted.formatted())
@@ -434,7 +443,7 @@ struct StatisticsPane: View {
                         .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                 }
             }
-            Section {
+            SettingsSection {
                 HStack {
                     Text("Usage counts stay on this Mac.").foregroundStyle(.secondary)
                     Spacer()
@@ -445,7 +454,6 @@ struct StatisticsPane: View {
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     private func metric(_ title: String, _ value: String) -> some View {
@@ -507,8 +515,8 @@ struct UpdatesSection: View {
 
 struct AboutPane: View {
     var body: some View {
-        Form {
-            Section {
+        SettingsPage {
+            SettingsSection {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
                         Image(systemName: "character.cursor.ibeam")
@@ -550,7 +558,6 @@ struct AboutPane: View {
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     private static let acknowledgments: [(name: String, detail: String)] = [
