@@ -16,10 +16,10 @@ concurrency:
 jobs:
   verify:
     name: Test and package on Apple silicon
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Check the toolchain
@@ -28,12 +28,18 @@ jobs:
           echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
           xcodebuild -version
           swift --version
+      - name: Verify signing fixtures
+        run: |
+          # Use Apple's OpenSSL and Keychain tools together, as on the release Mac.
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          openssl version
+          bash Scripts/test-update-signatures.sh
       - name: Run the Swift suite
         run: swift test
-      - name: Verify signing fixtures
-        run: bash Scripts/test-update-signatures.sh
       - name: Exercise a local update with disposable test apps
-        run: bash Scripts/test-update-install.sh
+        run: |
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          bash Scripts/test-update-install.sh
       - name: Check a local test build
         env:
           CONFIG: Release
