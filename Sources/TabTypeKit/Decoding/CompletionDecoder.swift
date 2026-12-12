@@ -47,6 +47,9 @@ public struct DecoderOptions: Sendable, Equatable, Hashable {
 public struct WordScore: Sendable, Equatable, Codable {
     public var text: String
     public var probability: Double
+    /// Store the match alone so replay can reproduce the gate without retaining
+    /// any more of the screen. Optional for pre-existing evaluation reports.
+    public var matchedContext: Bool? = nil
 }
 
 public struct CompletionResult: Sendable, Equatable {
@@ -182,9 +185,11 @@ public enum CompletionDecoder {
         }
         guard !promptTokens.isEmpty else { return nil }
 
+        var shortened = false
         if let source {
             let limit = promptLimit(model: model, options: options, healBytes: split.heal.count)
             if promptTokens.count > limit {
+                shortened = true
                 guard let fitted = try fitPrompt(source, model: model, limit: limit, heal: split.heal,
                                                   isCancelled: isCancelled) else { return nil }
                 promptTokens = fitted
@@ -196,7 +201,16 @@ public enum CompletionDecoder {
         defer { session.dropSequences() }
         let logits = try model.evaluatePrompt(promptTokens)
         if isCancelled() { throw CancellationError() }
-        return try session.run(promptLogits: logits, allowed: allowed)
+        guard var result = try session.run(promptLogits: logits, allowed: allowed) else { return nil }
+        // Use only the budgeted, selected screen text. Do not consult omitted
+        // material for oversized prompts or the separate sectioned template.
+        if let source, !shortened, !source.assembler.sections,
+           !PredictionStyle.isMidword(source.context.typedText),
+           let screen = source.assembler.screenText(source.context),
+           ScoredPhrase.matchesContext(result.words, in: screen) {
+            result.words[0].matchedContext = true
+        }
+        return result
     }
 
     /// The unified cache also holds generated tokens from every live branch.

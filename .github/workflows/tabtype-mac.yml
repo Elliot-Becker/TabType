@@ -35,15 +35,10 @@ jobs:
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
           openssl version
           bash Scripts/test-update-signatures.sh
-      - name: Prepare a small model for runtime and cache checks
-        if: contains(github.event.head_commit.message, '[integration]')
-        run: |
-          swift run tabtype-eval download qwen3-0.6b-base --dir "$PWD/models" > "$RUNNER_TEMP/download.log"
-          echo "TABTYPE_NETWORK_TESTS=1" >> "$GITHUB_ENV"
       - name: Run the Swift suite
         env:
-          TABTYPE_TEST_KEYCHAIN: '1'
           TABTYPE_LAYOUT_ARTIFACTS: ${{ runner.temp }}/layout
+        timeout-minutes: 6
         run: swift test
       - name: Save the test window renders
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -52,6 +47,19 @@ jobs:
           path: ${{ runner.temp }}/layout/*.png
           if-no-files-found: error
           retention-days: 5
+      - name: Check the native writing vault with a disposable item
+        timeout-minutes: 3
+        run: TABTYPE_TEST_KEYCHAIN=1 swift test --skip-build --filter WritingSecurityTests.testNativeKeychain
+      - name: Check model downloads and resume
+        if: contains(github.event.head_commit.message, '[integration]')
+        timeout-minutes: 5
+        run: TABTYPE_NETWORK_TESTS=1 swift test --skip-build --filter ModelDownloaderNetworkTests
+      - name: Exercise the inference engine and cache on a local model
+        if: contains(github.event.head_commit.message, '[integration]')
+        timeout-minutes: 12
+        run: |
+          swift run tabtype-eval download qwen3-0.6b-base --dir "$PWD/models" > "$RUNNER_TEMP/download.log"
+          swift test --skip-build --filter LlamaIntegrationTests
       - name: Exercise a local update with disposable test apps
         run: |
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin

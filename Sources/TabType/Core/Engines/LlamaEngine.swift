@@ -90,7 +90,8 @@ final class LlamaEngine {
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let threshold = style.threshold(base: options.showThreshold, midword: PredictionStyle.isMidword(request.beforeCursor),
             followsHint: result.followsHint, hintSupport: hintSupport,
-            repeatedPhraseFactor: AppSettings.shared.personalization.repeatedPhraseBar)
+            repeatedPhraseFactor: AppSettings.shared.personalization.repeatedPhraseBar,
+            words: result.words)
         // Lookahead (speculative) results stay out of the statistics.
         let quiet = request.speculative
         guard result.confidence >= threshold else {

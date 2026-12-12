@@ -89,12 +89,13 @@ public enum EvalRunner {
                 throw ReplayError.incompleteWordScores
             }
             var replayed = result
+            let visible = ScoredPhrase.prefix(words, extensionThreshold: style.extensionThreshold)
             let threshold = style.threshold(base: baseThreshold,
                 midword: result.midword ?? (result.kind == .midword),
                 followsHint: result.followsHint ?? false, hintSupport: result.hintSupport ?? 0,
-                repeatedPhraseFactor: repeatedPhraseFactor)
-            replayed.suggestion = confidence >= threshold
-                ? ScoredPhrase.prefix(words, extensionThreshold: style.extensionThreshold).map(\.text).joined() : ""
+                repeatedPhraseFactor: repeatedPhraseFactor,
+                words: visible)
+            replayed.suggestion = confidence >= threshold ? visible.map(\.text).joined() : ""
             replayed.score = EvalScorer.score(suggestion: replayed.suggestion, truth: replayed.truth)
             return replayed
         }

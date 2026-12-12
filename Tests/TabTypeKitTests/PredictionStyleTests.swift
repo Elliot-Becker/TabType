@@ -2,12 +2,46 @@ import XCTest
 @testable import TabTypeKit
 
 final class PredictionStyleTests: XCTestCase {
-    func testBalancedPreservesBoundaryMidwordAndRepeatedPhraseDecisions() {
+    func testBalancedRequiresMoreEvidenceOnlyForUnsupportedNewWords() {
         let style = PredictionStyle.balanced
         XCTAssertLessThan(0.1, style.threshold(base: 0.2, midword: false))
         XCTAssertGreaterThan(0.1, style.threshold(base: 0.2, midword: true))
         XCTAssertLessThan(0.1, style.threshold(base: 0.2, midword: false, followsHint: true, hintSupport: 1))
         XCTAssertGreaterThan(0.1, style.threshold(base: 0.2, midword: false, followsHint: true, hintSupport: 2))
+        XCTAssertEqual(style.threshold(base: 0.2, midword: true), 0.08, accuracy: 0.001)
+        XCTAssertEqual(style.threshold(base: 0.2, midword: false), 0.25, accuracy: 0.001)
+        let likely = [WordScore(text: "get", probability: 0.2), WordScore(text: " back", probability: 0.5)]
+        XCTAssertEqual(style.threshold(base: 0.2, midword: false, words: likely), 0.15, accuracy: 0.001)
+        XCTAssertEqual(PredictionStyle.frequent.threshold(base: 0.2, midword: false), 0.1, accuracy: 0.001)
+        XCTAssertGreaterThan(PredictionStyle.careful.threshold(base: 0.2, midword: false), 0.25)
+    }
+
+    func testOnlySpecificWholeWordsInTheSameContextLineSupportTheGate() {
+        let terms = ["Riverside", " Park"].map { WordScore(text: $0, probability: 0.18) }
+        XCTAssertTrue(ScoredPhrase.matchesContext(terms, in: "Lee: Meet at Riverside Park."))
+        XCTAssertFalse(ScoredPhrase.matchesContext(terms, in: "Lee: Riverside Parking"))
+        XCTAssertFalse(ScoredPhrase.matchesContext(terms, in: "Riverside\nPark the car"))
+        XCTAssertFalse(ScoredPhrase.matchesContext([WordScore(text: "about", probability: 0.16)], in: "about six"))
+        let word = WordScore(text: "lighthouse", probability: 0.18, matchedContext: true)
+        let threshold = PredictionStyle.balanced.threshold(base: 0.2, midword: false, words: [word])
+        XCTAssertEqual(threshold, 0.15, accuracy: 0.001)
+        XCTAssertGreaterThan(threshold, 0.1)
+    }
+
+    func testPhraseStopsBeforeAnUnrelatedSentenceButKeepsTitlesAndNumbers() {
+        func phrase(_ words: [String]) -> String {
+            ScoredPhrase.prefix(words.map { WordScore(text: $0, probability: 0.92) },
+                                extensionThreshold: 0.05).map(\.text).joined()
+        }
+        XCTAssertEqual(phrase(["Friday.", " The", " next"]), "Friday.")
+        XCTAssertEqual(phrase(["see", " you!”", " Thanks"]), "see you!”")
+        XCTAssertEqual(phrase(["tomorrow?", " we"]), "tomorrow?")
+        XCTAssertEqual(phrase(["结束。", " 然后"]), "结束。")
+        XCTAssertEqual(phrase(["with", " Dr.", " Chen"]), "with Dr. Chen")
+        XCTAssertEqual(phrase(["in", " J.", " R.", " Park"]), "in J. R. Park")
+        XCTAssertEqual(phrase(["version", " 3.5", " Beta"]), "version 3.5 Beta")
+        XCTAssertEqual(phrase(["on", " Feb.", " 12"]), "on Feb. 12")
+        XCTAssertEqual(phrase(["the", " U.S.", " Senate"]), "the U.S. Senate")
     }
 
     func testOnlyLettersAndNumbersUseTheMidwordGate() {
@@ -28,8 +62,8 @@ final class EvalReplayTests: XCTestCase {
         let suggestion = "today after lunch together"
         let result = CaseResult(id: "0-boundary-10", category: "chat", kind: .boundary,
             suggestion: suggestion, truth: suggestion, score: EvalScorer.score(suggestion: suggestion, truth: suggestion),
-            latencyMs: 123, confidence: 0.16,
-            words: [WordScore(text: "today", probability: 0.16), WordScore(text: " after", probability: 0.07),
+            latencyMs: 123, confidence: 0.26,
+            words: [WordScore(text: "today", probability: 0.26), WordScore(text: " after", probability: 0.07),
                     WordScore(text: " lunch", probability: 0.03), WordScore(text: " together", probability: 0.9)],
             followsHint: false, hintSupport: 0, midword: false)
         return EvalRun(backend: "fixture", model: "fixture", summary: EvalSummary(results: [result]),

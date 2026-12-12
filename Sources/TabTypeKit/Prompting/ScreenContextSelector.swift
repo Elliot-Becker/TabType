@@ -107,7 +107,7 @@ public enum ScreenContextSelector {
     /// restates it as an explicit correction with the same opening words.
     /// Preserve replies, different topics, and multi-sentence messages.
     static func removingSupersededTurns(_ text: String) -> String {
-        guard text.localizedCaseInsensitiveContains("correction") else { return text }
+        guard text.range(of: "correction", options: [.caseInsensitive, .literal]) != nil else { return text }
         func message(_ line: Substring) -> (speaker: Substring, body: Substring)? {
             guard let colon = line.prefix(33).firstIndex(of: ":"), colon != line.startIndex else { return nil }
             let body = line[line.index(after: colon)...]
@@ -180,8 +180,15 @@ public enum ScreenContextSelector {
            line[line.index(after: colon)...].hasPrefix(" ") {
             body = line[line.index(after: colon)...]
         }
-        for token in tokenize(String(body)) {
-            let lower = token.text.lowercased()
+        // Ranking only needs lowercase words. Split the common case in one
+        // pass without building per-character strings or capitalization flags.
+        let tokens: [String]
+        if body.contains("'") || body.contains("’") {
+            tokens = tokenize(String(body)).map { $0.text.lowercased() }
+        } else {
+            tokens = body.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        }
+        for lower in tokens {
             guard seen.insert(lower).inserted else { continue }
             if let w = query.words[lower] { total += w }
             else if let p = query.partial, lower.count > p.count, lower.hasPrefix(p) { total += 2 }

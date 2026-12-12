@@ -143,7 +143,8 @@ final class DecoderBackend: CompletionBackend {
         guard let result else { return nil }
         if result.followsHint { hintsUsed += 1 }
         let gate = style?.threshold(base: threshold, midword: PredictionStyle.isMidword(evalCase.prefix),
-            followsHint: result.followsHint, hintSupport: support, repeatedPhraseFactor: hintFactor)
+            followsHint: result.followsHint, hintSupport: support, repeatedPhraseFactor: hintFactor,
+            words: result.words)
             ?? ((result.followsHint && support >= 2) ? threshold * hintFactor : threshold)
         if result.confidence >= gate { return result.text }
         guard let history, history.scope.usesScopedRanking,

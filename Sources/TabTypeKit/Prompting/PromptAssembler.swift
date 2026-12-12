@@ -251,7 +251,7 @@ public struct PromptAssembler: Sendable {
         return String(text)
     }
 
-    private func screenText(_ c: PromptContext) -> String? {
+    func screenText(_ c: PromptContext) -> String? {
         guard var text = c.screenText.map(strip)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return nil }
         if text.count > budgets.screenText {
