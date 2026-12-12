@@ -4,10 +4,17 @@ import Combine
 import TabTypeKit
 
 struct SettingsView: View {
+    let statistics: Statistics
+    let runningApps: [AppsSettingsView.RunningApp]?
+
+    init(statistics: Statistics = .shared, runningApps: [AppsSettingsView.RunningApp]? = nil) {
+        self.statistics = statistics
+        self.runningApps = runningApps
+    }
+
     @AppStorage("settings.lastPane") private var lastPane = SettingsPane.dashboard.rawValue
     @AppStorage("settings.lastPreference") private var lastPreference = SettingsPane.general.rawValue
     @EnvironmentObject private var settings: AppSettings
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var navigator = SettingsNavigator.shared
     @State private var expanded = false
     @State private var search = ""
@@ -37,11 +44,6 @@ struct SettingsView: View {
                 profile
             }
             .frame(width: SettingsPageLayout.sidebarWidth)
-            .background {
-                if reduceTransparency {
-                    Color(nsColor: .underPageBackgroundColor)
-                }
-            }
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 if pane != .dashboard {
@@ -94,7 +96,7 @@ struct SettingsView: View {
     private var navigation: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     rows(results.flatMap(\.1).filter(\.isOverview))
                     if search.isEmpty { sidebarButton(.settings) }
                     if results.isEmpty {
@@ -106,15 +108,12 @@ struct SettingsView: View {
                     } else {
                         let show = expanded || !search.isEmpty
                         SidebarReveal(progress: show ? 1 : 0) {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 1) {
                                 ForEach(results.filter { $0.1.first?.isOverview == false }, id: \.0) { group in
-                                    SettingsRule().padding(.horizontal, 10).padding(.vertical, 9)
-                                    Text(group.0)
-                                        .font(InterfaceFont.secondary.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 10).padding(.bottom, 3)
-                                        .accessibilityAddTraits(.isHeader)
-                                    rows(group.1)
+                                    SettingsRule().padding(.horizontal, 10).padding(.vertical, 5)
+                                    VStack(alignment: .leading, spacing: 1) { rows(group.1) }
+                                        .accessibilityElement(children: .contain)
+                                        .accessibilityLabel(group.0)
                                 }
                             }
                             .opacity(show ? 1 : 0)
@@ -130,6 +129,9 @@ struct SettingsView: View {
             }
             .onChange(of: pane, initial: true) { _, selection in
                 if !selection.isOverview { proxy.scrollTo(SidebarItem.pane(selection)) }
+            }
+            .onChange(of: expanded) { _, isOpen in
+                if isOpen && !pane.isOverview { proxy.scrollTo(SidebarItem.pane(pane)) }
             }
             .onChange(of: search) { _, value in
                 if let first = visibleItems.first {
@@ -269,7 +271,7 @@ struct SettingsView: View {
 
     @ViewBuilder private var detail: some View {
         switch pane {
-        case .dashboard: DashboardView()
+        case .dashboard: DashboardView(stats: statistics)
         case .setup: SetupPane()
         case .general: GeneralSettingsView()
         case .engine: ModelSettingsView()
@@ -278,9 +280,9 @@ struct SettingsView: View {
         case .textTools: TextToolsPane()
         case .emoji: EmojiPane()
         case .shortcuts: ShortcutsPane()
-        case .apps: AppsSettingsView()
+        case .apps: AppsSettingsView(runningApps: runningApps)
         case .advanced: AdvancedSettingsView()
-        case .statistics: StatisticsPane()
+        case .statistics: StatisticsPane(stats: statistics)
         case .about: AboutPane()
         }
     }
@@ -315,28 +317,20 @@ struct GeneralSettingsView: View {
                     }
                 }
                 SettingsRow("Prediction style", detail: predictionDetail) {
-                    Picker("Prediction style", selection: $settings.predictionStyle) {
-                        ForEach(PredictionStyle.allCases, id: \.self) { style in
-                            Text(style.rawValue.capitalized).tag(style)
-                        }
-                    }
+                    SettingsChoice("Prediction style", selection: $settings.predictionStyle, options: PredictionStyle.allCases.map { ($0, $0.rawValue.capitalized) })
                 }
                 SettingsRow("Suggestion length") {
-                    Picker("Suggestion length", selection: $settings.completionLength) {
-                        Text("Short (1–2 words)").tag("short")
-                        Text("Medium (2–4 words)").tag("medium")
-                        Text("Long (4–7 words)").tag("long")
-                        Text("Very long (7–10 words)").tag("verylong")
-                    }
+                    SettingsChoice("Suggestion length", selection: $settings.completionLength, options: [
+                        ("short", "Short (1–2 words)"),
+                        ("medium", "Medium (2–4 words)"),
+                        ("long", "Long (4–7 words)"),
+                        ("verylong", "Very long (7–10 words)")
+                    ])
                 }
             }
             SettingsSection("Appearance") {
                 SettingsRow("Suggestion display", detail: settings.suggestionDisplayStyle.explanation) {
-                    Picker("Suggestion display", selection: $settings.suggestionDisplayStyle) {
-                        ForEach(SuggestionDisplayStyle.allCases, id: \.self) { style in
-                            Text(style.title).tag(style)
-                        }
-                    }
+                    SettingsChoice("Suggestion display", selection: $settings.suggestionDisplayStyle, options: SuggestionDisplayStyle.allCases.map { ($0, $0.title) })
                     .accessibilityIdentifier("settings.suggestionDisplay")
                 }
                 HStack(spacing: 12) {

@@ -37,7 +37,9 @@ final class LlamaEngine {
         let style = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host).predictionStyle
             ?? AppSettings.shared.predictionStyle
         options.extensionThreshold = style.extensionThreshold
-        let text = PromptAssembler(template: template, situationHeader: true).assemble(context(for: request))
+        let assembler = PromptAssembler(template: template, situationHeader: true)
+        let input = context(for: request)
+        let text = assembler.assemble(input)
 
         // Warm-ups only prefill the prompt into the cache.
         if request.warmUpOnly {
@@ -72,7 +74,8 @@ final class LlamaEngine {
             cached = true
         } else {
             let id = models.inference.beginRequest()
-            guard let fresh = try? await models.inference.complete(text, options: options, requestID: id) else {
+            guard let fresh = try? await models.inference.complete(text, options: options, requestID: id,
+                                                                  source: (assembler, input)) else {
                 return nil   // superseded by a newer keystroke, or not loaded
             }
             result = fresh

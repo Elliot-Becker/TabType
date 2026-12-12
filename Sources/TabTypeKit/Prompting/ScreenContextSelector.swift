@@ -39,6 +39,10 @@ public enum ScreenContextSelector {
                               fallback: ((String, Int) -> String)? = nil) -> String {
         guard budget > 0 else { return "" }
         guard text.count > budget else { return text }
+        // Do not bring a superseded answer back into a crowded transcript.
+        // Document labels such as "Destination:" are not speakers.
+        let text = nearestFirst == nil ? removingSupersededTurns(text) : text
+        guard text.count > budget else { return text }
         let lines = text.components(separatedBy: "\n")
         let byDistance = nearestFirst.flatMap { order in
             order.count == lines.count && Set(order) == Set(lines.indices) ? order : nil
@@ -69,15 +73,14 @@ public enum ScreenContextSelector {
         let query = keywords(typedText: typedText, extra: extraQuery)
         guard !query.words.isEmpty || query.partial != nil else { return control() }
 
-        // Score only dropped lines. Ties favor closer lines or newer messages.
+        // Include near and recent matches so an older mention cannot displace
+        // a more recent correction just because the older one was dropped.
         var scored: [(index: Int, score: Int, rank: Int)] = []
-        for (rank, i) in priority.enumerated() where !kept.contains(i) {
-            let line = lines[i]
-            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-            let s = score(line, query)
+        for (rank, i) in priority.enumerated() where i != anchor {
+            let s = score(lines[i], query, skipSpeaker: byDistance == nil)
             if s > 0 { scored.append((i, s, rank)) }
         }
-        guard !scored.isEmpty else { return control() }
+        guard scored.contains(where: { !kept.contains($0.index) }) else { return control() }
         scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.rank < $1.rank }
         var chosen: Set<Int> = [anchor]
         var total = lines[anchor].count
@@ -98,6 +101,35 @@ public enum ScreenContextSelector {
             chosen.insert(i); total += c
         }
         return render(chosen)
+    }
+
+    /// Only discard a single short statement when its author immediately
+    /// restates it as an explicit correction with the same opening words.
+    /// Preserve replies, different topics, and multi-sentence messages.
+    static func removingSupersededTurns(_ text: String) -> String {
+        guard text.localizedCaseInsensitiveContains("correction") else { return text }
+        func message(_ line: Substring) -> (speaker: Substring, body: Substring)? {
+            guard let colon = line.prefix(33).firstIndex(of: ":"), colon != line.startIndex else { return nil }
+            let body = line[line.index(after: colon)...]
+            guard body.first == " " else { return nil }
+            return (line[..<colon], body.dropFirst())
+        }
+        var kept: [Substring] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            defer { kept.append(line) }
+            guard let previous = kept.last, let old = message(previous), let new = message(line),
+                  old.speaker == new.speaker, old.body.count <= 160,
+                  !old.body.dropLast().contains(where: { ".!?".contains($0) }) else { continue }
+            let cue = new.body.prefix(12).lowercased()
+            guard cue.hasPrefix("correction: ") || cue.hasPrefix("correction. ") else { continue }
+            let first = tokenize(String(old.body)).map { $0.text.lowercased() }
+            let second = tokenize(String(new.body.dropFirst(12))).map { $0.text.lowercased() }
+            let shared = zip(first, second).prefix(while: { $0 == $1 })
+            if shared.count >= 3, shared.contains(where: { $0.0.count >= 3 && !stopwords.contains($0.0) }) {
+                kept.removeLast()
+            }
+        }
+        return kept.joined(separator: "\n")
     }
 
     struct Query {
@@ -138,12 +170,13 @@ public enum ScreenContextSelector {
         return Query(words: words, partial: partial)
     }
 
-    static func score(_ line: String, _ query: Query) -> Int {
+    static func score(_ line: String, _ query: Query, skipSpeaker: Bool = true) -> Int {
         var seen = Set<String>()
         var total = 0
-        // Skip a "Name:" speaker label so a name alone doesn't make a line relevant.
+        // Only transcripts have speaker labels. A document prefix like
+        // "Destination:" can be the very keyword we're looking for.
         var body = Substring(line)
-        if let colon = line.firstIndex(of: ":"), line.distance(from: line.startIndex, to: colon) <= 32,
+        if skipSpeaker, let colon = line.firstIndex(of: ":"), line.distance(from: line.startIndex, to: colon) <= 32,
            line[line.index(after: colon)...].hasPrefix(" ") {
             body = line[line.index(after: colon)...]
         }

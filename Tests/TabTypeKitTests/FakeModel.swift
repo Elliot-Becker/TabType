@@ -8,6 +8,9 @@ import Foundation
 final class FakeModel: TokenModel {
     let vocab: VocabIndex
     let maxSequences = 20
+    var contextLength = Int.max
+    private(set) var tokenizations = 0
+    private(set) var evaluatedPrompt = ""
     private let names: [String]
     private let byteBase: Int
     private let rules: [(suffix: String, logits: [String: Float])]
@@ -39,14 +42,16 @@ final class FakeModel: TokenModel {
     deinit { buffers.forEach { $0.deallocate() } }
 
     func tokenize(_ text: String, addSpecial: Bool) -> [TokenID] {
-        text.utf8.map { TokenID(byteBase + Int($0)) }
+        tokenizations += 1
+        return text.utf8.map { TokenID(byteBase + Int($0)) }
     }
 
     func evaluatePrompt(_ tokens: [TokenID]) throws -> Logits {
         let bytes = tokens.flatMap { vocab.pieces[Int($0)] }
+        evaluatedPrompt = String(decoding: bytes, as: UTF8.self)
         sequences[0] = bytes
         releaseBuffers()
-        return logits(for: String(decoding: bytes, as: UTF8.self))
+        return logits(for: evaluatedPrompt)
     }
 
     func fork(to sequence: Int) { sequences[sequence] = sequences[0] }

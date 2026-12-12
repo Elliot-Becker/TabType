@@ -97,7 +97,9 @@ struct SettingsRow<Control: View>: View {
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) {
-                label.frame(minWidth: 106, maxWidth: .infinity, alignment: .leading)
+                // Probe the space for a readable column, not the unwrapped
+                // length of its explanation. Only stack if the control needs it.
+                label.frame(minWidth: 112, idealWidth: 145, maxWidth: .infinity, alignment: .leading)
                 value.fixedSize()
             }
             VStack(alignment: .leading, spacing: 8) { label; value }
@@ -117,6 +119,46 @@ struct SettingsRow<Control: View>: View {
         control.labelsHidden().toggleStyle(.switch)
             .menuStyle(.borderlessButton)
             .accessibilityLabel(title)
+    }
+}
+
+/// A compact value and disclosure mark. The menu contains a native, keyboard-
+/// accessible picker with a checkmark on the current choice.
+struct SettingsChoice<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(value: Value, label: String)]
+
+    init(_ title: String, selection: Binding<Value>, options: [(Value, String)]) {
+        self.title = title
+        _selection = selection
+        self.options = options
+    }
+
+    var body: some View {
+        let value = options.first { $0.value == selection }?.label ?? "Default"
+        Menu {
+            Picker(title, selection: $selection) {
+                ForEach(options.indices, id: \.self) { index in
+                    Text(options[index].label).tag(options[index].value)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 8) {
+                Text(value)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            .font(InterfaceFont.body)
+            .frame(minHeight: 22)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
     }
 }
 
@@ -265,8 +307,8 @@ struct SettingsGlass: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         if reduceTransparency {
-            content.background(Color(nsColor: .textBackgroundColor), in: shape)
-                .overlay(shape.strokeBorder(.secondary))
+            content.background(.primary.opacity(0.035), in: shape)
+                .overlay(shape.strokeBorder(.primary.opacity(0.14)))
         } else {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {

@@ -92,6 +92,63 @@ final class CompletionDecoderTests: XCTestCase {
         XCTAssertEqual(result.text, "essional")
     }
 
+    func testOrdinaryContextNeedsOneTokenizationAndKeepsAllInputs() throws {
+        let m = model(["Hi": [" there": 8]])
+        m.contextLength = 4096
+        let assembler = PromptAssembler(template: .base)
+        let input = PromptContext(typedText: "Hi ", screenText: "Meet at noon", clipboard: "Room 2")
+        let text = assembler.assemble(input)
+        let result = try CompletionDecoder.complete(text, model: m, source: (assembler, input))
+        XCTAssertEqual(result?.text, "there")
+        XCTAssertEqual(m.tokenizations, 1)
+        XCTAssertEqual(m.evaluatedPrompt, String(text.dropLast()))
+    }
+
+    func testLongMultilingualContextFitsSearchAndPreservesTemplateAndTypedWord() throws {
+        let m = FakeModel(pieces: ["<eos>", " prefer"], rules: ["I": [" prefer": 8]])
+        m.contextLength = 1024
+        let assembler = PromptAssembler(template: .chatMLNoThink)
+        let input = PromptContext(typedText: String(repeating: "🌎 ", count: 300) + "I pref",
+                                  screenText: String(repeating: "你好 ", count: 450) + "Last message",
+                                  clipboard: "Old clipboard text")
+        let text = assembler.assemble(input)
+        XCTAssertGreaterThan(text.utf8.count, m.contextLength)
+        let result = try XCTUnwrap(CompletionDecoder.complete(text, model: m, source: (assembler, input)))
+        XCTAssertEqual(result.text, "er")
+        XCTAssertLessThanOrEqual(result.promptTokens + 4 * (5 + 8) + 9 * 3 * 8, m.contextLength)
+        XCTAssertTrue(m.evaluatedPrompt.hasPrefix(ModelTemplate.chatMLNoThink.userPrefix))
+        XCTAssertTrue(m.evaluatedPrompt.contains(ModelTemplate.chatMLNoThink.assistantPrefix))
+        XCTAssertTrue(m.evaluatedPrompt.contains("Last message"))
+        XCTAssertFalse(m.evaluatedPrompt.contains("Old clipboard text"))
+        XCTAssertTrue(m.evaluatedPrompt.hasSuffix("🌎 I"))
+        XCTAssertFalse(m.evaluatedPrompt.contains("�"))
+    }
+
+    func testOverBudgetBaseTranscriptKeepsTheLatestTurnAndActualSpeaker() throws {
+        let m = model(["Hi": [" there": 8]])
+        m.contextLength = 1024
+        let assembler = PromptAssembler(template: .base)
+        let messages = String(repeating: "Ren: Some earlier context\n", count: 55) + "Ren: Are you there?"
+        let input = PromptContext(typedText: "Hi ", authorName: "Sam Chen", screenText: messages, isConversation: true)
+        let result = try CompletionDecoder.complete(assembler.assemble(input), model: m, source: (assembler, input))
+        XCTAssertEqual(result?.text, "there")
+        XCTAssertTrue(m.evaluatedPrompt.hasSuffix("Ren: Are you there?\nSam: Hi"))
+        XCTAssertLessThan(m.evaluatedPrompt.utf8.count, m.contextLength)
+    }
+
+    func testSupersededOversizedInputStopsBeforeEvaluatingAnyPrompt() {
+        let m = model(["Hi": [" there": 8]])
+        m.contextLength = 1024
+        let assembler = PromptAssembler(template: .base)
+        let input = PromptContext(typedText: "Hi ", screenText: String(repeating: "🌎", count: 1000))
+        XCTAssertThrowsError(try CompletionDecoder.complete(assembler.assemble(input), model: m,
+            source: (assembler, input), isCancelled: { m.tokenizations > 0 })) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertEqual(m.evaluatedPrompt, "")
+        XCTAssertTrue(m.liveCandidateSequences.isEmpty)
+    }
+
     func testDifferentTokenizationsOfOneWordMerge() throws {
         // " there" directly, or " the" + "re": same visible word, probabilities add.
         let m = model(["Hi": [" there": 2, " the": 2], "the": ["re": 10]])

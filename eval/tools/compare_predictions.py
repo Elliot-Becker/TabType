@@ -9,7 +9,7 @@ import pathlib
 import subprocess
 
 P = pathlib.Path
-PUBLIC_CASES = ["context-quality-v2", "focused-screen-v1", "seed-v1", "quality-holdout-v1"]
+PUBLIC_CASES = ["context-followups-v1", "context-quality-v2", "focused-screen-v1", "seed-v1", "quality-holdout-v1"]
 MODEL_HASH = "ff17d19ad5f8c7ddc205d1b8c6fadc360449f06a499440dce8c81db6302f19ac"
 
 def checksum(path):
@@ -67,6 +67,8 @@ def main():
         flags = ['run', '--model', str(args.model.resolve()), '--template', 'base', '--header',
                  '--author', 'Taylor Chen', '--threshold', '0.2', '--style', 'balanced',
                  '--max-words', '4', '--app-gates', '--cases', str(cases)]
+        if stem == "context-followups-v1":
+            flags.extend(['--screen-select', 'relevant'])
         runs = []
         for label,exe in [('before',args.before),('after',args.after)]:
             out = args.out / (stem + '-' + label + '.json')

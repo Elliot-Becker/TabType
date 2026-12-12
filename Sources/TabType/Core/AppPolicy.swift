@@ -30,11 +30,17 @@ struct AppPolicy {
     var isEnabled: Bool = true
     /// Never show/insert in password fields.
     var excludesSecureField: Bool = true
+    /// Keep conversation identity separate from permission to read its messages.
+    /// An isolated chat must still be kept out of generic cross-app reuse.
+    enum ConversationMode { case none, isolated, visibleMessages }
+    var conversationMode: ConversationMode = .none
+    var isConversationApp: Bool { conversationMode != .none }
     /// An explicit opt-out in a chat must also prevent a fallback to screenshots
     /// when the user has enabled screen context for their other apps.
     var includesScreenContext: Bool {
-        isEnabled && !terminalAgentOnly && (!isConversationApp || transcriptViaAX)
+        isEnabled && !terminalAgentOnly && conversationMode != .isolated
     }
+    var transcriptViaAX: Bool { includesScreenContext && conversationMode == .visibleMessages }
     /// Only Accessibility transcripts may bypass the global screenshot toggle.
     var forceScreenContext: Bool { transcriptViaAX }
     /// Electron/web apps report caret bounds that lag ~0.3-0.5s behind the real
@@ -45,11 +51,6 @@ struct AppPolicy {
     /// Code editors: suggest only in short chat inputs (sidebar panels), never the
     /// main editor surface — prose autocomplete there fights code completion.
     var chatPanelsOnly: Bool = false
-    /// Read a conversation using AX only. No screenshot fallback: screenshot
-    /// document context is controlled separately by the global opt-in.
-    var transcriptViaAX: Bool = false
-    /// Identifies messaging surfaces even when the user disables transcript reading.
-    var isConversationApp: Bool = false
     /// A browser's app-level policy is the starting point for website rules.
     var isBrowser = false
     /// Overrides the default screen-context character budget for this app (nil = use
@@ -142,7 +143,7 @@ extension AppPolicy {
             lines.append("Uses Accessibility to read visible messages without taking screenshots.")
             lines.append("Includes up to \(cap) characters of conversation in each prediction.")
         } else if isConversationApp {
-            lines.append("Conversation reading and screenshots are off for this chat.")
+            lines.append("Conversation reading and screen context are off for this chat.")
         } else if includesScreenContext {
             lines.append("If screen context is on, uses up to \(cap) characters near the cursor.")
         }
@@ -385,8 +386,7 @@ enum AppPolicyStore {
 
     private static func configureChat(_ policy: inout AppPolicy, read: Bool) {
         guard !policy.terminalAgentOnly else { return }
-        policy.isConversationApp = true
-        policy.transcriptViaAX = read
+        policy.conversationMode = read ? .visibleMessages : .isolated
         if policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
     }
 
@@ -437,7 +437,7 @@ enum AppPolicyStore {
             if o.enabled == false { policy.isEnabled = false }
             if let m = o.midLineEnabled { policy.allowsMidLine = m }
             if let style = o.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) { policy.predictionStyle = style }
-            if let learn = o.learnFromWriting { policy.learnFromWriting = learn }
+            if let learn = o.learnFromWriting, policy.learnFromWriting != false { policy.learnFromWriting = learn }
             if !o.customInstructions.isEmpty {
                 policy.customInstructions = policy.customInstructions.isEmpty
                     ? o.customInstructions

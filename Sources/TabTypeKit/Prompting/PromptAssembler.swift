@@ -133,7 +133,10 @@ public struct PromptAssembler: Sendable {
             var text = s
             var n = tokens(text)
             while n > limit, !text.isEmpty {
-                let keep = max(1, Int(Double(text.count) * Double(limit) / Double(n) * 0.95))
+                // A single grapheme can cost several tokens. If it cannot fit,
+                // drop it instead of repeatedly tokenizing the same character.
+                let keep = min(text.count - 1, max(1, Int(Double(text.count) * Double(limit) / Double(n) * 0.95)))
+                guard keep > 0 else { return "" }
                 text = keepEnd ? String(text.suffix(keep)) : String(text.prefix(keep))
                 n = tokens(text)
             }
@@ -195,7 +198,7 @@ public struct PromptAssembler: Sendable {
         user.append("I'm typing a text\(whereText). Continue it exactly where it stops, as I would write it: "
                     + "same language, tone and formatting. Write only the continuation of my text — "
                     + "never answer it, comment on it, or address me.")
-        if let name = c.authorName, !name.isEmpty { user.append("My name is \(name).") }
+        if let name = author(c) { user.append("My name is \(name).") }
         if let notes = clean(c.customInstructions, limit: budgets.customInstructions) {
             user.append("About me and how I write: \(notes)")
         }
@@ -226,12 +229,17 @@ public struct PromptAssembler: Sendable {
         return parts.isEmpty ? nil : parts.joined(separator: " — ")
     }
 
+    private func author(_ c: PromptContext) -> String? {
+        guard let name = clean(c.authorName, limit: 80) else { return nil }
+        return name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     private func speaker(_ c: PromptContext) -> String {
-        let first = c.authorName?.split(separator: " ").first.map(String.init)
-        return (first?.isEmpty == false ? first : nil) ?? "Me"
+        author(c)?.split(separator: " ").first.map(String.init) ?? "Me"
     }
 
     private func typedText(_ c: PromptContext) -> String {
+        guard budgets.typedText > 0 else { return "" }
         let full = strip(c.typedText)
         guard full.count > budgets.typedText else { return full }
         let cut = full.index(full.endIndex, offsetBy: -budgets.typedText)
@@ -261,7 +269,7 @@ public struct PromptAssembler: Sendable {
     }
 
     private func clean(_ value: String?, limit: Int) -> String? {
-        guard let v = value.map(strip)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else {
+        guard limit > 0, let v = value.map(strip)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else {
             return nil
         }
         return v.count > limit ? String(v.prefix(limit)) : v

@@ -163,8 +163,11 @@ public enum CompletionDecoder {
 
     /// - Parameter text: everything before the caret, as it should be continued
     ///   (context included). The typed text must be at its very end.
+    /// - Parameter source: Optional structured input for shortening an oversized
+    ///   prompt without breaking the template or cutting the typed word.
     /// - Parameter isCancelled: polled between decode steps; a true result aborts.
     public static func complete(_ text: String, model: TokenModel, options: DecoderOptions = DecoderOptions(),
+                                source: (assembler: PromptAssembler, context: PromptContext)? = nil,
                                 isCancelled: @escaping () -> Bool = { false }) throws -> CompletionResult? {
         if isCancelled() { throw CancellationError() }
         var split = HealSplit.split(text)
@@ -179,12 +182,57 @@ public enum CompletionDecoder {
         }
         guard !promptTokens.isEmpty else { return nil }
 
+        if let source {
+            let limit = promptLimit(model: model, options: options, healBytes: split.heal.count)
+            if promptTokens.count > limit {
+                guard let fitted = try fitPrompt(source, model: model, limit: limit, heal: split.heal,
+                                                  isCancelled: isCancelled) else { return nil }
+                promptTokens = fitted
+            }
+        }
+        if isCancelled() { throw CancellationError() }
         var session = Session(model: model, options: options, heal: split.heal,
                               promptLength: promptTokens.count, isCancelled: isCancelled)
         defer { session.dropSequences() }
         let logits = try model.evaluatePrompt(promptTokens)
         if isCancelled() { throw CancellationError() }
         return try session.run(promptLogits: logits, allowed: allowed)
+    }
+
+    /// The unified cache also holds generated tokens from every live branch.
+    /// Reserve space for the search, counting at most one token per healed byte.
+    /// Even extreme experimental beam sizes leave half the window for input.
+    private static func promptLimit(model: TokenModel, options: DecoderOptions, healBytes: Int) -> Int {
+        let slots = model.maxSequences - 1
+        let starts = min(slots, options.candidates + (options.hint.isEmpty ? 0 : 1))
+        let first = starts * (healBytes + options.maxTokensPerWord)
+        let extraWords = options.extensionThreshold > 1 ? 0 : max(0, options.maxWords - 1)
+        let tail = min(slots, options.beamWidth) * extraWords * options.maxTokensPerWord
+        return model.contextLength - min(model.contextLength / 2, first + tail)
+    }
+
+    /// Reassemble oversized prompts on the model queue, retaining the original
+    /// template and caret bytes. Ordinary requests never pay for a second pass.
+    private static func fitPrompt(_ source: (assembler: PromptAssembler, context: PromptContext),
+                                  model: TokenModel, limit: Int, heal: [UInt8],
+                                  isCancelled: () -> Bool) throws -> [TokenID]? {
+        var assembler = source.assembler
+        var context = source.context
+        context.clipboard = nil
+        assembler.budgets.customInstructions = min(assembler.budgets.customInstructions, 160)
+        assembler.budgets.screenText = min(assembler.budgets.screenText, 600)
+        while true {
+            if isCancelled() { throw CancellationError() }
+            let smaller = assembler.assemble(context)
+            let next = heal.isEmpty ? HealSplit(prompt: smaller, heal: []) : HealSplit.split(smaller)
+            guard next.heal == heal else { return nil }
+            let tokens = model.tokenize(next.prompt, addSpecial: true)
+            guard !tokens.isEmpty else { return nil }
+            if tokens.count <= limit { return tokens }
+            guard assembler.budgets.typedText > 64 else { return nil }
+            assembler.budgets.typedText = max(64, assembler.budgets.typedText / 2)
+            assembler.budgets.screenText /= 2
+        }
     }
 }
 

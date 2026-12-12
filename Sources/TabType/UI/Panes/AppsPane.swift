@@ -18,8 +18,10 @@ enum AppDestination: Hashable {
 }
 
 struct AppsSettingsView: View {
+    /// An explicit app list allows an isolated window to be rendered without
+    /// observing which apps happen to be open on the developer's computer.
+    let runningApps: [RunningApp]?
     @EnvironmentObject private var settings: AppSettings
-    @Environment(\.colorSchemeContrast) private var contrast
     @State private var apps: [RunningApp] = []
     @State private var search = ""
     @State private var selected: AppDestination?
@@ -89,7 +91,7 @@ struct AppsSettingsView: View {
                 .onSubmit {
                     guard let first = filteredApps.first else { return }
                     selected = .app(first.id)
-                    focusedRow = selected
+                    focusedRow = .app(first.id)
                 }
                 .onExitCommand {
                     if search.isEmpty { finding = false } else { search = "" }
@@ -120,7 +122,7 @@ struct AppsSettingsView: View {
                         }
                         .padding(.vertical, 3)
                     }
-                    Divider().padding(.vertical, 8).padding(.horizontal, 8)
+                    SettingsRule().padding(.vertical, 8).padding(.horizontal, 8)
                     Text(query.isEmpty ? "Running and saved" : "Search results")
                         .font(InterfaceFont.secondary.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -138,7 +140,7 @@ struct AppsSettingsView: View {
                 let next = index + (direction == .down ? 1 : -1)
                 guard destinations.indices.contains(next) else { return }
                 selected = destinations[next]
-                focusedRow = selected
+                focusedRow = destinations[next]
             }
             .onChange(of: current) { _, value in
                 if let value { proxy.scrollTo(value) }
@@ -154,15 +156,9 @@ struct AppsSettingsView: View {
             label()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 8).padding(.vertical, 6)
-                .background {
-                    if active {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.primary.opacity(contrast == .increased ? 0.22 : 0.10))
-                    }
-                }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SidebarButtonStyle(selected: active))
         .focused($focusedRow, equals: item)
         .accessibilityAddTraits(active ? .isSelected : [])
         .id(item)
@@ -197,6 +193,10 @@ struct AppsSettingsView: View {
     }
 
     private func reload() {
+        if let runningApps {
+            apps = runningApps
+            return
+        }
         let workspace = NSWorkspace.shared
         var indexed: [String: RunningApp] = [:]
         for app in workspace.runningApplications where app.activationPolicy == .regular {
@@ -209,11 +209,13 @@ struct AppsSettingsView: View {
             indexed[id] = RunningApp(id: id, name: name.hasSuffix(".app") ? String(name.dropLast(4)) : name,
                                      icon: url.map { workspace.icon(forFile: $0.path) })
         }
-        apps = indexed.values.sorted {
+        let sorted = indexed.values.sorted {
             let order = $0.name.localizedCaseInsensitiveCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
-        selected = selection
+        apps = sorted
+        let matches = sorted.filter { $0.matches(query) }.map(\.id)
+        selected = AppDestination.resolve(selected, matching: matches, searching: !query.isEmpty)
     }
 }
 
@@ -244,11 +246,7 @@ private struct TriStatePicker: View {
 
     var body: some View {
         SettingsRow(title, detail: detail) {
-            Picker(title, selection: $value) {
-                Text("Default").tag(nil as Bool?)
-                Text(onLabel).tag(true as Bool?)
-                Text(offLabel).tag(false as Bool?)
-            }
+            SettingsChoice(title, selection: $value, options: [(nil, "Default"), (true, onLabel), (false, offLabel)])
         }
     }
 }
@@ -288,7 +286,7 @@ private struct AppOverrideDetail: View {
                 }
             }
             if !AppPolicyStore.isProtected(app.id) {
-                context
+                if !resolved.terminalAgentOnly { context }
                 suggestions
                 appearance
                 troubleshooting
@@ -329,23 +327,31 @@ private struct AppOverrideDetail: View {
         }
     }
 
+    private var conversationDetail: String {
+        if resolved.isBrowser && override.readConversation == nil {
+            return "Supported chat websites use Accessibility to read visible messages by default."
+        }
+        if resolved.isConversationApp && !resolved.transcriptViaAX {
+            return "Off for this chat. TabType skips visible messages and screenshot context."
+        }
+        return resolved.transcriptViaAX && resolved.isEnabled
+            ? "On for this app. Accessibility supplies visible messages even when screenshots are off."
+            : "When on, TabType reads visible messages through Accessibility even if screenshots are off."
+    }
+
     private var context: some View {
         SettingsSection("Context") {
-            if !resolved.terminalAgentOnly {
-                TriStatePicker(title: "Read conversation", value: $override.readConversation,
-                               detail: "Uses Accessibility to read visible messages, even when screenshots are off.")
-                SettingsRow("Context size", detail: "Maximum characters from the screen or conversation sent to the local model.") {
-                    Picker("Context size", selection: Binding(
-                        get: { override.contextSize ?? "default" },
-                        set: { override.contextSize = $0 == "default" ? nil : $0 }
-                    )) {
-                        Text("Default (\(AppPolicyStore.defaultContextCap(forBundleId: app.id).formatted()))")
-                            .tag("default")
-                        Text("Small (300)").tag("small")
-                        Text("Large (\(AppPolicyStore.chatContextCap.formatted()))").tag("large")
-                    }
-                    .disabled(!resolved.includesScreenContext)
-                }
+            TriStatePicker(title: "Read conversation", value: $override.readConversation, detail: conversationDetail)
+            SettingsRow("Context size", detail: "Maximum characters from the screen or conversation used for each suggestion.") {
+                SettingsChoice("Context size", selection: Binding(
+                    get: { override.contextSize ?? "default" },
+                    set: { override.contextSize = $0 == "default" ? nil : $0 }
+                ), options: [
+                    ("default", "Default (\(AppPolicyStore.defaultContextCap(forBundleId: app.id).formatted()))"),
+                    ("small", "Small (300)"),
+                    ("large", "Large (\(AppPolicyStore.chatContextCap.formatted()))")
+                ])
+                .disabled(!resolved.includesScreenContext)
             }
             TriStatePicker(title: "Learn from my writing", value: $override.learnFromWriting,
                            detail: "Requires learning in Personalization. Website exclusions still apply.",
@@ -356,22 +362,17 @@ private struct AppOverrideDetail: View {
     private var suggestions: some View {
         SettingsSection("Suggestions") {
             SettingsRow("Prediction style") {
-                Picker("Prediction style", selection: Binding(
+                SettingsChoice("Prediction style", selection: Binding(
                     get: { override.predictionStyle.flatMap(PredictionStyle.init(rawValue:))?.rawValue ?? "default" },
                     set: { override.predictionStyle = $0 == "default" ? nil : $0 }
-                )) {
-                    Text("Default").tag("default")
-                    ForEach(PredictionStyle.allCases, id: \.self) { style in
-                        Text(style.rawValue.capitalized).tag(style.rawValue)
-                    }
-                }
+                ), options: [("default", "Default")] + PredictionStyle.allCases.map { ($0.rawValue, $0.rawValue.capitalized) })
             }
             TriStatePicker(title: "Mid-line suggestions", value: $override.midLineEnabled,
                            detail: "Suggest text when more text follows the cursor.")
             TriStatePicker(title: "Autocorrect", value: $override.autocorrectEnabled)
             TriStatePicker(title: "Tab key", value: $override.disableTabKey,
                            detail: "Reserve Tab for indenting or moving between fields.",
-                           onLabel: "Reserved", offLabel: "Accept")
+                           onLabel: "Reserved", offLabel: "Enabled")
         }
     }
 
@@ -399,22 +400,20 @@ private struct AppOverrideDetail: View {
                     ), in: -6...6, step: 0.5)
                 }
             }
-            SettingsRow("Use gray suggestion text") {
-                Toggle("Use gray suggestion text", isOn: optionalFlag(\.greySuggestion))
-            }
+            Toggle("Use gray suggestion text", isOn: optionalFlag(\.greySuggestion))
         }
     }
 
     private var troubleshooting: some View {
         SettingsSection("Troubleshooting") {
-            SettingsRow("Use a text mirror", detail: "Show the current line and suggestion in a floating preview.") {
-                Toggle("Use a text mirror", isOn: optionalFlag(\.textMirror))
+            Toggle(isOn: optionalFlag(\.textMirror)) {
+                SettingDescription(title: "Use a text mirror", detail: "Show the current line and suggestion in a floating preview.")
             }
-            SettingsRow("Suggest in small fields", detail: "Include search boxes and other short fields.") {
-                Toggle("Suggest in small fields", isOn: optionalFlag(\.ignoreSizeThresholds))
+            Toggle(isOn: optionalFlag(\.ignoreSizeThresholds)) {
+                SettingDescription(title: "Suggest in small fields", detail: "Include search boxes and other short fields.")
             }
-            SettingsRow("Compatibility mode", detail: "Paste via the clipboard if suggestions aren’t inserted reliably.") {
-                Toggle("Compatibility mode", isOn: $override.improveCompatibility)
+            Toggle(isOn: $override.improveCompatibility) {
+                SettingDescription(title: "Compatibility mode", detail: "Paste via the clipboard if suggestions aren’t inserted reliably.")
             }
             DisclosureGroup("Insertion workarounds") {
                 VStack(alignment: .leading, spacing: 14) {
@@ -422,31 +421,27 @@ private struct AppOverrideDetail: View {
                         .font(InterfaceFont.secondary).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Insert accepted text by")
-                        Picker("Insert accepted text by", selection: Binding(
+                        SettingsChoice("Insert accepted text by", selection: Binding(
                             get: { override.insertionChunkSize ?? Int.min },
-                            set: { override.insertionChunkSize = $0 == Int.min ? nil : $0 })) {
-                            Text("Default").tag(Int.min)
-                            Text("Type").tag(16)
-                            Text("Type one character at a time").tag(1)
-                            Text("Type four characters at a time").tag(4)
-                            Text("Paste").tag(0)
-                            Text("Type first word, then paste").tag(-1)
-                        }
+                            set: { override.insertionChunkSize = $0 == Int.min ? nil : $0 }), options: [
+                            (Int.min, "Default"),
+                            (16, "Type"),
+                            (1, "Type one character at a time"),
+                            (4, "Type four characters at a time"),
+                            (0, "Paste"),
+                            (-1, "Type first word, then paste")
+                        ])
                         .labelsHidden()
                     }
-                    workaround("Use non-breaking spaces", \.nonBreakingSpaces)
-                    workaround("Send spaces as Space key presses", \.spaceKeyEvents)
-                    workaround("Paste and Match Style", \.pasteMatchStyle)
-                    workaround("Press Backspace after pasting", \.backspaceAfterPaste)
-                    workaround("Use straight quotes", \.straightQuotes)
+                    Toggle("Use non-breaking spaces", isOn: optionalFlag(\.nonBreakingSpaces))
+                    Toggle("Send spaces as Space key presses", isOn: optionalFlag(\.spaceKeyEvents))
+                    Toggle("Paste and Match Style", isOn: optionalFlag(\.pasteMatchStyle))
+                    Toggle("Press Backspace after pasting", isOn: optionalFlag(\.backspaceAfterPaste))
+                    Toggle("Use straight quotes", isOn: optionalFlag(\.straightQuotes))
                 }
                 .padding(.top, 8)
             }
         }
-    }
-
-    private func workaround(_ title: String, _ key: WritableKeyPath<AppOverride, Bool?>) -> some View {
-        SettingsRow(title) { Toggle(title, isOn: optionalFlag(key)) }
     }
 }
 

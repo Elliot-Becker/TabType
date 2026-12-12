@@ -228,7 +228,8 @@ final class Engine: ObservableObject {
         }
         writingDraft = nil
         buffer = ""
-        lastPredictedRequest = nil
+        dropPendingEdits()
+        resetConversationContext()
         clearSuggestion()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
             guard !PowerMonitor.shared.shouldPauseCapture, ContentAccessPolicy.isCurrent(origin) else { return }
@@ -310,6 +311,25 @@ final class Engine: ObservableObject {
         return true
     }
 
+    /// Some chats reuse the exact same composer after sending or switching
+    /// threads. Invalidate its old text immediately, before the delayed refresh.
+    private func resetConversationContext() {
+        ScreenContextProvider.shared.discardHistory()
+        cancelContextWait()
+        lastPredictedRequest = nil
+        lastReq = nil
+        lastReqOrigin = nil
+        lastPrewarmRequest = nil
+        prewarmTask?.cancel()
+        router.current.clearRecent()
+    }
+
+    private func cancelContextWait() {
+        contextWait?.cancel()
+        contextWait = nil
+        contextWaitStarted = nil
+    }
+
     /// When a screen capture lands with genuinely new content while a suggestion is
     /// visible (or a prediction is imminent), regenerate against the fresh context —
     /// otherwise a capture only ever benefits the NEXT prediction and suggestions
@@ -317,13 +337,14 @@ final class Engine: ObservableObject {
     private func installFreshContextRekick() {
         ScreenContextProvider.shared.onFreshContext = { [weak self] bundleId in
             guard let self, let origin = self.currentSurface(), origin.bundleId == bundleId else { return }
-            // Only worth a regeneration when something is (about to be) on screen.
-            guard self.currentSuggestion != nil || !self.buffer.isEmpty || self.inFlight != nil else { return }
-            // Never regenerate over a remainder being Tabbed through.
-            guard !self.session.isProtectingRemainder else { return }
-            self.contextWait?.cancel()
-            self.contextWait = nil
+            let waiting = self.contextWait != nil
+            self.cancelContextWait()
+            // Keep an accepted phrase stable, but discard the continuation
+            // computed against an older conversation, even for that phrase.
+            self.lookahead = nil
             self.lastPredictedRequest = nil
+            guard !self.session.isProtectingRemainder,
+                  waiting || self.currentSuggestion != nil || !self.buffer.isEmpty || self.inFlight != nil else { return }
             self.clearSuggestion()
             Log.shared.debug("engine.fresh_screen_context_for")
             self.schedulePrediction()
@@ -427,8 +448,7 @@ final class Engine: ObservableObject {
                 self.dropPendingEdits()   // a click can move the caret
                 let unknownConversation = origin.isConversation && origin.conversation == nil
                 if unknownConversation {
-                    ScreenContextProvider.shared.discardHistory()
-                    self.lastPredictedRequest = nil
+                    self.resetConversationContext()
                     self.clearSuggestion()
                 }
                 // Even without a ghost, a click can move text focus (e.g. web
@@ -1475,32 +1495,11 @@ final class Engine: ObservableObject {
         if screenContextEnabled && !PowerMonitor.shared.shouldPauseCapture {
             ScreenContextProvider.shared.refreshIfStale(origin: origin)
         }
-        let screenCap = policy.screenContextCap ?? AppPolicyStore.defaultContextCap
-        var screen = screenContextEnabled ? ScreenContextProvider.shared.context(for: origin, cap: screenCap) : nil
-        var screenContext = screen?.text ?? ""
-        if screenContextEnabled, screen == nil, policy.forceScreenContext, !forceNextPrediction,
-           ScreenContextProvider.shared.isCapturing {
-            if contextWaitStarted == nil { contextWaitStarted = Date() }
-            if let started = contextWaitStarted, Date().timeIntervalSince(started) < 0.3 {
-                if contextWait == nil {
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, ContentAccessPolicy.isCurrent(origin) else { return }
-                        self.contextWait = nil
-                        self.schedulePrediction()
-                    }
-                    contextWait = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
-                }
-                Log.shared.debug("engine.predict_waiting_for_the_first_conversation_capture")
-                return
-            }
-        }
         expectedLimit = policy.inputContextChars ?? AppSettings.inputContextChars
         let readAt = Engine.uptimeNow()
         var ctx = ContextReader.gather(
             origin: origin,
             fallbackBuffer: buffer,
-            screenContext: screenContext,
             inputChars: expectedLimit,
             wantsDocumentHead: policy.documentProfile)
         guard ContentAccessPolicy.isCurrent(origin) else { return }
@@ -1520,17 +1519,6 @@ final class Engine: ObservableObject {
             ctx.input = typed
             ctx.afterCursor = ""
             ctx.hasInput = !typed.isEmpty
-        }
-
-        // Now that the typed text is known, older screen lines that share its words
-        // may replace some of the newest ones (same character budget).
-        if screen != nil,
-           let relevant = ScreenContextProvider.shared.context(
-               for: origin, cap: screenCap, typed: ctx.input,
-               extraQuery: [origin.conversation?.recipient, ctx.windowTitle, ctx.placeholder]
-                   .compactMap { $0 }.filter { !$0.isEmpty }) {
-            screen = relevant
-            screenContext = relevant.text
         }
 
         // Google Docs renders to canvas — AX text is unavailable until the user
@@ -1577,6 +1565,34 @@ final class Engine: ObservableObject {
 
         if !forceNextPrediction, !policy.allowsMidLine, !ctx.afterCursor.isEmpty { return }
         if PredictionText.splitsWord(before: ctx.input, after: ctx.afterCursor) { return }
+
+        // Read the cache once, after the input gates. The final query can
+        // select a relevant older fact or the text closest to the caret.
+        let screenCap = policy.screenContextCap ?? AppPolicyStore.defaultContextCap
+        let screen = screenContextEnabled ? ScreenContextProvider.shared.context(
+            for: origin, cap: screenCap, typed: ctx.input,
+            extraQuery: [origin.conversation?.recipient, ctx.windowTitle, ctx.placeholder]
+                .compactMap { $0 }.filter { !$0.isEmpty }) : nil
+        let screenContext = screen?.text ?? ""
+        if screenContextEnabled, screen == nil, policy.forceScreenContext, !forceNextPrediction,
+           ScreenContextProvider.shared.isCapturing {
+            if contextWaitStarted == nil { contextWaitStarted = Date() }
+            if let started = contextWaitStarted, Date().timeIntervalSince(started) < 0.3 {
+                if contextWait == nil {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.contextWait = nil
+                        guard ContentAccessPolicy.isCurrent(origin) else { return }
+                        self.schedulePrediction()
+                    }
+                    contextWait = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+                }
+                Log.shared.debug("engine.predict_waiting_for_the_first_conversation_capture")
+                return
+            }
+        }
+        if screen != nil || forceNextPrediction { cancelContextWait() }
 
         let engine = router.current
         let clipboard = settings.useClipboardContext ? freshClipboardText() : ""
@@ -1777,7 +1793,7 @@ final class Engine: ObservableObject {
 
     private func currentFieldText(in origin: ContentAccessPolicy.Snapshot, policy: AppPolicy) -> ContextReader.Result? {
         let readAt = Engine.uptimeNow()
-        var field = ContextReader.gather(origin: origin, fallbackBuffer: buffer, screenContext: "", inputChars: expectedLimit)
+        var field = ContextReader.gather(origin: origin, fallbackBuffer: buffer, inputChars: expectedLimit)
         guard ContentAccessPolicy.isCurrent(origin) else { return nil }
         if field.hasAccessibleText {
             field.input = reconcile(axInput: field.input, readAt: readAt, element: origin.element)
@@ -2310,9 +2326,7 @@ final class Engine: ObservableObject {
         pauseCapture?.cancel()
         prewarmTask?.cancel()
         lastPrewarmRequest = nil
-        contextWait?.cancel()
-        contextWait = nil
-        contextWaitStarted = nil
+        cancelContextWait()
         fieldRead = nil
         pendingKeys.removeAll()
         buffer = ""
@@ -2342,6 +2356,7 @@ final class Engine: ObservableObject {
             deferredWhileInFlight = false
         }
         lookahead = nil
+        pendingPlacement = nil
         suggestionAnchor = nil
         session.clear()
         hostExpectedLen = nil

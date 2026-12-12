@@ -65,8 +65,8 @@ struct PaneIcon: View {
     }
 }
 
-/// Buttons only change their ink on hover. Motion belongs to activation, which
-/// also covers a second click on an already selected destination.
+/// Only a press or selection changes the row. Activation also animates
+/// a second click on an already selected destination.
 struct SidebarButtonStyle: ButtonStyle {
     let selected: Bool
     @Environment(\.colorSchemeContrast) private var contrast
@@ -118,7 +118,7 @@ struct PaneRow: View {
         }
         .font(InterfaceFont.body)
         .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 29, alignment: .leading)
         .contentShape(Rectangle())
     }
 }

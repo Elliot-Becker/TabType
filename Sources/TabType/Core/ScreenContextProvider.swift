@@ -286,8 +286,10 @@ final class ScreenContextProvider: ObservableObject {
                 caret ?? AccessibilityBridge.caretRect(of: origin.element))
     }
 
-    nonisolated private static func ocr(_ image: CGImage, window: CGRect, layout: ScreenOCRLayout,
-                                        draft: String, cap: Int, columnar: Bool) -> ScreenOCRLayout.Reading? {
+    /// Runs on a supplied image only, so tests can exercise Vision on a rendered
+    /// document without requesting access to the screen or the user's apps.
+    nonisolated static func ocr(_ image: CGImage, window: CGRect, layout: ScreenOCRLayout,
+                                draft: String, cap: Int, columnar: Bool) -> ScreenOCRLayout.Reading? {
         // Crop both axes before recognition. Keep the actual rounded origin
         // when mapping Vision's normalized bounds back to the writing column.
         let scaleX = CGFloat(image.width) / window.width

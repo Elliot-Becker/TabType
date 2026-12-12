@@ -7,9 +7,6 @@ import ApplicationServices
 enum ContextReader {
 
     struct Result {
-        /// Dedup key: has the effective model input (screen context + typed input)
-        /// changed since the last prediction? Never sent to the model itself.
-        var dedupKey: String
         /// Just the text before the caret (the thing to continue).
         var input: String
         /// Text immediately after the caret, if the AX element exposes it (true
@@ -38,7 +35,6 @@ enum ContextReader {
     }
 
     /// - fallbackBuffer: keystroke buffer used when AX text isn't available.
-    /// - screenContext: remembered on-screen text (may be empty).
     /// - inputChars: cap on how much of the current input (before the caret) to send.
     /// - afterChars: cap on how much text after the caret to send, for fill-in-the-middle.
     /// - wantsDocumentHead: long-form apps — also grab the document's first lines
@@ -46,7 +42,6 @@ enum ContextReader {
     @MainActor
     static func gather(origin: ContentAccessPolicy.Snapshot,
                        fallbackBuffer: String,
-                       screenContext: String,
                        inputChars: Int,
                        afterChars: Int = 300,
                        wantsDocumentHead: Bool = false) -> Result {
@@ -64,18 +59,8 @@ enum ContextReader {
         let windowTitle = origin.windowTitle ?? ""
         let placeholder = AccessibilityBridge.stringAttribute(kAXPlaceholderValueAttribute as String, of: focused) ?? ""
 
-        // Changes on either side of the caret and changes to the situation can
-        // change the prediction even when the text before the caret is unchanged.
-        var key = Hasher()
-        key.combine(input)
-        key.combine(afterCursor)
-        key.combine(documentStart)
-        key.combine(windowTitle)
-        key.combine(placeholder)
-        key.combine(screenContext)
-
         guard ContentAccessPolicy.isCurrent(origin) else { return empty() }
-        return Result(dedupKey: String(key.finalize()), input: input, afterCursor: afterCursor,
+        return Result(input: input, afterCursor: afterCursor,
                       focused: focused, window: window,
                       hasInput: !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       hasAccessibleText: parts != nil, hasSelection: (selection?.length ?? 0) > 0,
@@ -83,7 +68,7 @@ enum ContextReader {
     }
 
     private static func empty() -> Result {
-        Result(dedupKey: "", input: "", afterCursor: "", focused: nil, window: nil, hasInput: false)
+        Result(input: "", afterCursor: "", focused: nil, window: nil, hasInput: false)
     }
 
     private typealias TextParts = (before: String, after: String, head: String)

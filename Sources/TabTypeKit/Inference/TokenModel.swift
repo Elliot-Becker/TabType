@@ -26,6 +26,8 @@ public struct BatchEntry: Equatable {
 /// extended independently, and dropped when the request finishes.
 public protocol TokenModel: AnyObject {
     var vocab: VocabIndex { get }
+    /// Token slots shared by the prompt and the candidate sequences.
+    var contextLength: Int { get }
     /// Maximum number of KV sequences (prompt + candidates).
     var maxSequences: Int { get }
     func tokenize(_ text: String, addSpecial: Bool) -> [TokenID]
@@ -41,4 +43,9 @@ public protocol TokenModel: AnyObject {
     func decode(_ entries: [BatchEntry]) throws -> [Logits]
     /// Remove a candidate sequence from the cache.
     func drop(sequence: Int)
+}
+
+public extension TokenModel {
+    /// A scripted model need not impose a context window.
+    var contextLength: Int { .max }
 }

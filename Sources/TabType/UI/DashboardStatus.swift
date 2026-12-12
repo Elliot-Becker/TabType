@@ -8,6 +8,7 @@ struct DashboardStatus: View {
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var models: LlamaModelManager
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var colorScheme
     @State private var trusted = AccessibilityBridge.isTrusted()
 
     private enum Action {
@@ -84,7 +85,7 @@ struct DashboardStatus: View {
             if contrast == .increased {
                 Color(nsColor: .controlBackgroundColor)
             } else {
-                Image("DashboardLandscape", bundle: .module)
+                landscape
                     .resizable().scaledToFill().accessibilityHidden(true)
             }
         }
@@ -93,6 +94,17 @@ struct DashboardStatus: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             trusted = AccessibilityBridge.isTrusted()
         }
+    }
+
+    private var landscape: Image {
+        #if DEBUG
+        // SwiftPM's test host copies the raw catalog. Xcode app builds
+        // instead resolve the correct appearance from the compiled catalog.
+        if let raw = Bundle.module.url(forResource: colorScheme == .dark ? "Dusk" : "Dawn",
+                                      withExtension: "png", subdirectory: "Assets.xcassets/DashboardLandscape.imageset"),
+           let image = NSImage(contentsOf: raw) { return Image(nsImage: image) }
+        #endif
+        return Image("DashboardLandscape", bundle: .module)
     }
 
     @ViewBuilder private func control(for action: Action) -> some View {

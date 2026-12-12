@@ -26,28 +26,31 @@ struct WritingPrivacyControls: View {
     }
 
     private var historySection: some View {
-        Section("Writing privacy") {
+        SettingsSection("Writing privacy") {
             if let issue = store.storageIssue {
-                Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
-                    .font(.callout)
-                Button("Retry Secure Storage") { store.retrySecureStorage() }
+                HStack(spacing: 12) {
+                    Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
+                        .font(InterfaceFont.secondary)
+                    Spacer(minLength: 0)
+                    Button("Retry Secure Storage") { store.retrySecureStorage() }
+                }
             } else {
-                Label("Writing key protected by macOS Keychain", systemImage: "lock.shield")
-                    .font(.callout).foregroundStyle(.secondary)
+                Label("macOS Keychain protects the key to your saved writing.", systemImage: "lock.shield")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
             }
-            Picker("Keep learned writing", selection: Binding(get: { settings.historyRetentionDays }, set: { days in
-                if store.expiringCount(days: days) > 0 { pendingDays = days }
-                else { applyRetention(days) }
-            })) {
-                Text("Until I erase it").tag(0)
-                Text("7 days").tag(7)
-                Text("30 days").tag(30)
-                Text("90 days").tag(90)
-                Text("1 year").tag(365)
+            SettingsRow("Keep learned writing", detail: "The time limit starts at the last edit. Updated Macs sync deletions. Erase old copies and backups separately.") {
+                SettingsChoice("Keep learned writing", selection: Binding(get: { settings.historyRetentionDays }, set: { days in
+                    if store.expiringCount(days: days) > 0 { pendingDays = days }
+                    else { applyRetention(days) }
+                }), options: [
+                    (0, "Until I erase it"),
+                    (7, "7 days"),
+                    (30, "30 days"),
+                    (90, "90 days"),
+                    (365, "1 year")
+                ])
+                .disabled(store.storageIssue != nil)
             }
-            .disabled(store.storageIssue != nil)
-            Text("Expiry uses the last time a piece of writing changed. Existing installations keep their writing until you select a limit. Deletion records help updated Macs keep erased writing out of sync; old copies and backups must be handled separately.")
-                .font(.caption).foregroundStyle(.secondary)
             ForEach(store.appScopes) { scope in
                 scopeRow(scope)
             }
@@ -58,18 +61,23 @@ struct WritingPrivacyControls: View {
     }
 
     private func scopeRow(_ scope: WritingStore.Scope) -> some View {
-        let label = (scope.host.map { $0 + " · " } ?? "") + appName(scope.bundleId) + ": " + String(scope.count)
-        return HStack {
-            Text(label).font(.callout)
-            Spacer()
+        let app = appName(scope.bundleId)
+        let detail = (scope.host == nil ? "" : app + " · ") + scope.count.formatted() + " saved"
+        return HStack(spacing: 12) {
+            SettingDescription(title: scope.host ?? app, detail: detail)
+            Spacer(minLength: 0)
             Button(scope.host == nil ? "Erase App History…" : "Erase Website History…", role: .destructive) {
                 eraseScope = scope
             }
+            .accessibilityLabel("Erase writing for " + (scope.host ?? app))
         }
     }
 
     var body: some View {
-        Group { historySection; websiteSection }
+        VStack(alignment: .leading, spacing: 30) {
+            historySection
+            websiteSection
+        }
         .confirmationDialog("Apply the writing retention limit?", isPresented: Binding(
             get: { pendingDays != nil }, set: { if !$0 { pendingDays = nil } })) {
                 Button("Erase Expired Writing", role: .destructive) {
@@ -83,33 +91,45 @@ struct WritingPrivacyControls: View {
                 Button("Erase", role: .destructive) {
                     if let scope = eraseScope {
                         do { try store.erase(bundleId: scope.bundleId, host: scope.host) }
-                        catch { self.error = "Could not erase writing. Existing data was preserved; check secure storage and try again." }
+                        catch { self.error = "Could not erase writing. Existing data was preserved. Check secure storage and try again." }
                     }
                     eraseScope = nil
                 }
                 Button("Cancel", role: .cancel) { eraseScope = nil }
             } message: {
-                Text("Website deletion includes subdomains and older unlabelled writing from that browser. Updated Macs sync the deletion. Offline copies and backups may remain. This cannot be undone in TabType.")
+                if let scope = eraseScope {
+                    let target = scope.host ?? appName(scope.bundleId)
+                    let scopeWarning = scope.host == nil ? "This removes all saved writing for " + target + "."
+                        : "This removes writing for " + target + ", its subdomains and older unlabelled writing from that browser."
+                    Text(scopeWarning + " Updated Macs sync the deletion. Offline copies and backups may remain. This cannot be undone in TabType.")
+                }
             }
         .alert("Writing Privacy", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
-
     }
 
     private var websiteSection: some View {
-        Section("Never learn from these websites") {
-            HStack {
-                TextField("example.com", text: $site).onSubmit(addSite)
-                Button("Add", action: addSite).disabled(site.isEmpty)
+        SettingsSection("Never learn from these websites") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Stop collection and reuse on a site and its subdomains. In supported browsers, learning pauses when the address is unavailable. Existing writing stays until it expires or you erase it.")
+                    .font(InterfaceFont.secondary).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    TextField("example.com", text: $site)
+                        .accessibilityLabel("Website to exclude from learning")
+                        .onSubmit(addSite)
+                    Button("Add", action: addSite)
+                        .disabled(site.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
-            Text("Stops collection and reuse for the site and its subdomains in supported browsers. When its address is unavailable, learning pauses in that browser. Existing history stays until you erase it above.")
-                .font(.caption).foregroundStyle(.secondary)
             ForEach(settings.disabledLearningDomains.sorted(), id: \.self) { host in
                 HStack {
                     Text(host)
                     Spacer()
                     Button("Remove") { settings.disabledLearningDomains.remove(host) }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove learning exclusion for " + host)
                 }
             }
         }

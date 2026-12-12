@@ -51,7 +51,7 @@ final class AppPolicyTests: XCTestCase {
             XCTAssertFalse(p.transcriptViaAX)
             XCTAssertFalse(p.forceScreenContext)
             XCTAssertFalse(p.includesScreenContext)
-            XCTAssertTrue(p.summaryLines.contains { $0.contains("screenshots are off") })
+            XCTAssertTrue(p.summaryLines.contains { $0.contains("screen context are off") })
         }
         // An ordinary page still follows the separate global screen setting.
         let ordinary = AppPolicyStore.policy(forBundleId: "com.apple.Safari", host: "example.org")
@@ -85,9 +85,10 @@ final class AppPolicyTests: XCTestCase {
     }
 
     func testAppDenialsWinOverWebsiteAllows() {
-        let enable = AppOverride(enabled: true)
+        let enable = AppOverride(enabled: true, learnFromWriting: true)
         AppPolicyStore.userOverrides = [
             "com.apple.Safari": AppOverride(enabled: false),
+            "com.google.Chrome": AppOverride(learnFromWriting: false),
             "com.apple.Passwords": enable, "domain:chatgpt.com": enable,
         ]
         XCTAssertTrue(AppPolicyStore.isProtected("com.apple.Passwords"))
@@ -96,7 +97,11 @@ final class AppPolicyTests: XCTestCase {
             let p = AppPolicyStore.policy(forBundleId: id, host: "chatgpt.com")
             XCTAssertEqual(p.profile, .disabled)
             XCTAssertFalse(p.includesScreenContext)
+            XCTAssertFalse(p.transcriptViaAX)
         }
+        let chrome = AppPolicyStore.policy(forBundleId: "com.google.Chrome", host: "chatgpt.com")
+        XCTAssertTrue(chrome.isEnabled)
+        XCTAssertEqual(chrome.learnFromWriting, false)
     }
 
     func testChatAppGetsFullChatTreatment() {
@@ -115,8 +120,9 @@ final class AppPolicyTests: XCTestCase {
         // Subdomains match by suffix too.
         let sub = AppPolicyStore.policy(forBundleId: "com.google.Chrome", host: "www.chatgpt.com")
         XCTAssertTrue(sub.transcriptViaAX)
-        // Non-chat host stays standard.
+        // An ordinary site keeps its browser profile.
         let plain = AppPolicyStore.policy(forBundleId: "com.apple.Safari", host: "example.com")
+        XCTAssertEqual(plain.profile, .browser)
         XCTAssertFalse(plain.transcriptViaAX)
     }
 
@@ -152,6 +158,10 @@ final class AppPolicyTests: XCTestCase {
     func testSummaryLinesReflectResolvedPolicy() {
         let chat = AppPolicyStore.policy(forBundleId: "com.tinyspeck.slackmacgap")
         XCTAssertTrue(chat.summaryLines.contains { $0.contains("Accessibility") && $0.contains("without taking screenshots") })
+        XCTAssertTrue(chat.summaryLines.contains("Pastes accepted text."))
+        AppPolicyStore.userOverrides = ["com.tinyspeck.slackmacgap": AppOverride(insertionChunkSize: 1)]
+        let typing = AppPolicyStore.policy(forBundleId: "com.tinyspeck.slackmacgap")
+        XCTAssertFalse(typing.summaryLines.contains("Pastes accepted text."))
         var o = AppOverride()
         o.enabled = false
         AppPolicyStore.userOverrides = ["com.tinyspeck.slackmacgap": o]

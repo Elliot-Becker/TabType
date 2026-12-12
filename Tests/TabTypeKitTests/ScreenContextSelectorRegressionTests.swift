@@ -31,6 +31,39 @@ final class ScreenContextSelectorRegressionTests: XCTestCase {
                        ScreenContextSelector.newest(screen, budget: 64))
     }
 
+    func testOldMentionCannotDisplaceNewerCorrectionOnSameTopic() {
+        let latest = "Mia: The elevator is broken.\nSam: What should we do now?"
+        let screen = "Mia: The elevator is fixed.\n" + latest
+        XCTAssertEqual(ScreenContextSelector.select(screen, budget: 62, typedText: "the elevator "), latest)
+    }
+
+    func testCorrectionsRequireSameSpeakerAndRestatedSubject() {
+        let original = "Mia: The entrance is on the west side."
+        let revision = "Mia: Correction: The entrance is on the east side."
+        let latest = "Sam: Can you confirm?"
+        let input = [original, revision, latest].joined(separator: "\n")
+        XCTAssertEqual(ScreenContextSelector.select(input, budget: input.count - 1, typedText: "The entrance is "),
+                       revision + "\n" + latest)
+        for text in [
+            original + "\nSam: Correction. The entrance is on the east side.",
+            original + "\nMia: Correction. The date is next week.",
+            original + "\nMia: The entrance is on the east side.",
+            original + " Use the stairs.\n" + revision,
+            original + "\n" + latest + "\n" + revision
+        ] {
+            XCTAssertEqual(ScreenContextSelector.removingSupersededTurns(text), text)
+        }
+    }
+
+    func testDocumentFieldLabelCanSupplyTheKeyword() {
+        let fact = "Destination: Lisbon"
+        let screen = ([fact] + recent).joined(separator: "\n")
+        let selected = ScreenContextSelector.select(screen, budget: 64, typedText: "My destination ",
+                                                    nearestFirst: [3, 2, 1, 0])
+        XCTAssertTrue(selected.hasPrefix(fact))
+        XCTAssertTrue(selected.hasSuffix("Sam: Let me know."))
+    }
+
     func testInvalidOrRemovedOCRLinesFallBackToReadingOrder() {
         let screen = recent.joined(separator: "\n")
         for stale in [[1, 2, 0, 3], [1, 5, 0], [1, 1, 0], [-1, 2, 0]] {
