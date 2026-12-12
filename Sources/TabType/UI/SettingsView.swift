@@ -7,11 +7,18 @@ struct SettingsView: View {
     let statistics: Statistics
     let updater: Updater
     let runningApps: [AppsSettingsView.RunningApp]?
+    private let personalization: @MainActor () -> PersonalizationPane
 
-    init(statistics: Statistics = .shared, updater: Updater = .shared, runningApps: [AppsSettingsView.RunningApp]? = nil) {
+    init(statistics: Statistics = .shared, updater: Updater = .shared,
+         runningApps: [AppsSettingsView.RunningApp]? = nil,
+         personalization: @escaping @MainActor () -> PersonalizationPane = {
+             PersonalizationPane(store: .shared, sync: .shared)
+         }) {
         self.statistics = statistics
         self.updater = updater
         self.runningApps = runningApps
+        // Resolve the writing store only when this pane is actually opened.
+        self.personalization = personalization
     }
 
     @AppStorage("settings.lastPane") private var lastPane = SettingsPane.dashboard.rawValue
@@ -278,7 +285,7 @@ struct SettingsView: View {
         case .general: GeneralSettingsView()
         case .engine: ModelSettingsView()
         case .context: ContextPane()
-        case .personalization: PersonalizationPane()
+        case .personalization: personalization()
         case .textTools: TextToolsPane()
         case .emoji: EmojiPane()
         case .shortcuts: ShortcutsPane()

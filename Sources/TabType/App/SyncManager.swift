@@ -12,13 +12,15 @@ import Security
 /// stores ciphertext. Merge: the newest settings win; writing is combined.
 @MainActor
 final class SyncManager: ObservableObject {
-    static let shared = SyncManager()
+    static let shared = SyncManager(defaults: .standard, settings: .shared) { .shared }
 
     @Published private(set) var status = ""
     @Published private(set) var otherMacs = 0
 
-    private let defaults = UserDefaults.standard
-    private let settings = AppSettings.shared
+    private let defaults: UserDefaults
+    private let settings: AppSettings
+    private let resolveStore: @MainActor () -> WritingStore
+    private var store: WritingStore { resolveStore() }
     private var settingsWatch: AnyCancellable?
     private var timer: Timer?
     private var pendingSync: DispatchWorkItem?
@@ -60,7 +62,11 @@ final class SyncManager: ObservableObject {
         set { defaults.set(newValue, forKey: Self.settingsChangedKey) }
     }
 
-    private init() {}
+    init(defaults: UserDefaults, settings: AppSettings, store: @escaping @MainActor () -> WritingStore) {
+        self.defaults = defaults
+        self.settings = settings
+        self.resolveStore = store
+    }
 
     func start() {
         guard enabled else { return }
@@ -71,10 +77,13 @@ final class SyncManager: ObservableObject {
                 self.scheduleSync(after: 5)
             }
         }
-        WritingStore.shared.onSyncNeeded = { [weak self] in self?.scheduleSync(after: WritingStore.shared.documentCount == 0 ? 0 : 30) }
+        store.onSyncNeeded = { [weak self] in
+            guard let self else { return }
+            self.scheduleSync(after: self.store.documentCount == 0 ? 0 : 30)
+        }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 10 * 60, repeats: true) { _ in
-            MainActor.assumeIsolated { SyncManager.shared.syncNow() }
+        timer = Timer.scheduledTimer(withTimeInterval: 10 * 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncNow() }
         }
         syncNow()
     }
@@ -85,7 +94,7 @@ final class SyncManager: ObservableObject {
         settingsWatch = nil
         timer?.invalidate()
         timer = nil
-        WritingStore.shared.onSyncNeeded = nil
+        store.onSyncNeeded = nil
     }
 
     func setPassphrase(_ passphrase: String) {
@@ -135,7 +144,7 @@ final class SyncManager: ObservableObject {
 
     func syncNow() {
         guard enabled else { return }
-        guard WritingStore.shared.storageIssue == nil else { status = "Secure writing storage is unavailable; sync is paused"; return }
+        guard store.storageIssue == nil else { status = "Secure writing storage is unavailable; sync is paused"; return }
         guard let folder else { status = "Turn on iCloud Drive to sync"; return }
         guard let passphrase = Self.readPassphrase() else { status = "Set a sync passphrase"; return }
         do {
@@ -156,7 +165,7 @@ final class SyncManager: ObservableObject {
                     continue
                 }
                 others += 1
-                WritingStore.shared.merge(payload.allWriting, erasedBefore: payload.erasedBefore, deletions: payload.deletions)
+                store.merge(payload.allWriting, erasedBefore: payload.erasedBefore, deletions: payload.deletions)
                 // Older peers cannot broaden the new privacy choices.
                 if payload.privacyVersion == 2, payload.settingsChangedAt > settingsChangedAt {
                     applyingRemote = true
@@ -168,8 +177,8 @@ final class SyncManager: ObservableObject {
 
             let mine = Payload(machine: Host.current().localizedName ?? "Mac", written: Date(),
                                settingsChangedAt: settingsChangedAt, settings: settings.syncSnapshot,
-                               writing: WritingStore.shared.allDocuments, erasedBefore: WritingStore.shared.erasedBefore,
-                               deletions: WritingStore.shared.deletions)
+                               writing: store.allDocuments, erasedBefore: store.erasedBefore,
+                               deletions: store.deletions)
             let sealed = try AES.GCM.seal(try JSONEncoder().encode(mine), using: key).combined!
             try sealed.write(to: folder.appendingPathComponent("\(machineID).tabtypesync"), options: .atomic)
 

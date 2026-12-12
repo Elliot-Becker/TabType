@@ -264,7 +264,7 @@ private struct KeyRecorder: NSViewRepresentable {
 
 /// Sync between Macs (iCloud Drive, end-to-end encrypted with a passphrase).
 struct SyncSection: View {
-    @ObservedObject private var sync = SyncManager.shared
+    @ObservedObject var sync: SyncManager
     @State private var passphrase = ""
 
     var body: some View {
@@ -296,6 +296,8 @@ struct SyncSection: View {
 }
 
 struct PersonalizationPane: View {
+    let store: WritingStore
+    let sync: SyncManager
     @EnvironmentObject private var settings: AppSettings
     @State private var resetInstructions = false
 
@@ -303,8 +305,8 @@ struct PersonalizationPane: View {
         SettingsPage {
             preferences
             learning
-            WritingPrivacyControls()
-            SyncSection()
+            WritingPrivacyControls(store: store)
+            SyncSection(sync: sync)
         }
     }
 
@@ -366,7 +368,7 @@ struct PersonalizationPane: View {
                 SettingDescription(title: "Learn even when I accept no suggestion",
                     detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion.")
             }
-            LearnedWritingRow()
+            LearnedWritingRow(store: store)
         }
     }
 }
@@ -632,7 +634,7 @@ struct AboutPane: View {
 
 /// How much writing TabType has learned from, with an erase button.
 private struct LearnedWritingRow: View {
-    @ObservedObject private var store = WritingStore.shared
+    @ObservedObject var store: WritingStore
     @State private var confirming = false
     @State private var eraseError: String?
 

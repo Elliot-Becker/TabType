@@ -3,7 +3,7 @@ import AppKit
 
 struct WritingPrivacyControls: View {
     @EnvironmentObject var settings: AppSettings
-    @ObservedObject private var store = WritingStore.shared
+    @ObservedObject var store: WritingStore
     @State private var site = ""
     @State private var error: String?
     @State private var eraseScope: WritingStore.Scope?

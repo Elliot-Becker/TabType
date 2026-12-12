@@ -8,15 +8,21 @@ final class SettingsLayoutTests: XCTestCase {
     /// Exercise the real hosted tree, including in-window jumps from the menu bar.
     func testSearchStaysInsideContentAtMinimumAndNormalSizes() throws {
         _ = NSApplication.shared
-        let defaults = UserDefaults.standard
-        let previousPane = defaults.object(forKey: "settings.lastPane")
-        let previousPreference = defaults.object(forKey: "settings.lastPreference")
         let previousPolicy = ContentAccessPolicy.engineAllowsContent
         let suite = "TabType.Layout." + UUID().uuidString
         let fixtures = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { fixtures.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: fixtures)
         settings.authorName = "Jamie Chen"
+        // Opening Personalization must never unlock the developer's writing
+        // history, apply retention to it, or look up an iCloud passphrase.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vault = TestWritingKeyVault()
+        let store = WritingStore(directory: directory, keyVault: vault)
+        let sync = SyncManager(defaults: fixtures, settings: settings) { store }
+        XCTAssertNil(store.storageIssue)
+        XCTAssertFalse(sync.enabled)
         let stats = try makeActivity(in: fixtures)
         let updater = try makeUpdater(in: fixtures)
         let apps = [
@@ -36,20 +42,21 @@ final class SettingsLayoutTests: XCTestCase {
             NSApp.setActivationPolicy(.regular)
             if !NSApp.isRunning { NSApp.finishLaunching() }
         }
-        let engine = Engine()
+        let engine = Engine(settings: settings)
         let navigator = SettingsNavigator.shared
         let previousRequest = navigator.pendingSection
         defer {
             if rendering { NSApp.setActivationPolicy(previousActivation) }
             navigator.pendingSection = previousRequest
-            defaults.set(previousPane, forKey: "settings.lastPane")
-            defaults.set(previousPreference, forKey: "settings.lastPreference")
             ContentAccessPolicy.engineAllowsContent = previousPolicy
         }
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             for size in [SettingsWindow.minimumContentSize, NSSize(width: 860, height: 620), SettingsWindow.normalContentSize] {
                 navigator.pendingSection = .general
-                let view = SettingsView(statistics: stats, updater: updater, runningApps: apps)
+                let view = SettingsView(statistics: stats, updater: updater, runningApps: apps) {
+                    PersonalizationPane(store: store, sync: sync)
+                }
+                    .defaultAppStorage(fixtures)
                     .environmentObject(settings)
                     .environmentObject(LlamaModelManager.shared)
                     .environmentObject(engine)
@@ -71,7 +78,7 @@ final class SettingsLayoutTests: XCTestCase {
                     }
                     let context = "\(pane.rawValue) at \(size) / \(appearance)"
                     XCTAssertNil(navigator.pendingSection, context)
-                    XCTAssertEqual(defaults.string(forKey: "settings.lastPane"), pane.rawValue, context)
+                    XCTAssertEqual(fixtures.string(forKey: "settings.lastPane"), pane.rawValue, context)
                     let content = window.contentLayoutRect
                     let root = try XCTUnwrap(window.contentView)
                     try captureIfRequested(window, pane: pane, size: size, appearance: appearance)
@@ -84,6 +91,9 @@ final class SettingsLayoutTests: XCTestCase {
                 }
             }
         }
+        XCTAssertEqual(store.documentCount, 0)
+        XCTAssertEqual(vault.insertions, 1)
+        XCTAssertFalse(sync.enabled)
     }
 
     /// An isolated feed with no request to GitHub and no installable file.
