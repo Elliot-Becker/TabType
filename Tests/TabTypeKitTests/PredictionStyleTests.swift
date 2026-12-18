@@ -55,6 +55,25 @@ final class PredictionStyleTests: XCTestCase {
         XCTAssertEqual(ScoredPhrase.prefix(words, extensionThreshold: 0.05).map(\.text), ["today", " after"])
         XCTAssertEqual(ScoredPhrase.prefix([], extensionThreshold: 0), [])
     }
+
+    func testUncertainExtensionsDontAccumulateInBalancedAndCareful() {
+        let words = [WordScore(text: "at", probability: 0.16), WordScore(text: " the", probability: 0.2),
+                     WordScore(text: " venue", probability: 0.2), WordScore(text: " today", probability: 0.9)]
+        for style in [PredictionStyle.balanced, .careful] {
+            XCTAssertEqual(ScoredPhrase.prefix(words, extensionThreshold: style.extensionThreshold),
+                           Array(words.prefix(2)))
+        }
+        XCTAssertEqual(ScoredPhrase.prefix(words, extensionThreshold: PredictionStyle.frequent.extensionThreshold), words)
+        XCTAssertEqual(ScoredPhrase.prefix(words, extensionThreshold: 0), words)
+
+        var stronger = words
+        stronger[2].probability = 0.25
+        XCTAssertEqual(ScoredPhrase.prefix(stronger, extensionThreshold: PredictionStyle.balanced.extensionThreshold),
+                       stronger)
+        stronger[3].probability = 0.1
+        XCTAssertEqual(ScoredPhrase.prefix(stronger, extensionThreshold: PredictionStyle.balanced.extensionThreshold),
+                       Array(stronger.prefix(3)))
+    }
 }
 
 final class EvalReplayTests: XCTestCase {

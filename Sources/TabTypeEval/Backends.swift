@@ -146,12 +146,16 @@ final class DecoderBackend: CompletionBackend {
             followsHint: result.followsHint, hintSupport: support, repeatedPhraseFactor: hintFactor,
             words: result.words)
             ?? ((result.followsHint && support >= 2) ? threshold * hintFactor : threshold)
-        if result.confidence >= gate { return result.text }
-        guard let history, history.scope.usesScopedRanking,
-              let fallback = hint?.reliableFallback(maxWords: options.maxWords) else { return nil }
-        if !result.followsHint { hintsUsed += 1 }
-        lastConfidence = nil  // A repeated-history fallback has no model probability.
-        return fallback
+        if let history, history.scope.usesScopedRanking,
+           let learned = hint?.preferredText(over: result, threshold: gate, maxWords: options.maxWords,
+                                              inConversation: history.writingScope(for: evalCase).isConversation) {
+            if !result.followsHint { hintsUsed += 1 }
+            // The model's word scores belong to the displaced prediction.
+            lastConfidence = nil
+            lastWords = nil
+            return learned
+        }
+        return result.confidence >= gate ? result.text : nil
     }
 }
 

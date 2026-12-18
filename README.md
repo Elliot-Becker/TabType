@@ -156,6 +156,8 @@ On real chat, suggestion quality is limited by how predictable people are: about
 
 Enable **Settings → Personalization → Learn from what I write** to reuse your phrasing in the current app or website. Repeated recent wording can outweigh an older habit when the evidence is close. TabType shortens a suggestion when previous examples agree on only the first few words. In supported chats, it can learn from sent messages when Accessibility identifies the conversation. Some apps supply a display name in place of a stable ID. Global learning must be on, and app and website exclusions still apply.
 
+If you often use the same phrase in one app or conversation, TabType can prefer it when the model is unsure. This requires a long match and at least two saved examples that agree on the words shown. Gentle personalization keeps the model in charge of wording. For longer suggestions, Balanced and Careful stop when two additional words together have too little support. Frequent still checks each word individually.
+
 **Automatic** places suggestions inline when the cursor is reliable and the text fits. A separate preview keeps suggestions clear of existing text. While a suggestion is still being positioned, Tab remains available to the app. Closing Dashboard or Settings leaves the menu bar running. Quit TabType to stop it and close its windows.
 
 In **Settings → Context**, screenshot text recognition and appearance matching have independent switches. Both require Screen Recording permission. Text recognition uses Apple Vision locally to read nearby document text. Chat context uses Accessibility independently. When you change fields, windows, conversations or browser pages, TabType checks whether the previous context still belongs to your draft.
@@ -264,7 +266,7 @@ TabType is built by a **senior full-stack engineer with 5+ years of experience**
 
 **The completion model** — Suggestions come from a **third-party, open-weights language model** (by default the [Qwen3-4B base model](https://huggingface.co/Qwen/Qwen3-4B-Base) from Alibaba's Qwen team, as a community GGUF quantization; Google's Gemma and others are also selectable). TabType did **not** train or fine-tune any model — it runs these pre-trained weights locally via [llama.cpp](https://github.com/ggml-org/llama.cpp). Their training data and behavior are the model authors', governed by their respective licenses (e.g. the Qwen and Gemma terms).
 
-**Runtime output provenance** — Every suggestion you see is **generated on-device by that language model** from your local context (the text you're typing, your recent messages/writing, and — with permission — nearby on-screen text). Outputs are probabilistic and **not curated, fact-checked, or reviewed** by a human or by us; treat them like any LLM output — they can be wrong, biased, or inappropriate. Nothing is sent to a server; generation is 100% local. TabType does not collect, transmit, or train on your text.
+**Where suggestions come from** — TabType generates predictions on your Mac from your current text and any context you allow. With writing history enabled, it can also suggest phrases directly from your saved writing. Predictions may be wrong, biased or inappropriate. Check the wording before accepting. Model inference stays on your Mac. Optional encrypted iCloud Drive sync is described above.
 
 **What is *not* AI** — the product direction, architecture, the decision of what to build and how it should feel, the debugging, and the responsibility for the result. A human is accountable for this software.
 
