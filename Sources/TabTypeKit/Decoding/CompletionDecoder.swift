@@ -605,14 +605,17 @@ private struct Session {
             generated += entries.count
             for i in next.indices {
                 let l = logits[i]
-                let norm = LogitMath.logSumExp(l, blocked: nil, scratch: &scratch)
+                let atLimit = next[i].words.count + 1 == options.maxWords && hasWordContent(next[i].current)
+                let (norm, logBoundary) = LogitMath.beamScores(l,
+                    boundaryMask: atLimit ? vocab.wordBoundaryMask : nil, scratch: &scratch)
                 // The model wants to stop: the phrase ends with this word.
                 var best: Float = 0
                 var bestIndex: vDSP_Length = 0
                 vDSP_maxvi(l.values.baseAddress!, 1, &best, &bestIndex, vDSP_Length(l.values.count))
                 if vocab.blocked[Int(bestIndex)] {
                     var finished = next[i]
-                    finished.logProbability += Double(best - norm)
+                    let ending = vocab.endOfGeneration[Int(bestIndex)] ? logBoundary : nil
+                    finished.logProbability += ending ?? Double(best - norm)
                     commitWord(&finished)
                     done.append(checkHint(in: finished))
                     next[i].proposals = []
@@ -623,6 +626,13 @@ private struct Session {
                 if !next[i].forced.isEmpty, let f = forcedChoice(next[i].forced, l),
                    !choices.contains(where: { $0.token == f.token }) {
                     choices.append(f)
+                }
+                // The user won't see a word beyond the cap. Rank by the
+                // probability of ending here, regardless of which word comes
+                // next. Retain the strongest ending for the trailing-space flag.
+                if let logBoundary, let ending = choices.first(where: { vocab.wordBoundaryMask[Int($0.token)] == 1 }) {
+                    choices.removeAll { vocab.wordBoundaryMask[Int($0.token)] == 1 }
+                    choices.append(Choice(token: ending.token, logProbability: logBoundary))
                 }
                 next[i].proposals = choices
             }
