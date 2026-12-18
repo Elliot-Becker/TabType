@@ -13,8 +13,22 @@ enum WritingLearningPolicy {
 
 extension AppSettings {
     func allowsLearning(bundleId: String, host: String?) -> Bool {
-        WritingLearningPolicy.allows(bundleId: bundleId, host: host, enabled: collectTypingHistory,
-            appChoice: appOverrides[bundleId]?.learnFromWriting, excludedSites: disabledLearningDomains,
-            browser: ContentAccessPolicy.isBrowser(bundleId))
+        // This check also filters previously saved source documents when building
+        // the shared index. A newly excluded app or site must stop supplying hints.
+        let app = appOverrides[bundleId]
+        guard collectTypingHistory, app?.enabled != false, app?.learnFromWriting != false else { return false }
+        let browser = ContentAccessPolicy.isBrowser(bundleId)
+        guard host != nil || !browser else { return false }
+        var exclusions = disabledLearningDomains
+        if host != nil {
+            exclusions.formUnion(disabledDomains)
+            for (key, rule) in appOverrides where key.hasPrefix("domain:") {
+                if rule.learnFromWriting == false || rule.enabled == false {
+                    exclusions.insert(String(key.dropFirst("domain:".count)))
+                }
+            }
+        }
+        return WritingLearningPolicy.allows(bundleId: bundleId, host: host, enabled: collectTypingHistory,
+            appChoice: app?.learnFromWriting, excludedSites: exclusions, browser: browser)
     }
 }

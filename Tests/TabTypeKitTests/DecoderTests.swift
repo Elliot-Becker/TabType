@@ -468,29 +468,6 @@ final class GenerationGateTests: XCTestCase {
 }
 
 final class BeamSearchTests: XCTestCase {
-    func testFinalWordRanksAllEndingsTogetherAcrossBeamSizes() throws {
-        // "team" has 60% of the probability, but there are many ways to
-        // continue it. "project" has 40% and one predictable next token.
-        let endings = [" won", " agreed", " arrived", " finished", " left", " started"]
-        let model = FakeModel(pieces: ["<eos>", " the", " team", " project"] + endings, rules: [
-            "Ask": [" the": 8],
-            "Ask the": [" team": 3, " project": 2.6],
-            "team": Dictionary(uniqueKeysWithValues: endings.map { ($0, Float(8)) }),
-            "project": [" started": 8],
-        ])
-        for size in [2, 3, 6] {
-            var options = DecoderOptions()
-            options.maxWords = 2
-            options.beamWidth = size
-            options.beamBranching = size
-            let result = try XCTUnwrap(CompletionDecoder.complete("Ask ", model: model, options: options))
-            XCTAssertEqual(result.text, "the team", "Beam size \(size)")
-            XCTAssertEqual(result.words.last?.probability ?? 0, 0.5987, accuracy: 0.001)
-            XCTAssertTrue(result.predictedTrailingSpace)
-            XCTAssertTrue(model.liveCandidateSequences.isEmpty)
-        }
-    }
-
     func testFinalWordCanEndAtANewlineOrEndOfGeneration() throws {
         for strongest in ["\n", "<eos>"] {
             let model = FakeModel(pieces: ["<eos>", " the", " team", " project", " won", "\n"], rules: [

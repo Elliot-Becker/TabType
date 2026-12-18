@@ -356,7 +356,8 @@ struct PersonalizationPane: View {
                     (PersonalizationScope.allApps, "All apps")
                 ])
             }
-            SettingsRow("Personalization strength") {
+            SettingsRow("Personalization strength",
+                        detail: "Repeated edits can help newer wording win over an older phrase. Gentle always asks the model to confirm a suggestion.") {
                 Picker("Personalization strength", selection: $settings.personalizationStrength) {
                     Text("Gentle").tag("gentle")
                     Text("Balanced").tag("balanced")
@@ -366,7 +367,7 @@ struct PersonalizationPane: View {
             }
             Toggle(isOn: $settings.recordWithoutAccepts) {
                 SettingDescription(title: "Learn even when I accept no suggestion",
-                    detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion.")
+                    detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion. It uses the edited text, including your corrections.")
             }
             LearnedWritingRow(store: store)
         }

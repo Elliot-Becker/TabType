@@ -45,7 +45,7 @@ public final class ScopedWritingIndex: Sendable {
     public var isEmpty: Bool { byteCount == 0 }
 
     public init(documents: [Document]) {
-        var current: [WritingScope: [String]] = [:]
+        var current: [WritingScope: [(text: String, updated: Date?)]] = [:]
         var legacy: [WritingScope: [String]] = [:]
         var shared: [String] = []
         // Stable input order breaks a timestamp tie, including synthetic inputs
@@ -61,13 +61,13 @@ public final class ScopedWritingIndex: Sendable {
                 guard !scope.isConversation, scope.conversationID == nil else { continue }
                 legacy[scope, default: []].append(document.text)
             } else if scope.conversationID != nil || !scope.isConversation {
-                current[scope, default: []].append(document.text)
+                current[scope, default: []].append((document.text, document.updated))
             }
             if document.allowsCrossAppReuse, !scope.isConversation, scope.conversationID == nil, scope.bundleId != "imported" {
                 shared.append(document.text)
             }
         }
-        self.current = current.mapValues { SuffixIndex(documents: $0) }
+        self.current = current.mapValues { SuffixIndex(entries: $0) }
         self.legacy = legacy.mapValues { SuffixIndex(documents: $0) }
         self.shared = SuffixIndex(documents: shared)
         byteCount = self.current.values.reduce(0) { $0 + $1.byteCount }
@@ -79,38 +79,31 @@ public final class ScopedWritingIndex: Sendable {
         if scope.conversationID != nil {
             // Repeated, short greetings and conversational phrases can carry
             // useful evidence with less text than a general-purpose app match.
-            if var hint = current[scope]?.rankedContinuation(after: typed, minimumMatch: minimumMatch ?? 7, maxWords: maxWords) {
-                hint.origin = .conversation
-                return hint
+            if let match = current[scope]?.rankedContinuation(after: typed, minimumMatch: minimumMatch ?? 7, maxWords: maxWords) {
+                return match.hint(from: .conversation)
             }
         }
         let appMinimum = minimumMatch ?? 10
         let isConversation = scope.isConversation || scope.conversationID != nil
-        if var hint = current[scope.app]?.rankedContinuation(after: typed, minimumMatch: appMinimum,
-                                                            maxWords: isConversation ? min(2, maxWords) : maxWords,
-                                                            minimumSupport: isConversation ? 2 : 1) {
-            hint.origin = .app
-            return hint
+        if let match = current[scope.app]?.rankedContinuation(after: typed, minimumMatch: appMinimum,
+                                                              maxWords: isConversation ? min(2, maxWords) : maxWords,
+                                                              minimumSupport: isConversation ? 2 : 1) {
+            return match.hint(from: .app)
         }
         // Pre-upgrade writing has no verified recipient. Its app and website
         // provenance can still be used on the same non-conversation surface.
         guard !isConversation else { return nil }
-        if var hint = legacy[scope.app]?.rankedContinuation(after: typed, minimumMatch: appMinimum, maxWords: maxWords) {
-            hint.origin = .legacy
-            return hint
+        if let match = legacy[scope.app]?.rankedContinuation(after: typed, minimumMatch: appMinimum, maxWords: maxWords) {
+            return match.hint(from: .legacy)
         }
         guard reuse == .allApps else { return nil }
-        if let hint = shared.rankedContinuation(after: typed, minimumMatch: appMinimum, maxWords: maxWords) {
-            return hint
+        if let match = shared.rankedContinuation(after: typed, minimumMatch: appMinimum, maxWords: maxWords) {
+            return match.hint(from: .unscoped)
         }
         // The old anonymous snippets have no app identity. Only reuse one word
         // from them with a distinctive tail and repeated agreeing examples.
         let imported = WritingScope(bundleId: "imported")
-        if var hint = legacy[imported]?.rankedContinuation(after: typed, minimumMatch: max(20, appMinimum),
-                                                           maxWords: min(1, maxWords), minimumSupport: 2) {
-            hint.origin = .legacy
-            return hint
-        }
-        return nil
+        return legacy[imported]?.rankedContinuation(after: typed, minimumMatch: max(20, appMinimum),
+                                                     maxWords: min(1, maxWords), minimumSupport: 2)?.hint(from: .legacy)
     }
 }

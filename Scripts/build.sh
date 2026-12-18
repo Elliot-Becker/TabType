@@ -147,7 +147,7 @@ install_bundle() {
 }
 
 build_scheme() {
-    xcrun xcodebuild -scheme TabType -configuration "$CONFIG" \
+    xcrun xcodebuild -scheme TabType -configuration "$CONFIG" -sdk "$APP_SDK_PATH" \
         -destination 'platform=macOS' \
         -derivedDataPath "$DERIVED" \
         -skipPackagePluginValidation build
@@ -168,6 +168,11 @@ eval)
     echo "Built: $ROOT/.build/release/tabtype-eval"
     ;;
 app|install)
+    APP_SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+    APP_SDK_VERSION="$(xcrun --sdk "$APP_SDK_PATH" --show-sdk-version)"
+    if [[ -n "${TABTYPE_UPDATE_REPO:-}" && "${APP_SDK_VERSION%%.*}" -lt 26 ]]; then
+        echo "Use the macOS 26 SDK or newer to adopt the new AppKit window design on Tahoe." >&2
+    fi
     # Assemble and sign outside Finder-managed project folders. Their metadata
     # can be recreated while signing even after an explicit cleanup.
     STAGING="$(mktemp -d "${TMPDIR:-/tmp}/tabtype-build.XXXXXX")"
@@ -205,6 +210,7 @@ app|install)
     else
         echo "WARNING: llama.framework not found in build products — the app will not launch." >&2
     fi
+    bash "$ROOT/Scripts/check-app-sdk.sh" "$APP/Contents/MacOS/TabType" "$APP_SDK_VERSION"
 
     # SwiftPM resource bundles (emoji.json, model catalog, fonts, …). These are
     # found at runtime via `Bundle.module`, whose accessor searches

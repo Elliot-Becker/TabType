@@ -4,6 +4,14 @@ import AppKit
 @testable import TabType
 
 final class PlacementTests: XCTestCase {
+    func testInkSamplingStaysInsideTheAuthorizedWindowOnLeftDisplay() {
+        let window = CGRect(x: -800, y: 200, width: 600, height: 320)
+        let caret = CGRect(x: -725, y: 202, width: 1, height: 20)
+        XCTAssertEqual(GhostAppearanceProbe.inkStrip(caret: caret, window: window),
+                       CGRect(x: -800, y: 200, width: 65, height: 25))
+        XCTAssertNil(GhostAppearanceProbe.inkStrip(caret: caret, window: nil))
+        XCTAssertNil(GhostAppearanceProbe.inkStrip(caret: caret.offsetBy(dx: -70, dy: 0), window: window))
+    }
 
     func testInlineOnlyWithConfirmedEndAndReliableCaret() {
         XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,

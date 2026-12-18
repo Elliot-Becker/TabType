@@ -28,12 +28,16 @@ enum TypingSurface {
         let field = NSTextField(labelWithString: text)
         field.alignment = .center
         field.font = InterfaceFont.detail
+        // A semantic AppKit background follows changes of appearance while
+        // visible, including hosts with a different theme from the system.
+        field.drawsBackground = true
+        field.backgroundColor = .quaternaryLabelColor
         field.wantsLayer = true
-        field.layer?.cornerRadius = 5
+        field.layer?.cornerRadius = 4
+        field.layer?.cornerCurve = .continuous
         field.layer?.masksToBounds = true
-        field.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.12).cgColor
         field.sizeToFit()
-        field.frame.size.width = max(18, field.frame.width + 7)
+        field.frame.size.width = max(18, field.frame.width + 8)
         return field
     }
 }

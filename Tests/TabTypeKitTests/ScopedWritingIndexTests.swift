@@ -133,4 +133,106 @@ final class ScopedWritingIndexTests: XCTestCase {
         hint.origin = .legacy
         XCTAssertNil(hint.reliableFallback(maxWords: 2))
     }
+
+    func testRepeatedNewWordingCanOvertakeACloseVoteWithoutInflatingConfidence() throws {
+        let scope = WritingScope(bundleId: slack, conversationID: "team")
+        let prefix = "Today's workshop is in "
+        let docs = ["Elm Hall", "Elm Hall", "Elm Hall", "oak room", "Oak Room"].enumerated().map { i, place in
+            ScopedWritingIndex.Document(text: prefix + place, scope: scope, updated: Date(timeIntervalSince1970: Double(i)))
+        }
+        let index = ScopedWritingIndex(documents: docs.reversed())
+        let hint = try XCTUnwrap(index.continuation(after: prefix, in: scope))
+        XCTAssertEqual(hint.text, "Oak Room")
+        XCTAssertEqual(hint.support, 2)
+        XCTAssertEqual(hint.agreement, 0.4)
+        XCTAssertNil(hint.reliableFallback(maxWords: 4))
+        XCTAssertEqual(index.continuation(after: prefix, in: scope, maxWords: 1)?.text, "Oak")
+    }
+
+    func testSingleExceptionsTiedTimesAndStrongMajoritiesKeepTheVote() {
+        let scope = WritingScope(bundleId: "Notes")
+        let prefix = "Weekly review is "
+        func hint(_ times: [Int?], previousUses: Int) -> String? {
+            let docs = times.enumerated().map { i, seconds in
+                ScopedWritingIndex.Document(text: prefix + (i < previousUses ? "Monday" : "Tuesday"), scope: scope,
+                                            updated: seconds.map { Date(timeIntervalSince1970: Double($0)) })
+            }
+            return ScopedWritingIndex(documents: docs).continuation(after: prefix, in: scope)?.text
+        }
+        XCTAssertEqual(hint([1, 2, 3, 4], previousUses: 3), "Monday")
+        XCTAssertEqual(hint([1, 2, 3, 4, 5, 6], previousUses: 4), "Monday")
+        XCTAssertEqual(hint([1, 2, 3, 4, 4], previousUses: 3), "Monday")
+        XCTAssertNil(hint([1, 2, 2, 3], previousUses: 2))
+        XCTAssertNil(hint([nil, nil, nil, nil], previousUses: 2))
+        XCTAssertEqual(hint([1, 2, 3, 4], previousUses: 2), "Tuesday")
+    }
+
+    func testMajorityPhraseNeedsModelConfirmationBeyondTheUnanimousPrefix() throws {
+        let scope = WritingScope(bundleId: "Mail")
+        let prefix = "Please upload the document"
+        let docs = ["archive", "archive", "archive", "inbox", "inbox"].enumerated().map { i, folder in
+            ScopedWritingIndex.Document(text: prefix + " to the " + folder, scope: scope,
+                                        updated: Date(timeIntervalSince1970: Double(i)))
+        }
+        let hint = try XCTUnwrap(ScopedWritingIndex(documents: docs).continuation(after: prefix, in: scope))
+        XCTAssertEqual(hint.text, " to the inbox")
+        XCTAssertEqual(hint.reliableFallback(maxWords: 4), " to the")
+        XCTAssertEqual(hint.reliableFallback(maxWords: 1), " to")
+        XCTAssertNil(hint.reliableFallback(maxWords: 0))
+    }
+
+    func testSmartApostrophesPoolOneVotePerDocumentAndKeepSourceBytes() throws {
+        let scope = WritingScope(bundleId: messages, conversationID: "erin")
+        let a = ScopedWritingIndex.Document(text: "I'll ask tomorrow. I’ll ask René’s sister.", scope: scope)
+        let b = ScopedWritingIndex.Document(text: "I'll ask René’s team.", scope: scope)
+        XCTAssertNil(ScopedWritingIndex(documents: [a]).continuation(after: "I'll ask ", in: scope))
+        let index = ScopedWritingIndex(documents: [a, b])
+        for prefix in ["I'll ask ", "I’ll ask "] {
+            let hint = try XCTUnwrap(index.continuation(after: prefix, in: scope))
+            XCTAssertEqual(hint.text, "René’s")
+            XCTAssertEqual(hint.support, 2)
+            XCTAssertEqual(hint.matchedCharacters, prefix.count)
+            XCTAssertEqual(index.continuation(after: prefix + "Re", in: scope)?.text, "né’s")
+        }
+    }
+
+    func testSignOffStopsBeforeNextLineButCanContinueAfterReturn() throws {
+        let scope = WritingScope(bundleId: "Mail")
+        let prefix = "Thank you again for your he"
+        let docs = ["\n", "  \r\n\t", "\u{2028}"].map { separator in
+            ScopedWritingIndex.Document(text: prefix + "lp today." + separator + "Kind regards,\nNina", scope: scope)
+        }
+        let index = ScopedWritingIndex(documents: docs)
+        let hint = try XCTUnwrap(index.continuation(after: prefix, in: scope))
+        XCTAssertEqual(hint.text, "lp today.")
+        XCTAssertEqual(hint.reliableFallback(maxWords: 4), "lp today.")
+        XCTAssertEqual(index.continuation(after: "Kind regards,\n", in: scope)?.text, "Nina")
+        XCTAssertNil(index.continuation(after: "Kind regards,", in: scope))
+    }
+
+    func testMoreSpecificConflictsBlockShorterTailsAndBroaderScopes() {
+        let app = WritingScope(bundleId: slack)
+        let chat = WritingScope(bundleId: slack, conversationID: "sam")
+        let other = WritingScope(bundleId: "Notes")
+        let prefix = "On Friday we meet at "
+        let suffix = "On Monday we meet at "
+        var docs: [ScopedWritingIndex.Document] = [
+            .init(text: prefix + "noon", scope: chat),
+            .init(text: prefix + "four", scope: chat),
+            .init(text: prefix + "nine", scope: app),
+            .init(text: prefix + "nine", scope: app)
+        ]
+        XCTAssertNil(ScopedWritingIndex(documents: docs).continuation(after: prefix, in: chat))
+        docs += [
+            .init(text: prefix + "eight", scope: app),
+            .init(text: prefix + "eight", scope: app),
+            .init(text: prefix + "six", scope: app, isLegacy: true),
+            .init(text: prefix + "one", scope: other, allowsCrossAppReuse: true)
+        ]
+        XCTAssertNil(ScopedWritingIndex(documents: docs).continuation(after: prefix, in: app, reuse: .allApps))
+        docs += Array(repeating: .init(text: suffix + "seven", scope: app), count: 5)
+        let index = ScopedWritingIndex(documents: docs)
+        XCTAssertNil(index.continuation(after: prefix, in: app, reuse: .allApps))
+        XCTAssertEqual(index.continuation(after: suffix, in: app)?.text, "seven")
+    }
 }
