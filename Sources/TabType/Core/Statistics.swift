@@ -18,6 +18,7 @@ final class Statistics: ObservableObject {
         case belowConfidence              // v2: suggestion scored below the model's show threshold
         case rejectedSuffixOverlap        // entirely duplicated text after the caret
         case rejectedRepeatAccepted       // regenerated the just-accepted text
+        case rejectedCorrection           // restored a dismissed or deleted word
         case discardedStale               // input changed while the model was generating
         case heldForRemainder             // prediction held while Tabbing through a suggestion
         case occupiedFallback             // inline spot had pixels — shown as HUD pill instead
@@ -32,6 +33,7 @@ final class Statistics: ObservableObject {
             case .belowConfidence: return "Hidden due to low confidence"
             case .rejectedSuffixOverlap: return "Matched text after the cursor"
             case .rejectedRepeatAccepted: return "Repeated an accepted suggestion"
+            case .rejectedCorrection: return "Skipped a dismissed or deleted word"
             case .discardedStale: return "Arrived after the text changed"
             case .heldForRemainder: return "Held while accepting one word at a time"
             case .occupiedFallback: return "Shown in a floating preview to avoid covering text"

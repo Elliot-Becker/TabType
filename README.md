@@ -74,7 +74,9 @@ As you type, TabType shows a dimmed **ghost-text** prediction of what comes next
 - Curated GGUF catalog (Qwen3 0.6B–4B base, Gemma 4) with RAM-based recommendations; resumable, SHA-256-verified downloads
 
 **Control**
-- Per-app and per-website settings: enable/disable, mid-line suggestions, ghost size and offset, custom instructions, a **text mirror** preview for apps where inline ghost text can't be placed
+- In **Settings → Apps**, set the prediction style, length and display for each app. Try a two-word limit in chat, longer suggestions in a document, or **Text mirror** to see your current line alongside the suggestion. Choose **Default** to follow General.
+- Adjust inline text size and position per app. Exclude websites or give them their own writing instructions.
+- Dismiss a suggestion or delete a word you just accepted and TabType briefly avoids offering it again at that spot. This feedback stays in memory in the current field. You can still ask for a suggestion with your force-activate shortcut.
 - Code editors get suggestions only in chat panels, never the main editor
 - Force-activate, per-app pause and global toggle shortcuts
 - Per-app insertion workarounds for apps that mangle inserted text (typing vs pasting, chunk size, non-breaking spaces, Paste and Match Style…)
@@ -152,7 +154,11 @@ v2.0 worked, but next to Cotypist it felt worse: the ghost sat in the wrong plac
 ### Where it stands
 On real chat, suggestion quality is limited by how predictable people are: about a third of next words are guessable (34% on the author's writing; 59% on the seed set), finishing a half-typed word is right about half the time, and guessing the word after a space about a fifth. Screen context (27.5 → 31.0% recall) and learning from your writing (+5% characters from only 177 messages) are the levers that move it, so turning on *Learn from your writing* matters. Full numbers: [eval/README.md](eval/README.md); feature-by-feature status vs Cotypist: [docs/COMPARISON.md](docs/COMPARISON.md).
 
-Enable **Settings → Personalization → Learn from what I write** to reuse your phrasing in the current app or website. In Messages, Slack, and other supported chats, TabType can learn from messages you send when accessibility metadata identifies the conversation. Apps may expose a display name in place of a stable ID, so recipient matching depends on what each app makes available. Per-app choices in **Settings → Apps** override the global learning setting.
+Enable **Settings → Personalization → Learn from what I write** to reuse your phrasing in the current app or website. Repeated recent wording can outweigh an older habit when the evidence is close. TabType shortens a suggestion when previous examples agree on only the first few words. In supported chats, it can learn from sent messages when Accessibility identifies the conversation. Some apps supply a display name in place of a stable ID. Global learning must be on, and app and website exclusions still apply.
+
+If you often use the same phrase in one app or conversation, TabType can prefer it when the model is unsure. This requires a long match and at least two saved examples that agree on the words shown. Gentle personalization keeps the model in charge of wording. For longer suggestions, Balanced and Careful stop when two additional words together have too little support. Frequent still checks each word individually.
+
+**Automatic** places suggestions inline when the cursor is reliable and the text fits. A separate preview keeps suggestions clear of existing text. While a suggestion is still being positioned, Tab remains available to the app. Closing Dashboard or Settings leaves the menu bar running. Quit TabType to stop it and close its windows.
 
 In **Settings → Context**, screenshot text recognition and appearance matching have independent switches. Both require Screen Recording permission. Text recognition uses Apple Vision locally to read nearby document text. Chat context uses Accessibility independently. When you change fields, windows, conversations or browser pages, TabType checks whether the previous context still belongs to your draft.
 
@@ -260,7 +266,7 @@ TabType is built by a **senior full-stack engineer with 5+ years of experience**
 
 **The completion model** — Suggestions come from a **third-party, open-weights language model** (by default the [Qwen3-4B base model](https://huggingface.co/Qwen/Qwen3-4B-Base) from Alibaba's Qwen team, as a community GGUF quantization; Google's Gemma and others are also selectable). TabType did **not** train or fine-tune any model — it runs these pre-trained weights locally via [llama.cpp](https://github.com/ggml-org/llama.cpp). Their training data and behavior are the model authors', governed by their respective licenses (e.g. the Qwen and Gemma terms).
 
-**Runtime output provenance** — Every suggestion you see is **generated on-device by that language model** from your local context (the text you're typing, your recent messages/writing, and — with permission — nearby on-screen text). Outputs are probabilistic and **not curated, fact-checked, or reviewed** by a human or by us; treat them like any LLM output — they can be wrong, biased, or inappropriate. Nothing is sent to a server; generation is 100% local. TabType does not collect, transmit, or train on your text.
+**Where suggestions come from** — TabType generates predictions on your Mac from your current text and any context you allow. With writing history enabled, it can also suggest phrases directly from your saved writing. Predictions may be wrong, biased or inappropriate. Check the wording before accepting. Model inference stays on your Mac. Optional encrypted iCloud Drive sync is described above.
 
 **What is *not* AI** — the product direction, architecture, the decision of what to build and how it should feel, the debugging, and the responsibility for the result. A human is accountable for this software.
 

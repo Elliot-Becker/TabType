@@ -33,6 +33,22 @@ final class HealSplitTests: XCTestCase {
 }
 
 final class VocabIndexTests: XCTestCase {
+    func testBoundaryMassExcludesContinuationsAndBlockedControls() {
+        let vocab = VocabIndex(
+            pieces: [" next", "\n", "<eos>", "ing", " control", ""].map { Array($0.utf8) },
+            blocked: [false, false, true, false, true, true],
+            endOfGeneration: [false, false, true, false, false, false])
+        // The large common offset exercises the scaled softmax. A reused
+        // buffer can be longer than the logits for the current request.
+        let values = [Float](repeating: 800, count: vocab.count)
+        var scratch = [Float](repeating: 100, count: 10)
+        values.withUnsafeBufferPointer { buffer in
+            let scores = LogitMath.beamScores(Logits(buffer), boundaryMask: vocab.wordBoundaryMask, scratch: &scratch)
+            XCTAssertEqual(exp(scores.logBoundary ?? 0), 0.5, accuracy: 0.0001)
+            XCTAssertEqual(scores.normalizer, 800 + log(Float(vocab.count)), accuracy: 0.0001)
+        }
+    }
+
     func testConsistentTokensCoverBothDirections() {
         let vocab = VocabIndex(
             pieces: [" t", " th", " the", " there", " a", "the", "<eos>"].map { Array($0.utf8) },
@@ -452,6 +468,35 @@ final class GenerationGateTests: XCTestCase {
 }
 
 final class BeamSearchTests: XCTestCase {
+    func testFinalWordCanEndAtANewlineOrEndOfGeneration() throws {
+        for strongest in ["\n", "<eos>"] {
+            let model = FakeModel(pieces: ["<eos>", " the", " team", " project", " won", "\n"], rules: [
+                "Ask": [" the": 8],
+                "Ask the": [" team": 3, " project": 2.6],
+                "team": [strongest: 8, " won": 7.9],
+            ])
+            var options = DecoderOptions()
+            options.maxWords = 2
+            let result = try XCTUnwrap(CompletionDecoder.complete("Ask ", model: model, options: options))
+            XCTAssertEqual(result.text, "the team")
+            XCTAssertFalse(result.predictedTrailingSpace)
+        }
+    }
+
+    func testFinalWordStillNeedsARealBoundary() throws {
+        // Each complete word under "team" is less probable than "project".
+        // The fragment must not get credit for tokens that extend it.
+        let model = FakeModel(pieces: ["<eos>", " the", " team", " project", "work", "mate", " won"], rules: [
+            "Ask": [" the": 8],
+            "Ask the": [" team": 3, " project": 2.6],
+            "team": ["work": 5, "mate": 5, " won": 0],
+        ])
+        var options = DecoderOptions()
+        options.maxWords = 2
+        let result = try XCTUnwrap(CompletionDecoder.complete("Ask ", model: model, options: options))
+        XCTAssertEqual(result.text, "the project")
+    }
+
     func testTokenLimitKeepsOnlyFinishedWords() throws {
         let m = FakeModel(pieces: ["<eos>", " valid", " cap", "123"],
                           rules: ["Hi": [" valid": 8], "valid": [" cap": 8], "cap": ["123": 8]])
