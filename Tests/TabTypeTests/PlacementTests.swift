@@ -13,7 +13,6 @@ final class PlacementTests: XCTestCase {
         XCTAssertNil(GhostAppearanceProbe.inkStrip(caret: caret.offsetBy(dx: -70, dy: 0), window: window))
     }
 
-
     func testInlineOnlyWithConfirmedEndAndReliableCaret() {
         XCTAssertEqual(SuggestionOverlay.presentationMode(hasCaret: true, noTextAhead: true,
             hasSelection: false, laggyCaret: false), .inline)

@@ -1136,11 +1136,11 @@ final class Engine: ObservableObject {
         // Type-through: when the user types exactly what the ghost predicts, keep
         // the suggestion and shrink it in place instead of killing and regenerating
         // it — stable, instant, and zero model calls for matching keystrokes.
-        if !isDeletion, currentSuggestion != nil, let remainder = session.typeThrough(chars) {
+        if !isDeletion, let previous = currentSuggestion, let remainder = session.typeThrough(chars) {
             advanceSuggestionAnchor(by: chars)
             // Move the ghost past the typed characters right away (their width in
             // the field's font); the settled caret then confirms the position.
-            if !overlay.advance(typed: chars, remainder: remainder) { overlay.hide() }
+            if !overlay.isShowing(previous) || !overlay.advance(typed: chars, remainder: remainder) { overlay.hide() }
             presentWhenSettled(suggestion: remainder, isNewSuggestion: false, allowWrap: shownAllowWrap)
             return
         }
