@@ -154,7 +154,6 @@ final class Engine: ObservableObject {
 
     private func learnsFromWriting(in origin: ContentAccessPolicy.Snapshot) -> Bool {
         settings.allowsLearning(bundleId: origin.bundleId, host: origin.host)
-            && AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host).learnFromWriting != false
     }
 
     private func writingValue(in origin: ContentAccessPolicy.Snapshot) -> String? {
@@ -2121,7 +2120,7 @@ final class Engine: ObservableObject {
                     return CGRect(x: rect.maxX + 2, y: rect.minY + 2,
                                   width: width, height: max(rect.height - 4, 6))
                 }
-                func checkOccupied(_ rect: CGRect) async -> Bool? {
+                @MainActor func checkOccupied(_ rect: CGRect) async -> Bool? {
                     guard self.settings.useScreenshotAppearance, let strip = stripRight(of: rect) else { return nil }
                     return await GhostAppearanceProbe.hasTextPixels(in: strip, origin: origin)
                 }

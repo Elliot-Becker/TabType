@@ -137,6 +137,28 @@ final class GhostAppearanceTests: XCTestCase {
         XCTAssertTrue(panel.ignoresMouseEvents)
     }
 
+    func testMirrorKeepsShortContextAndFollowsThePanelsAppearance() throws {
+        let (overlay, panel) = overlayFixture()
+        defer { overlay.hide() }
+        let field = CGRect(x: 100, y: 180, width: 450, height: 25)
+        let root = try XCTUnwrap(panel.contentView)
+        panel.appearance = NSAppearance(named: .darkAqua)
+        overlay.showMirror(typedTail: "We can", suggestion: " review the draft before Friday.",
+                           fieldRect: field, opacity: 0.45, shortcut: "Tab")
+        let fields = visibleLabels(in: root)
+        XCTAssertEqual(fields.count, 3)
+        let body = try XCTUnwrap(fields.first)
+        let tail = try XCTUnwrap(fields.first { $0.stringValue == "We can" })
+        XCTAssertGreaterThan(tail.frame.width, tail.intrinsicContentSize.width)
+        XCTAssertLessThan(tail.frame.maxX, body.frame.minX)
+        XCTAssertGreaterThanOrEqual(body.alphaValue, 0.65)
+        try assertContrast(body, over: 0.10, named: "mirror in dark panel")
+        panel.appearance = NSAppearance(named: .aqua)
+        try assertContrast(body, over: 1, named: "mirror after switching to light")
+        overlay.showHUD(text: " some other words", windowRect: nil)
+        XCTAssertEqual(body.alphaValue, 1)
+    }
+
     func testVisibleSuggestionMatchesThePreviewThroughEachTransition() throws {
         let (overlay, panel) = overlayFixture()
         defer { overlay.hide() }
@@ -158,7 +180,7 @@ final class GhostAppearanceTests: XCTestCase {
             XCTAssertGreaterThan(body.frame.height, InterfaceFont.menu.pointSize * 2)
             XCTAssertEqual(body.lineBreakMode, .byWordWrapping)
             XCTAssertTrue(overlay.isShowing(phrase))
-            try capturePreview(root, appearance: appearance, name: "preview")
+            try assertContrast(body, over: appearance == .aqua ? 1 : 0.10, named: "wrapped preview")
             XCTAssertTrue(overlay.advance(typed: " review", remainder: " tomorrow"))
             XCTAssertEqual(visibleLabels(in: root).map(\.stringValue), [" tomorrow", key])
             overlay.showHUD(text: " outline", windowRect: nil)
@@ -195,20 +217,6 @@ final class GhostAppearanceTests: XCTestCase {
 
     private func visibleLabels(in view: NSView) -> [NSTextField] {
         view.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
-    }
-
-    /// Render the panel alone with the fictional text above, never a desktop.
-    private func capturePreview(_ root: NSView, appearance: NSAppearance.Name, name: String) throws {
-        let env = ProcessInfo.processInfo.environment
-        guard env["GITHUB_ACTIONS"] == "true", let directory = env["TABTYPE_LAYOUT_ARTIFACTS"] else { return }
-        let folder = URL(fileURLWithPath: directory, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let theme = appearance == .aqua ? "light" : "dark"
-        root.layoutSubtreeIfNeeded()
-        let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-        root.cacheDisplay(in: root.bounds, to: rep)
-        try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-            .write(to: folder.appendingPathComponent("\(name)-\(theme).png"))
     }
 
     func testInvalidatingAppearanceWhileAwaitingCaptureDiscardsTheResult() async throws {

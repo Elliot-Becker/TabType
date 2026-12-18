@@ -213,6 +213,7 @@ final class SuggestionOverlay {
         label.lineBreakMode = .byWordWrapping
         label.maximumNumberOfLines = 0
         mirrorTail.lineBreakMode = .byTruncatingHead
+        mirrorTail.alignment = .right
         mirrorTail.maximumNumberOfLines = 1
         mirrorTail.isHidden = true
         noticeIcon.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
@@ -454,13 +455,19 @@ final class SuggestionOverlay {
         guard available >= 40 else { hide(); return }
 
         label.font = font
-        label.textColor = opacity == 1 ? .labelColor : .labelColor.withAlphaComponent(opacity)
+        // Resolving a color with alpha here can freeze the app's appearance
+        // even when the floating panel is in the opposite appearance. Let
+        // AppKit resolve the ink in the panel and dim the result as a view.
+        label.textColor = .labelColor
+        label.alphaValue = opacity
         label.stringValue = text
         let natural = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 5
         let isMirror = !mirrorTail.isHidden
-        let tailWidth = isMirror ? min(ceil(mirrorTail.intrinsicContentSize.width), floor(available * 0.4)) : 0
+        // A truncating cell needs a little more room than its intrinsic width
+        // to avoid putting an ellipsis on a short, fully visible line.
+        let tailWidth = isMirror ? min(ceil(mirrorTail.intrinsicContentSize.width) + 6, floor(available * 0.4)) : 0
         let tailSpace = isMirror ? tailWidth + 4 : 0
-        let textWidth = isMirror ? available - tailSpace : min(natural, available)
+        let textWidth = min(natural, available - tailSpace)
         label.preferredMaxLayoutWidth = textWidth
         let textHeight = ceil(label.sizeThatFits(NSSize(width: textWidth, height: .greatestFiniteMagnitude)).height)
         let width = 2 * padding + iconSpace + tailSpace + textWidth + keySpace
