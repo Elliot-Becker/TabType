@@ -8,6 +8,8 @@ eval/cases/    generated cases (prefix + what the author really typed next)
 eval/results/  run outputs (per-case suggestions + summary)
 ```
 
+See [the 2.3.1 comparison for editing and native previews](reports/adaptive-suggestions.md) for the measured results and limitations.
+
 ## Workflow
 
 Run `eval/tools/compare-editing.sh` from a checkout with the 2.3.1 commit available and Swift installed. It builds the old and current Swift implementations against the same fictional histories, correction events and display geometries. The script holds model output fixed, so the scores measure history retrieval and display decisions separately from inference.
