@@ -22,6 +22,20 @@ jobs:
           cp legacy repaired
           cp review native
           bash Scripts/check-app-sdk.sh repaired "$sdk"
+          # This runner is an ephemeral GitHub-hosted guest. Compare native controls with
+          # the normal transparency preference when the guest supports that setting.
+          old="$(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null || true)"
+          restore() {
+            if [[ -n "$old" ]]; then
+              defaults write com.apple.universalaccess reduceTransparency -bool "$old" || true
+            else
+              defaults delete com.apple.universalaccess reduceTransparency || true
+            fi
+          }
+          if defaults write com.apple.universalaccess reduceTransparency -bool false; then
+            trap restore EXIT
+            sleep 2
+          fi
           for name in legacy repaired native; do
             chmod +x "$name"
             codesign --force --sign - "$name"

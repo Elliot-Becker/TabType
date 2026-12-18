@@ -33,8 +33,10 @@ final class ReviewDelegate: NSObject, NSApplicationDelegate {
             var report = "Metal \(MTLCreateSystemDefaultDevice() != nil)  Reduce Transparency \(NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)  Increase Contrast \(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)\n"
             for (index, win) in windows.enumerated() {
                 win.center()
+                win.acceptsMouseMovedEvents = true
                 win.appearance = NSAppearance(named: .darkAqua)
                 win.makeKeyAndOrderFront(nil)
+                CGWarpMouseCursorPosition(CGPoint(x: 76, y: 96))
                 try await Task.sleep(for: .milliseconds(700))
                 let close = win.standardWindowButton(.closeButton)!
                 let zoom = win.standardWindowButton(.zoomButton)!
@@ -46,6 +48,18 @@ final class ReviewDelegate: NSObject, NSApplicationDelegate {
                 let image = root.bitmapImageRepForCachingDisplay(in: rect)!
                 root.cacheDisplay(in: rect, to: image)
                 try image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "controls-\(index).png"))
+                let hit = close.convert(close.bounds, to: nil)
+                let center = win.convertToScreen(hit)
+                CGWarpMouseCursorPosition(CGPoint(x: center.midX, y: NSScreen.screens[0].frame.height - center.midY))
+                if let move = NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: hit.midX, y: hit.midY),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 0, pressure: 0) {
+                    win.sendEvent(move)
+                }
+                try await Task.sleep(for: .milliseconds(340))
+                root.cacheDisplay(in: rect, to: image)
+                try image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "hover-\(index).png"))
+                report += "Pointer in Close \(hit.contains(win.mouseLocationOutsideOfEventStream))\n"
                 win.orderOut(nil)
             }
             try report.write(toFile: "review.txt", atomically: true, encoding: .utf8)
