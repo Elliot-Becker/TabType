@@ -154,7 +154,6 @@ final class Engine: ObservableObject {
 
     private func learnsFromWriting(in origin: ContentAccessPolicy.Snapshot) -> Bool {
         settings.allowsLearning(bundleId: origin.bundleId, host: origin.host)
-            && AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host).learnFromWriting != false
     }
 
     private func writingValue(in origin: ContentAccessPolicy.Snapshot) -> String? {

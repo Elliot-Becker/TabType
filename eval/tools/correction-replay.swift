@@ -2,7 +2,7 @@ import Foundation
 
 /// Replay the same fictional user actions against 2.3.1 and the current
 /// SuggestionSession. The model output is held fixed to test display decisions.
-/// See eval/README.md for the two compile commands.
+/// Run eval/tools/compare-editing.sh to compile both revisions.
 @main
 enum CorrectionReplay {
     enum Action { case escape, undo, noEdit, switchField }

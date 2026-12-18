@@ -109,6 +109,34 @@ final class PredictionSettingsTests: XCTestCase {
         XCTAssertEqual(settings.personalizationScope, .allApps)
     }
 
+    func testExcludedSourcesCannotContributeToSharedWriting() {
+        let settings = settings()
+        settings.collectTypingHistory = true
+        settings.personalizationScope = .allApps
+        let safari = "com.apple.Safari"
+        var denied = AppOverride()
+        denied.learnFromWriting = false
+        var disabled = AppOverride()
+        disabled.enabled = false
+        var styleOnly = AppOverride()
+        styleOnly.completionLength = "long"
+        settings.appOverrides = ["domain:example.org": denied, "domain:docs.example.org": styleOnly,
+                                 "domain:private.test": disabled, "app.off": disabled]
+        settings.disabledDomains = ["blocked.test"]
+        settings.disabledLearningDomains = ["quiet.test"]
+        for host in ["docs.example.org", "example.org", "private.test", "mail.blocked.test", "quiet.test"] {
+            XCTAssertFalse(settings.allowsLearning(bundleId: safari, host: host), host)
+        }
+        XCTAssertFalse(settings.allowsLearning(bundleId: "app.off", host: nil))
+        XCTAssertFalse(settings.allowsLearning(bundleId: safari, host: nil))
+        XCTAssertTrue(settings.allowsLearning(bundleId: safari, host: "otherexample.org"))
+        XCTAssertTrue(settings.allowsLearning(bundleId: "app.on", host: nil))
+        settings.appOverrides["domain:example.org"] = nil
+        XCTAssertTrue(settings.allowsLearning(bundleId: safari, host: "docs.example.org"))
+        settings.collectTypingHistory = false
+        XCTAssertFalse(settings.allowsLearning(bundleId: safari, host: "docs.example.org"))
+    }
+
     func testAppAndWebsiteStylesResolveWithoutLosingAnExplicitDisable() throws {
         let previous = AppPolicyStore.userOverrides
         defer { AppPolicyStore.userOverrides = previous }

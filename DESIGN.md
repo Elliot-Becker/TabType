@@ -2,6 +2,8 @@
 
 Opening TabType brings up Dashboard after Accessibility is granted. Launching at login keeps the workspace in the background. The menu bar offers Dashboard and Settings separately. Command-comma returns to the last pane visited outside Dashboard.
 
+Dashboard starts with Settings collapsed. A direct pane link opens that pane immediately. Closing the workspace clears its search, temporary disclosure state and pending navigation. Keep the menu bar engine available after the last window closes. Quit closes both workspace and welcome windows before waiting for inference to finish.
+
 Keep Dashboard, Statistics and Personalization above the Settings disclosure. Separate Writing, Access & privacy, and Support with fine rules and give each group a spoken name. Expand in place from the top over 280 ms. The chevron follows the reveal. Reduce Motion makes this change immediate. Search includes collapsed groups. Keep the interactive writing sample at the end of Setup.
 
 ## Dashboard
@@ -20,6 +22,8 @@ Share `PaneArtwork` between sidebar rows and corresponding menu commands. Each 1
 
 Use a regular unified toolbar and hide the duplicate title in Settings and welcome. AppKit draws and tracks the three standard buttons, including their inactive state, hover symbols, zoom menu, clicks and full-screen behavior. Keep the sidebar material continuous behind the buttons.
 
+Verify the packaged executable with `xcrun vtool -show-build`. The linked SDK determines which AppKit design is available. A build targeting macOS 14 can adopt the macOS 26 design on Tahoe when linked with the newer SDK. Inspect an active packaged window because a test host can use a different SDK or inactive buttons.
+
 Keep the navigation column at 216 points. Anchor content below the AppKit toolbar, with the pane title, summary and settings sharing the same leading edge. Use 30 points of horizontal padding in the main column and 18 in narrow inspectors. Separate rows with one physical pixel. Put choices at the trailing edge beside their labels and allow long explanations to wrap. Stack only if the control would crowd its label. Apps retains a resizable list with the selected app's details always visible when there are matches.
 
 Verify the built window in both appearances, at its minimum and normal sizes. Exercise long panes, search and keyboard navigation. The Mac workflow renders the test window with fictional activity, a sample profile and fixed app identifiers. Review motion, VoiceOver and live typing separately.
@@ -31,6 +35,8 @@ Keep the status header short enough to scan while writing. Use the native menu f
 In builds with an update feed, show Check for Updates directly below the status header. Change that row in place to show a newly available version, add the accent dot to the closed status button, and announce the version in its accessible label. A known update survives relaunch and network failures while automatic checks are enabled. The command opens About. Starting an installation requires a separate click.
 
 Match the host app’s type and baseline for inline suggestions. Reserve glass for floating choices, search and the writing sample. Use the system material fallback on macOS 14 and 15. Respect Reduce Transparency and Reduce Motion. Key hints should reflect remapped keys and apps that reserve Tab. A notice should never look like a suggestion that can be accepted.
+
+Keep selections clear. Automatic uses a separate preview for delayed carets, existing text ahead or insufficient room. Inline when possible can try a delayed caret, with the same fit and overlap checks. Place a floating preview near the caret when known, or near the window if it is missing. Hide previews anchored outside the usable display. Text mirror adds the current line. Register acceptance keys only while the matching suggestion is visible.
 
 ## Native review
 
