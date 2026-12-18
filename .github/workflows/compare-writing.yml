@@ -1,4 +1,4 @@
-name: Check offline predictions with portable Swift and pinned llama.cpp on CPU
+name: Evaluate Qwen predictions on Linux and run Mac integration on CPU
 on:
   push:
     branches: ['eval/learned-writing-comparison']
@@ -63,3 +63,24 @@ jobs:
           name: linux-${{ matrix.label }}
           path: ${{ runner.temp }}/results/*.json
           retention-days: 5
+
+  mac-integration:
+    runs-on: macos-26
+    timeout-minutes: 19
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify the catalog model
+        run: |
+          set -euo pipefail
+          url=$(python3 -c 'import json; print(next(m["url"] for m in json.load(open("Sources/TabTypeKit/Catalog/models.json"))["models"] if m["id"]=="qwen3-4b-base"))')
+          curl --proto '=https' --fail --location --silent --show-error --retry 2 --max-time 300 "$url" -o "$RUNNER_TEMP/model.gguf"
+          echo "ff17d19ad5f8c7ddc205d1b8c6fadc360449f06a499440dce8c81db6302f19ac  $RUNNER_TEMP/model.gguf" | shasum -a 256 -c -
+          mkdir -p models
+          mv "$RUNNER_TEMP/model.gguf" models/qwen3-4b-base.gguf
+      - name: Run Qwen integration tests with CPU-only model parameters
+        timeout-minutes: 17
+        run: |
+          python3 -I eval/tools/cpu-fixture.py .
+          swift test -c release --filter LlamaIntegrationTests
