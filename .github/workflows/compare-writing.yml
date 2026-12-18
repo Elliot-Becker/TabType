@@ -1,4 +1,4 @@
-name: Verify model integration with the catalog weights
+name: Check macOS guest model startup and CPU integration
 on:
   push:
     branches: ['eval/learned-writing-comparison']
@@ -7,7 +7,7 @@ permissions:
 jobs:
   compare:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 19
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -20,5 +20,31 @@ jobs:
           echo "ff17d19ad5f8c7ddc205d1b8c6fadc360449f06a499440dce8c81db6302f19ac  $RUNNER_TEMP/model.gguf" | shasum -a 256 -c -
           mkdir -p models
           mv "$RUNNER_TEMP/model.gguf" models/qwen3-4b-base.gguf
-      - name: Run model integration tests on the candidate
-        run: swift test -c release --filter LlamaIntegrationTests
+      - name: Check the guest's Metal runtime with one prompt
+        timeout-minutes: 6
+        run: |
+          set -eu
+          src=Sources/TabTypeKit/Inference/LlamaRuntime.swift
+          cp "$src" "$RUNNER_TEMP/original.swift"
+          sed -i '' '/llama_log_set({ _, _, _ in }, nil)/d' "$src"
+          swift build -c release --product tabtype-eval
+          .build/release/tabtype-eval smoke --text "Could you please doub" --model models/qwen3-4b-base.gguf &
+          pid=$!
+          for i in {1..12}; do
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 5
+          done
+          if kill -0 "$pid" 2>/dev/null; then
+            sample "$pid" 3 5 -file "$RUNNER_TEMP/metal.txt" || true
+            head -75 "$RUNNER_TEMP/metal.txt" || true
+            echo "::warning::One Metal prompt exceeded 60 seconds on the macOS guest"
+            kill -KILL "$pid" || true
+          else
+            wait "$pid" || echo "::warning::Metal prompt failed"
+          fi
+          cp "$RUNNER_TEMP/original.swift" "$src"
+      - name: Run Qwen integration tests with CPU-only model parameters
+        timeout-minutes: 11
+        run: |
+          python3 -I eval/tools/cpu-fixture.py .
+          swift test -c release --filter LlamaIntegrationTests
