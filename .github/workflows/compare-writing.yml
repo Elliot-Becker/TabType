@@ -1,4 +1,4 @@
-name: Compare TabType learning with fictional writing
+name: Verify model integration with the catalog weights
 on:
   push:
     branches: ['eval/learned-writing-comparison']
@@ -11,26 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Verify the catalog model for both runs
+      - name: Verify the catalog model
         run: |
           set -euo pipefail
           url=$(python3 -c 'import json; print(next(m["url"] for m in json.load(open("Sources/TabTypeKit/Catalog/models.json"))["models"] if m["id"]=="qwen3-4b-base"))')
           curl --proto '=https' --fail --location --silent --show-error --retry 2 --max-time 300 "$url" -o "$RUNNER_TEMP/model.gguf"
           echo "ff17d19ad5f8c7ddc205d1b8c6fadc360449f06a499440dce8c81db6302f19ac  $RUNNER_TEMP/model.gguf" | shasum -a 256 -c -
-      - name: Build both revisions
-        run: |
-          set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/baseline" a22fa7e92701bf47e91110e425bb58fc484b3974
-          (cd "$RUNNER_TEMP/baseline" && swift build -c release --product tabtype-eval)
-          swift build -c release --product tabtype-eval
-      - name: Compare 2.3.1 and candidate
-        run: |
-          python3 -I eval/tools/compare_predictions.py --before "$RUNNER_TEMP/baseline/.build/release/tabtype-eval" --model "$RUNNER_TEMP/model.gguf" --out "$RUNNER_TEMP/results" --sets scoped-writing-v1 personal-synthetic
-          cat "$RUNNER_TEMP/results/comparison.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: writing-comparison
-          path: ${{ runner.temp }}/results/*.json
-          retention-days: 5
+          mkdir -p models
+          mv "$RUNNER_TEMP/model.gguf" models/qwen3-4b-base.gguf
+      - name: Run model integration tests on the candidate
+        run: swift test -c release --filter LlamaIntegrationTests
