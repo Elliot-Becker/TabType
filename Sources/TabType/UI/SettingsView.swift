@@ -9,11 +9,15 @@ struct SettingsView: View {
     let runningApps: [AppsSettingsView.RunningApp]?
     private let personalization: @MainActor () -> PersonalizationPane
 
-    init(statistics: Statistics = .shared, updater: Updater = .shared,
+    init(initialPane: SettingsPane = .dashboard, statistics: Statistics = .shared, updater: Updater = .shared,
          runningApps: [AppsSettingsView.RunningApp]? = nil,
          personalization: @escaping @MainActor () -> PersonalizationPane = {
              PersonalizationPane(store: .shared, sync: .shared)
          }) {
+        // Start directly on the requested page. A previous window's selection
+        // must not briefly open its pane or expand Settings on the way home.
+        _pane = State(initialValue: initialPane)
+        _expanded = State(initialValue: !initialPane.isOverview)
         self.statistics = statistics
         self.updater = updater
         self.runningApps = runningApps
@@ -25,28 +29,28 @@ struct SettingsView: View {
     @AppStorage("settings.lastPreference") private var lastPreference = SettingsPane.general.rawValue
     @EnvironmentObject private var settings: AppSettings
     @ObservedObject private var navigator = SettingsNavigator.shared
-    @State private var expanded = false
+    @State private var pane: SettingsPane
+    @State private var expanded: Bool
     @State private var search = ""
     @FocusState private var finding: Bool
 
-    private var pane: SettingsPane { SettingsPane(rawValue: lastPane) ?? .dashboard }
-    private var results: [(String, [SettingsPane])] { SettingsPane.results(for: search) }
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var results: [(String, [SettingsPane])] { SettingsPane.results(for: query) }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focusedItem: SidebarItem?
     @State private var activations: [SidebarItem: Int] = [:]
 
     private var visibleItems: [SidebarItem] {
-        SidebarItem.visible(query: search, expanded: expanded)
+        SidebarItem.visible(query: query, expanded: expanded)
     }
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                brand
                 searchField
                 navigation
-                if !expanded && search.isEmpty {
+                if !expanded && query.isEmpty {
                     quickKeys.transition(.opacity)
                 }
                 SettingsRule().padding(.horizontal, 16)
@@ -78,7 +82,10 @@ struct SettingsView: View {
             .background(Color(nsColor: .textBackgroundColor))
         }
         .font(InterfaceFont.body)
-        .onAppear { expanded = !pane.isOverview }
+        .onChange(of: pane, initial: true) { _, selection in
+            lastPane = selection.rawValue
+            if selection != .dashboard { lastPreference = selection.rawValue }
+        }
         .onChange(of: navigator.pendingSection, initial: true) { _, pending in
             guard let pending else { return }
             open(pending)
@@ -86,28 +93,12 @@ struct SettingsView: View {
         }
     }
 
-    private var brand: some View {
-        Button { activate(.pane(.dashboard)) } label: {
-            HStack(spacing: 9) {
-                PaneIcon(pane: .textTools)
-                    .foregroundStyle(.primary)
-                    .frame(width: 26, height: 26)
-                    .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                Text("TabType").font(InterfaceFont.sample.weight(.semibold))
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Open Dashboard")
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 18).padding(.top, 6)
-    }
-
     private var navigation: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 1) {
                     rows(results.flatMap(\.1).filter(\.isOverview))
-                    if search.isEmpty { sidebarButton(.settings) }
+                    if query.isEmpty { sidebarButton(.settings) }
                     if results.isEmpty {
                         VStack(spacing: 9) {
                             Text("No matching settings").foregroundStyle(.secondary)
@@ -115,7 +106,7 @@ struct SettingsView: View {
                         }
                         .frame(maxWidth: .infinity).padding(.top, 24)
                     } else {
-                        let show = expanded || !search.isEmpty
+                        let show = expanded || !query.isEmpty
                         SidebarReveal(progress: show ? 1 : 0) {
                             VStack(alignment: .leading, spacing: 1) {
                                 ForEach(results.filter { $0.1.first?.isOverview == false }, id: \.0) { group in
@@ -142,7 +133,7 @@ struct SettingsView: View {
             .onChange(of: expanded) { _, isOpen in
                 if isOpen && !pane.isOverview { proxy.scrollTo(SidebarItem.pane(pane)) }
             }
-            .onChange(of: search) { _, value in
+            .onChange(of: query) { _, value in
                 if let first = visibleItems.first {
                     proxy.scrollTo(value.isEmpty ? .pane(pane) : first, anchor: value.isEmpty ? nil : .top)
                 }
@@ -263,19 +254,14 @@ struct SettingsView: View {
             }
         }
         .modifier(SettingsSearchField(focused: finding))
-        .padding(.horizontal, 12).padding(.top, 15).padding(.bottom, 7)
+        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 7)
     }
 
     private func open(_ destination: SettingsPane) {
         search = ""
         finding = false
-        select(destination)
-    }
-
-    private func select(_ destination: SettingsPane) {
         if !destination.isOverview { expanded = true }
-        if destination != .dashboard { lastPreference = destination.rawValue }
-        lastPane = destination.rawValue
+        pane = destination
     }
 
     @ViewBuilder private var detail: some View {
@@ -330,12 +316,8 @@ struct GeneralSettingsView: View {
                                    options: PredictionStyle.allCases.map { ($0, $0.rawValue.capitalized) })
                 }
                 SettingsRow("Suggestion length") {
-                    SettingsChoice("Suggestion length", selection: $settings.completionLength, options: [
-                        ("short", "Short (1–2 words)"),
-                        ("medium", "Medium (2–4 words)"),
-                        ("long", "Long (4–7 words)"),
-                        ("verylong", "Very long (7–10 words)")
-                    ])
+                    SettingsChoice("Suggestion length", selection: $settings.completionLength,
+                                   options: CompletionLength.allCases.map { ($0.rawValue, $0.title) })
                 }
             }
             SettingsSection("Appearance") {
@@ -355,7 +337,7 @@ struct GeneralSettingsView: View {
                         .foregroundStyle(.secondary).monospacedDigit().frame(width: 42, alignment: .trailing)
                         .accessibilityHidden(true)
                 }
-                .disabled(settings.suggestionDisplayStyle == .separatePreview)
+                .disabled(!settings.usesGhostOpacity)
                 SuggestionPreview()
             }
             SettingsSection("Startup and access") {

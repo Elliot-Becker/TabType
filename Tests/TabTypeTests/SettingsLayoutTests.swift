@@ -52,7 +52,9 @@ final class SettingsLayoutTests: XCTestCase {
         }
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             for size in [SettingsWindow.minimumContentSize, NSSize(width: 860, height: 620), SettingsWindow.normalContentSize] {
-                navigator.pendingSection = .general
+                navigator.pendingSection = nil
+                fixtures.set(SettingsPane.apps.rawValue, forKey: "settings.lastPane")
+                fixtures.set(SettingsPane.apps.rawValue, forKey: "settings.lastPreference")
                 let view = SettingsView(statistics: stats, updater: updater, runningApps: apps) {
                     PersonalizationPane(store: store, sync: sync)
                 }
@@ -70,8 +72,9 @@ final class SettingsLayoutTests: XCTestCase {
                     window.makeFirstResponder(nil)
                     NSApp.activate()
                 }
-                for pane in [SettingsPane.general] + SettingsPane.allCases.filter({ $0 != .general }) {
-                    navigator.pendingSection = pane
+                // Capture the actual cold-open Dashboard before expanding Settings.
+                for pane in SettingsPane.allCases {
+                    if pane != .dashboard { navigator.pendingSection = pane }
                     for _ in 0..<5 {
                         window.contentView?.layoutSubtreeIfNeeded()
                         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
@@ -79,6 +82,8 @@ final class SettingsLayoutTests: XCTestCase {
                     let context = "\(pane.rawValue) at \(size) / \(appearance)"
                     XCTAssertNil(navigator.pendingSection, context)
                     XCTAssertEqual(fixtures.string(forKey: "settings.lastPane"), pane.rawValue, context)
+                    let preference = pane == .dashboard ? SettingsPane.apps : pane
+                    XCTAssertEqual(fixtures.string(forKey: "settings.lastPreference"), preference.rawValue, context)
                     let content = window.contentLayoutRect
                     let root = try XCTUnwrap(window.contentView)
                     try captureIfRequested(window, pane: pane, size: size, appearance: appearance)
@@ -163,6 +168,44 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertGreaterThan(dashboard.contentMinSize.width, welcome.contentMinSize.width)
     }
 
+    func testCloseReleasesWorkspaceAndClearsPendingNavigationButKeepsWelcome() {
+        _ = NSApplication.shared
+        let navigator = SettingsNavigator.shared
+        let previous = navigator.pendingSection
+        defer { navigator.pendingSection = previous }
+        var lastCloses = 0
+        let windows = WorkspaceWindows { lastCloses += 1 }
+        let welcome = SettingsWindow.welcome(rootView: Text("Welcome").frame(width: 520, height: 400))
+        let workspace = SettingsWindow.make(rootView: Text("Dashboard"))
+        windows.welcome = welcome
+        windows.workspace = workspace
+        navigator.pendingSection = .apps
+        workspace.close()
+        XCTAssertNil(windows.workspace)
+        XCTAssertNil(navigator.pendingSection)
+        XCTAssertTrue(windows.windowToReopen === welcome)
+        XCTAssertEqual(lastCloses, 0)
+        welcome.close()
+        XCTAssertNil(windows.windowToReopen)
+        XCTAssertEqual(lastCloses, 1)
+        XCTAssertFalse(windows.isQuitting)
+    }
+
+    func testQuitClosesBothWindowsBeforeAsyncShutdown() {
+        _ = NSApplication.shared
+        let navigator = SettingsNavigator.shared
+        let previous = navigator.pendingSection
+        defer { navigator.pendingSection = previous }
+        let windows = WorkspaceWindows { XCTFail("Quit must not return to menu bar mode") }
+        windows.welcome = SettingsWindow.welcome(rootView: Text("Welcome").frame(width: 520, height: 400))
+        windows.workspace = SettingsWindow.make(rootView: Text("Dashboard"))
+        windows.closeForQuit()
+        XCTAssertTrue(windows.isQuitting)
+        XCTAssertNil(windows.welcome)
+        XCTAssertNil(windows.workspace)
+        XCTAssertNil(windows.windowToReopen)
+    }
+
     func testStandardWindowControls() throws {
         _ = NSApplication.shared
         let sample = Text("TabType").frame(width: 520, height: 400)
@@ -171,12 +214,15 @@ final class SettingsLayoutTests: XCTestCase {
             window.contentView?.layoutSubtreeIfNeeded()
             XCTAssertTrue(window.styleMask.contains([.titled, .closable, .miniaturizable, .resizable]))
             XCTAssertEqual(window.toolbarStyle, .unified)
+            XCTAssertEqual(window.tabbingMode, .disallowed)
+            XCTAssertFalse(window.isRestorable)
             XCTAssertNotNil(window.toolbar)
             XCTAssertEqual(window.titleVisibility, .hidden)
             XCTAssertTrue(window.titlebarAppearsTransparent)
             XCTAssertTrue(window.styleMask.contains(.fullSizeContentView))
             for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
                 let button = try XCTUnwrap(window.standardWindowButton(type))
+                XCTAssertTrue(button.window === window)
                 XCTAssertFalse(button.isHidden)
                 XCTAssertGreaterThan(button.frame.width, 0)
             }
@@ -266,6 +312,11 @@ final class SettingsLayoutTests: XCTestCase {
             let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
             let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
             let span = zoom.convert(zoom.bounds, to: nil).midX - close.convert(close.bounds, to: nil).midX
+            if #available(macOS 26.0, *) {
+                // The legacy controls have 12pt buttons with a 40pt span.
+                XCTAssertGreaterThanOrEqual(close.bounds.width, 14)
+                XCTAssertGreaterThanOrEqual(abs(span), 46)
+            }
             print("Window review \(theme) active \(NSApp.isActive) key \(window.isKeyWindow) close \(close.bounds.size) span \(span)")
         }
         let view = try XCTUnwrap(window.contentView?.superview)
