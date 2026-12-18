@@ -1,4 +1,4 @@
-name: Check the complete candidate by public writing set
+name: Paired Qwen tests on CPU in disposable Mac worktrees
 on:
   push:
     branches: ['eval/adaptive-suggestions']
@@ -7,13 +7,15 @@ permissions:
 jobs:
   compare:
     runs-on: macos-26
-    timeout-minutes: 75
+    timeout-minutes: 38
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: context
             cases: context-followups-v1 context-quality-v2 focused-screen-v1
+          - label: writing
+            cases: scoped-writing-v1 personal-synthetic
           - label: seed
             cases: seed-v1
           - label: holdout
@@ -33,8 +35,27 @@ jobs:
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/baseline" a22fa7e92701bf47e91110e425bb58fc484b3974
+          python3 -I eval/tools/cpu-fixture.py "$RUNNER_TEMP/baseline"
+          python3 -I eval/tools/cpu-fixture.py .
           (cd "$RUNNER_TEMP/baseline" && swift build -c release --product tabtype-eval)
           swift build -c release --product tabtype-eval
+      - name: Confirm model load and one completion before comparison
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          TRACE_LOAD=1 .build/release/tabtype-eval smoke --text "Could you please doub" --model "$RUNNER_TEMP/model.gguf" &
+          pid=$!
+          for i in {1..16}; do
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 5
+          done
+          if kill -0 "$pid" 2>/dev/null; then
+            sample "$pid" 3 5 -file "$RUNNER_TEMP/progress.txt" || true
+            head -65 "$RUNNER_TEMP/progress.txt" || true
+            kill "$pid"
+            exit 1
+          fi
+          wait "$pid"
       - name: Compare 2.3.1 and candidate
         env:
           CASES: ${{ matrix.cases }}
@@ -44,6 +65,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: public-${{ matrix.label }}
+          name: cpu-${{ matrix.label }}
           path: ${{ runner.temp }}/results/*.json
           retention-days: 5
