@@ -97,11 +97,11 @@ final class ReviewDelegate: NSObject, NSApplicationDelegate {
             let phrase = " review the international conference arrangements together before tomorrow’s transportation planning meeting"
             for theme in ["dark", "light"] {
                 panel.appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
-                overlay.showBubble(text: phrase, above: caret)
+                overlay.showBubble(text: phrase, above: caret, shortcut: "Tab")
                 try await Task.sleep(for: .milliseconds(500))
                 await screenshot(panel, "preview-" + theme)
                 overlay.showMirror(typedTail: "We can", suggestion: " review the draft before Friday.",
-                    fieldRect: CGRect(x: point.x + 204, y: point.y + 235, width: 450, height: 25), opacity: 0.54)
+                    fieldRect: CGRect(x: point.x + 204, y: point.y + 235, width: 450, height: 25), opacity: 0.54, shortcut: "Tab")
                 try await Task.sleep(for: .milliseconds(240))
                 await screenshot(panel, "mirror-" + theme)
             }
