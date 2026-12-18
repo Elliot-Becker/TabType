@@ -153,35 +153,6 @@ build_scheme() {
         -skipPackagePluginValidation build
 }
 
-# AppKit chooses the native window design from the executable's linked SDK.
-# Check every slice independently of the minimum supported OS and the test host.
-matches_macos_build() {
-    xcrun vtool -show-build "$1" | awk -v minimum="$2" -v sdk="$3" '
-        $1 == "platform" { platforms++; if ($2 != "MACOS") bad = 1 }
-        $1 == "minos"    { minimums++; if ($2 != minimum) bad = 1 }
-        $1 == "sdk"      { sdks++; if ($2 != sdk) bad = 1 }
-        END { exit !(platforms && platforms == minimums && platforms == sdks && !bad) }
-    '
-}
-
-check_app_sdk() {
-    local binary="$1" minimum
-    minimum="$(plutil -extract LSMinimumSystemVersion raw -o - "$ROOT/Resources/Info.plist")"
-    if ! matches_macos_build "$binary" "$minimum" "$APP_SDK_VERSION"; then
-        # swiftlang/swift-build#1887 can record the deployment target twice.
-        # Only repair that exact case on our staged copy, before signing, using
-        # the SDK passed to xcodebuild. Never change the deployment target.
-        matches_macos_build "$binary" "$minimum" "$minimum" ||
-            fail "Unexpected linked SDK or deployment target. Check xcrun vtool -show-build $PRODUCTS/TabType."
-        xcrun vtool -set-build-version macos "$minimum" "$APP_SDK_VERSION" \
-            -output "$STAGING/TabType-linked" "$binary"
-        mv "$STAGING/TabType-linked" "$binary"
-        matches_macos_build "$binary" "$minimum" "$APP_SDK_VERSION" ||
-            fail "Could not verify the app's linked SDK."
-    fi
-    echo "TabType executable: macOS $minimum minimum, SDK $APP_SDK_VERSION"
-}
-
 cmd="${1:-app}"
 if [[ -n "${TABTYPE_FORK_BUILD:-}" && ! "$TABTYPE_FORK_BUILD" =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "TABTYPE_FORK_BUILD must contain only letters, digits, dots, underscores or hyphens." >&2
@@ -200,7 +171,7 @@ app|install)
     APP_SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
     APP_SDK_VERSION="$(xcrun --sdk "$APP_SDK_PATH" --show-sdk-version)"
     if [[ -n "${TABTYPE_UPDATE_REPO:-}" && "${APP_SDK_VERSION%%.*}" -lt 26 ]]; then
-        fail "Select Xcode with the macOS 26 SDK or newer to build an in-app update."
+        echo "Use the macOS 26 SDK or newer to adopt the new AppKit window design on Tahoe." >&2
     fi
     # Assemble and sign outside Finder-managed project folders. Their metadata
     # can be recreated while signing even after an explicit cleanup.
@@ -239,7 +210,7 @@ app|install)
     else
         echo "WARNING: llama.framework not found in build products — the app will not launch." >&2
     fi
-    check_app_sdk "$APP/Contents/MacOS/TabType"
+    bash "$ROOT/Scripts/check-app-sdk.sh" "$APP/Contents/MacOS/TabType" "$APP_SDK_VERSION"
 
     # SwiftPM resource bundles (emoji.json, model catalog, fonts, …). These are
     # found at runtime via `Bundle.module`, whose accessor searches
