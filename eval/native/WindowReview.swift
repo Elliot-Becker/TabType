@@ -39,7 +39,7 @@ final class ReviewDelegate: NSObject, NSApplicationDelegate {
             let close = win.standardWindowButton(.closeButton)!
             let zoom = win.standardWindowButton(.zoomButton)!
             let root = win.contentView!.superview!
-            func render(_ name: String) throws {
+            @MainActor func render(_ name: String) throws {
                 root.layoutSubtreeIfNeeded()
                 let image = root.bitmapImageRepForCachingDisplay(in: root.bounds)!
                 root.cacheDisplay(in: root.bounds, to: image)
