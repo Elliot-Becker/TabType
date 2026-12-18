@@ -1,0 +1,45 @@
+name: Review packaged AppKit window controls
+on:
+  push:
+    branches: ['eval/native-window-review']
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: macos-26
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [a22fa7e92701bf47e91110e425bb58fc484b3974, 976e506cfaffd9ac46d29621b4bd2a20c4628bc2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Package only the fictional window for review
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/source" ${{ matrix.revision }}
+          cp eval/native/WindowReview.swift "$RUNNER_TEMP/source/Sources/TabType/App/AppMain.swift"
+          cd "$RUNNER_TEMP/source"
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          CONFIG=Release TABTYPE_ARCHIVE_ONLY=1 SIGN_IDENTITY=- TABTYPE_FORK_BUILD=review bash Scripts/build.sh app
+          ditto -x -k dist/TabType.zip "$RUNNER_TEMP/stage"
+          cd "$RUNNER_TEMP/stage"
+          codesign --verify --deep --strict TabType.app
+          xcrun vtool -show-build TabType.app/Contents/MacOS/TabType
+      - name: Render the native workspace and hover on the test window
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/stage"
+          open -n -W TabType.app
+          cat review/*.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: window-${{ matrix.revision }}
+          path: ${{ runner.temp }}/stage/review/
+          if-no-files-found: error
+          retention-days: 5
