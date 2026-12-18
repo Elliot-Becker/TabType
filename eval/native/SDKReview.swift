@@ -1,3 +1,4 @@
+import ScreenCaptureKit
 import AppKit
 import SwiftUI
 import Metal
@@ -22,6 +23,19 @@ struct SDKReview {
 @MainActor
 final class ReviewDelegate: NSObject, NSApplicationDelegate {
     var windows: [NSWindow] = []
+    nonisolated static func capture(_ windowNumber: Int) async throws -> Data? {
+        guard #available(macOS 14.4, *) else { return nil }
+        let content = try await SCShareableContent.currentProcess
+        guard let item = content.windows.first(where: { $0.windowID == windowNumber }) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: item)
+        let config = SCStreamConfiguration()
+        config.width = Int(item.frame.width * CGFloat(filter.pointPixelScale))
+        config.height = Int(item.frame.height * CGFloat(filter.pointPixelScale))
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let reference = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 360),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -50,6 +64,9 @@ final class ReviewDelegate: NSObject, NSApplicationDelegate {
                 try image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "controls-\(index).png"))
                 let hit = close.convert(close.bounds, to: nil)
                 let center = win.convertToScreen(hit)
+                if let data = try? await Self.capture(win.windowNumber) {
+                    try data.write(to: URL(fileURLWithPath: "controls-composited-\(index).png"))
+                }
                 CGWarpMouseCursorPosition(CGPoint(x: center.midX, y: NSScreen.screens[0].frame.height - center.midY))
                 if let move = NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: hit.midX, y: hit.midY),
                     modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
@@ -60,6 +77,9 @@ final class ReviewDelegate: NSObject, NSApplicationDelegate {
                 root.cacheDisplay(in: rect, to: image)
                 try image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "hover-\(index).png"))
                 report += "Pointer in Close \(hit.contains(win.mouseLocationOutsideOfEventStream))\n"
+                if let data = try? await Self.capture(win.windowNumber) {
+                    try data.write(to: URL(fileURLWithPath: "hover-composited-\(index).png"))
+                }
                 win.orderOut(nil)
             }
             try report.write(toFile: "review.txt", atomically: true, encoding: .utf8)
