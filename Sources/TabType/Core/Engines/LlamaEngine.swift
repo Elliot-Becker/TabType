@@ -50,7 +50,7 @@ final class LlamaEngine {
         options.maxWords = max(1, request.maxWords)
         // What the author wrote after these words before, if they opted in.
         var hintSupport = 0
-        var learnedFallback: String?
+        var learnedHint: RetrievalHint?
         if let scope = request.writingScope, scope.bundleId == origin.bundleId,
            scope.host == origin.host, scope.conversationID == origin.conversation?.key,
            let hint = PersonalIndex.shared.hint(after: request.beforeCursor, scope: scope,
@@ -61,7 +61,7 @@ final class LlamaEngine {
                 hintSupport = hint.support
             }
             if AppSettings.shared.personalizationStrength != "gentle" {
-                learnedFallback = hint.reliableFallback(maxWords: options.maxWords)
+                learnedHint = hint
             }
         }
         let cacheKey = CompletionCache.Key(modelID: models.loadedID ?? "", options: options, prompt: text)
@@ -94,11 +94,12 @@ final class LlamaEngine {
             words: result.words)
         // Lookahead (speculative) results stay out of the statistics.
         let quiet = request.speculative
+        if let learned = learnedHint?.preferredText(over: result, threshold: threshold,
+            maxWords: options.maxWords, inConversation: origin.isConversation) {
+            if !quiet { Statistics.shared.recordLatency(ms: ms) }
+            return learned
+        }
         guard result.confidence >= threshold else {
-            if let learnedFallback {
-                if !quiet { Statistics.shared.recordLatency(ms: ms) }
-                return learnedFallback
-            }
             if quiet { return nil }
             Log.shared.debug("prediction.decoded", count: result.promptTokens, milliseconds: ms)
             Statistics.shared.record(.belowConfidence)
