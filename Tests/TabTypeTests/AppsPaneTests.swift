@@ -2,6 +2,16 @@ import XCTest
 @testable import TabType
 
 final class AppsPaneTests: XCTestCase {
+    func testAppSuggestionPreferencesAreSearchable() {
+        for term in ["apps display", "apps length", "apps prediction style", "apps preview", "apps mirror"] {
+            XCTAssertEqual(SettingsPane.destination(for: term), .apps, term)
+        }
+        XCTAssertEqual(SettingsPane.destination(for: "per app suggestions"), .apps)
+        XCTAssertEqual(SettingsPane.destination(for: "APP display"), .apps)
+        XCTAssertEqual(SettingsPane.destination(for: "length app"), .apps)
+        XCTAssertEqual(SettingsPane.destination(for: "suggestion display"), .general)
+    }
+
     func testOpeningAppsShowsAUsefulDetailAndKeepsTheSelectedApp() {
         let ids = ["com.openai.codex", "com.apple.Mail"]
         XCTAssertEqual(AppDestination.resolve(nil, matching: ids, searching: false), .app(ids[0]))

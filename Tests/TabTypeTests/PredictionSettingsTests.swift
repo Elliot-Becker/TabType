@@ -123,6 +123,80 @@ final class PredictionSettingsTests: XCTestCase {
         XCTAssertEqual(AppPolicyStore.policy(forBundleId: "com.apple.Safari", host: "sub.example.com").predictionStyle, .frequent)
     }
 
+    func testAppLengthLimitsApplyBeforeBatteryReductionAndKeepGeneralUnchanged() {
+        let settings = settings()
+        settings.completionLength = "long"
+        for (choice, words, reduced) in [("short", 2, 2), ("medium", 4, 2), ("long", 7, 4), ("verylong", 10, 4)] {
+            settings.appOverrides = ["chat": AppOverride(completionLength: choice)]
+            let policy = AppPolicyStore.policy(forBundleId: "chat")
+            settings.batteryShorterCompletions = false
+            XCTAssertEqual(settings.maxWords(for: policy, onBattery: true), words)
+            settings.batteryShorterCompletions = true
+            XCTAssertEqual(settings.maxWords(for: policy, onBattery: false), words)
+            XCTAssertEqual(settings.maxWords(for: policy, onBattery: true), reduced)
+            XCTAssertTrue(policy.summaryLines.contains { $0.contains("up to \(words) words") })
+        }
+        let other = AppPolicyStore.policy(forBundleId: "mail")
+        XCTAssertEqual(settings.maxWords(for: other, onBattery: false), 7)
+        XCTAssertEqual(settings.maxWords(for: other, onBattery: true), 4)
+        settings.appOverrides = [:]
+        XCTAssertNil(AppPolicyStore.policy(forBundleId: "chat").completionLength)
+        XCTAssertEqual(settings.completionLength, "long")
+    }
+
+    func testMirrorAndDisplayShareOneChoiceAndResetToGeneral() throws {
+        let settings = settings()
+        settings.suggestionDisplayStyle = .separatePreview
+        XCTAssertFalse(settings.usesGhostOpacity)
+        let oldData = Data(#"{"improveCompatibility":false,"customInstructions":"","textMirror":true}"#.utf8)
+        var rule = try JSONDecoder().decode(AppOverride.self, from: oldData)
+        XCTAssertEqual(rule.displayChoice, .mirror)
+        settings.appOverrides = ["chat": rule]
+        XCTAssertTrue(settings.usesGhostOpacity)
+        for style in SuggestionDisplayStyle.allCases {
+            rule.displayChoice = .style(style)
+            XCTAssertNil(rule.textMirror)
+            XCTAssertFalse(rule.isDefault)
+            settings.appOverrides = ["chat": rule]
+            let policy = AppPolicyStore.policy(forBundleId: "chat")
+            XCTAssertFalse(policy.textMirror)
+            XCTAssertEqual(policy.suggestionDisplayStyle, style)
+            XCTAssertEqual(settings.usesGhostOpacity, style != .separatePreview)
+            rule.displayChoice = .mirror
+            XCTAssertNil(rule.suggestionDisplayStyle)
+            XCTAssertEqual(rule.textMirror, true)
+        }
+        rule.displayChoice = .inherit
+        XCTAssertTrue(rule.isDefault)
+    }
+
+    func testAppAndWebsiteDisplayAndLengthSurviveSyncAndPreserveDenials() throws {
+        let settings = settings()
+        let browser = "com.apple.Safari"
+        settings.appOverrides = [
+            browser: AppOverride(learnFromWriting: false, textMirror: true, completionLength: "short"),
+            "domain:example.org": AppOverride(learnFromWriting: true, completionLength: "long",
+                                             suggestionDisplayStyle: "inline"),
+            "domain:future.org": AppOverride(enabled: false, completionLength: "future",
+                                             suggestionDisplayStyle: "future")
+        ]
+        let data = try JSONEncoder().encode(settings.syncSnapshot)
+        settings.appOverrides = [:]
+        settings.apply(try JSONDecoder().decode(SyncedSettings.self, from: data))
+        let ordinary = AppPolicyStore.policy(forBundleId: browser, host: "unrelated.org")
+        XCTAssertTrue(ordinary.textMirror)
+        XCTAssertEqual(ordinary.completionLength, .short)
+        let site = AppPolicyStore.policy(forBundleId: browser, host: "chat.example.org")
+        XCTAssertFalse(site.textMirror)
+        XCTAssertEqual(site.suggestionDisplayStyle, .inlinePreferred)
+        XCTAssertEqual(site.completionLength, .long)
+        XCTAssertEqual(site.learnFromWriting, false)
+        let future = AppPolicyStore.policy(forBundleId: browser, host: "future.org")
+        XCTAssertFalse(future.isEnabled)
+        XCTAssertTrue(future.textMirror)
+        XCTAssertEqual(future.completionLength, .short)
+    }
+
     func testRetentionUpgradePreservesExistingChoiceAndSyncKeepsExclusions() throws {
         let name = "TabTypeTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!

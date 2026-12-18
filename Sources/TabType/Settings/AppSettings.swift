@@ -18,12 +18,31 @@ enum SuggestionDisplayStyle: String, CaseIterable, Codable {
     var explanation: String {
         switch self {
         case .automatic:
-            return "Uses inline text in supported apps and a separate preview in apps with less reliable caret positions."
+            return "Shows suggestions inline when they fit and the cursor position is reliable. Otherwise, uses a separate preview."
         case .inlinePreferred:
-            return "Shows inline text when nothing but blank space follows the caret, including in ChatGPT. Switches to a preview above the text when existing writing follows or the position is uncertain."
+            return "Tries inline text even in apps with delayed cursor updates. Uses a preview if text follows the cursor or the full suggestion won’t fit."
         case .separatePreview:
             return "Shows suggestions in a separate preview near the caret, keeping them off the typing line."
         }
+    }
+}
+
+/// A length is a ceiling. The decoder can stop after a single confident word.
+enum CompletionLength: String, CaseIterable {
+    case short, medium, long, veryLong = "verylong"
+
+    var wordLimit: Int {
+        switch self {
+        case .short: 2
+        case .medium: 4
+        case .long: 7
+        case .veryLong: 10
+        }
+    }
+
+    var title: String {
+        let name = self == .veryLong ? "Very long" : rawValue.capitalized
+        return "\(name) (up to \(wordLimit) words)"
     }
 }
 
@@ -54,6 +73,15 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(suggestionDisplayStyle.rawValue, forKey: Keys.suggestionDisplayStyle) }
     }
 
+    var usesGhostOpacity: Bool {
+        suggestionDisplayStyle != .separatePreview || appOverrides.values.contains { app in
+            switch app.displayChoice {
+            case .inherit: false
+            case .mirror: true
+            case .style(let style): style != .separatePreview
+            }
+        }
+    }
 
     // MARK: Shortcuts
     @Published var acceptWordKey: KeyBinding { didSet { saveBinding(acceptWordKey, Keys.acceptWordKey) } }
@@ -90,12 +118,14 @@ final class AppSettings: ObservableObject {
     @Published var batteryShorterCompletions: Bool { didSet { defaults.set(batteryShorterCompletions, forKey: Keys.batteryShorterCompletions) } }
     @Published var batterySmallerModel: Bool { didSet { defaults.set(batterySmallerModel, forKey: Keys.batterySmallerModel) } }
 
-    /// One length step shorter (capped at medium) — "slightly shorter" on battery.
-    static func shorterWords(for length: String) -> Int {
-        switch length {
-        case "verylong", "long": return words(for: "medium")
-        default: return words(for: "short")
+    /// Shorten the effective app choice on battery, keeping short replies short.
+    func maxWords(for policy: AppPolicy, onBattery: Bool) -> Int {
+        let limit = policy.completionLength?.wordLimit ?? maxWords
+        if onBattery && batteryShorterCompletions {
+            return limit > CompletionLength.medium.wordLimit
+                ? CompletionLength.medium.wordLimit : CompletionLength.short.wordLimit
         }
+        return limit
     }
 
     // MARK: Advanced
@@ -118,7 +148,7 @@ final class AppSettings: ObservableObject {
     @Published var showMenuBarIcon: Bool { didSet { defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon) } }
     @Published var showAccessoryButton: Bool { didSet { defaults.set(showAccessoryButton, forKey: Keys.showAccessoryButton) } }
     @Published var disableMacOSPredictiveText: Bool { didSet { defaults.set(disableMacOSPredictiveText, forKey: Keys.disableMacOSPredictiveText) } }
-    /// "short" | "medium" | "long" → maps to maxWords.
+    /// Stored as a string for compatibility with the existing sync format.
     @Published var completionLength: String {
         didSet {
             defaults.set(completionLength, forKey: Keys.completionLength)
@@ -126,13 +156,7 @@ final class AppSettings: ObservableObject {
         }
     }
     static func words(for length: String) -> Int {
-        // Cotypist's steps; medium is the recommended default.
-        switch length {
-        case "short": return 2
-        case "long": return 7
-        case "verylong": return 10
-        default: return 4
-        }
+        (CompletionLength(rawValue: length) ?? .medium).wordLimit
     }
 
     // MARK: Personalization

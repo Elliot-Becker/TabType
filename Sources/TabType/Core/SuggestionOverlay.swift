@@ -2,7 +2,8 @@ import AppKit
 
 /// Draws the ghost run with its own text system: no cell insets, no line-fragment
 /// padding, so x and baseline land exactly where they're computed. Line 1 starts at
-/// `firstLineIndent`; wrapped lines at 0; the last visible line truncates.
+/// `firstLineIndent`; wrapped lines at 0. Use an unlimited layout (maxLines = 0)
+/// when deciding whether the entire suggestion fits in the host field.
 final class GhostTextView: NSView {
     private let storage = NSTextStorage()
     private let layout = NSLayoutManager()
@@ -29,7 +30,7 @@ final class GhostTextView: NSView {
     /// (from the top).
     func configure(text: String, font: NSFont, color: NSColor?, background: NSColor? = nil,
                    opacity: Double = 1, width: CGFloat,
-                   firstLineIndent: CGFloat, maxLines: Int) -> (height: CGFloat, firstBaseline: CGFloat) {
+                   firstLineIndent: CGFloat, maxLines: Int) -> (height: CGFloat, firstBaseline: CGFloat, singleLine: Bool) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byWordWrapping
         paragraph.firstLineHeadIndent = firstLineIndent
@@ -41,16 +42,24 @@ final class GhostTextView: NSView {
         updateColors(color: color, background: background)
         container.size = NSSize(width: width, height: .greatestFiniteMagnitude)
         container.maximumNumberOfLines = maxLines
-        container.lineBreakMode = .byTruncatingTail
+        container.lineBreakMode = maxLines == 0 ? .byWordWrapping : .byTruncatingTail
         let glyphs = layout.glyphRange(for: container)
         let used = layout.usedRect(for: container)
         var baseline = font.ascender
+        var firstLine = NSRange()
         if glyphs.length > 0 {
-            let fragment = layout.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
+            let fragment = layout.lineFragmentRect(forGlyphAt: 0, effectiveRange: &firstLine)
             baseline = fragment.minY + layout.location(forGlyphAt: 0).y
         }
         needsDisplay = true
-        return (ceil(used.maxY), baseline)
+        return (ceil(used.maxY), baseline, firstLine == glyphs)
+    }
+
+    func clear() {
+        guard storage.length > 0 else { return }
+        storage.setAttributedString(NSAttributedString(string: ""))
+        fieldColor = nil
+        fieldBackground = nil
     }
 
     func updateColors(color: NSColor?, background: NSColor?) {
@@ -155,17 +164,29 @@ final class SuggestionOverlay {
     }
 
     private var panel: NSPanel?
-    private let label = NSTextField(labelWithString: "")
+    private let label = NSTextField(wrappingLabelWithString: "")
     /// The inline ghost (the HUD and bubble use `label`).
     private let ghost = GhostTextView(frame: .zero)
     private let background = TypingSurface.background(radius: 14)
     private var shortcutLabel: NSTextField?
+    private let noticeIcon = NSImageView()
     /// Text mirror: a blinking caret between the typed tail and the suggestion.
+    private let mirrorTail = NSTextField(labelWithString: "")
     private let mirrorCaret = NSView()
     private var caretBlink: Timer?
 
     var appearanceRevision: UInt64 { ghost.appearanceRevision }
     var onAppearanceChange: (() -> Void)?
+    var onSuggestionVisibilityChange: (() -> Void)?
+    private var displayedSuggestion: String?
+
+    /// A pending result, an informational notice and a panel hidden during
+    /// scrolling must never cause Tab to insert text the user cannot see.
+    var isShowingSuggestion: Bool { isVisible && displayedSuggestion != nil }
+
+    func isShowing(_ suggestion: String) -> Bool {
+        isShowingSuggestion && displayedSuggestion == suggestion
+    }
 
     init(panel providedPanel: NSPanel? = nil) {
         let panel = providedPanel ?? NSPanel(
@@ -189,12 +210,20 @@ final class SuggestionOverlay {
         label.isBezeled = false
         label.isEditable = false
         label.drawsBackground = false
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 0
+        mirrorTail.lineBreakMode = .byTruncatingHead
+        mirrorTail.maximumNumberOfLines = 1
+        mirrorTail.isHidden = true
+        noticeIcon.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        noticeIcon.contentTintColor = .secondaryLabelColor
+        noticeIcon.isHidden = true
 
         let container = NSView()
         container.addSubview(background)
         container.addSubview(label)
+        container.addSubview(noticeIcon)
+        container.addSubview(mirrorTail)
         container.addSubview(ghost)
         ghost.isHidden = true
         mirrorCaret.wantsLayer = true
@@ -226,81 +255,77 @@ final class SuggestionOverlay {
     /// `background` is the field background when sampled. Contrast takes
     /// precedence over dimming when the requested opacity would hide the text.
     ///
-    /// With a sane `fieldRect` the ghost WRAPS like real text: line 1 from the
-    /// caret, wrapped lines from `leftX` (the paragraph's left edge), never below
-    /// the field. Returns false when there's no room for a couple of characters —
-    /// the caller falls back to the HUD pill.
+    /// A completion must fit in its entirety. The caller uses a separate
+    /// preview when wrapping would paint outside the input or hide words
+    /// that an Accept All shortcut would still insert.
     @discardableResult
     func showInline(text: String, at caretRect: CGRect, font: NSFont, opacity: Double,
                     color: NSColor? = nil, background fieldBackground: NSColor? = nil,
                     maxRightX: CGFloat? = nil,
                     fieldRect: CGRect? = nil, leftX: CGFloat? = nil,
-                    baseline: CGFloat? = nil) -> Bool {
-        guard let panel, !text.isEmpty else { hide(); return true }
-        lastInline = InlinePlacement(caretRect: caretRect, font: font, opacity: opacity, color: color,
-                                     background: fieldBackground,
-                                     maxRightX: maxRightX, fieldRect: fieldRect, leftX: leftX,
-                                     baseline: baseline)
-        shortcutLabel?.removeFromSuperview()
-        shortcutLabel = nil
-        background.isHidden = true
-        label.isHidden = true
-        caretBlink?.invalidate()
-        mirrorCaret.isHidden = true
-
+                    baseline: CGFloat? = nil, shortcut: String? = nil) -> Bool {
+        guard let panel, text.contains(where: { !$0.isWhitespace }),
+              !text.contains(where: \.isNewline), caretRect.height > 0 else { hide(); return false }
+        let (_, visible) = NSScreen.typingArea(for: caretRect)
+        let primaryHeight = NSScreen.primaryHeight
+        let caretX = caretRect.maxX + 1
         let baselineY = baseline ?? Self.defaultBaseline(caret: caretRect, font: font)
-        let caretX = caretRect.maxX + 1   // tight against the typed word, like real text
+        guard caretX.isFinite, baselineY.isFinite, caretX >= visible.minX, caretX < visible.maxX
+        else { hide(); return false }
 
-        var text = text
-        let originX: CGFloat
-        let width: CGFloat
-        var indent: CGFloat
-        let maxLines: Int
+        let field = fieldRect.flatMap { Self.isSaneFieldRect($0, caretRect: caretRect) ? $0 : nil }
+        var right = min(maxRightX ?? visible.maxX, visible.maxX)
+        if let field { right = min(right, field.maxX - 4) }
+        let natural = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 2
+        var originX = caretX
+        var width = natural
+        var indent: CGFloat = 0
         var lineOffset: CGFloat = 0
-        if let field = fieldRect, Self.isSaneFieldRect(field, caretRect: caretRect) {
-            // Wrap like the field's own text (Cotypist's layout): line 1 continues
-            // from the caret, later lines start at the paragraph's left edge, across
-            // the field's full width, down to ~100pt below the caret line.
-            let left = min(leftX ?? field.minX + 4, caretX)
-            let rightInset = max(4, left - field.minX)
-            var right = field.maxX - rightInset
-            if let maxRightX { right = min(right, maxRightX) }
+        var run = text
+        if caretX + natural > right {
+            // Engine only supplies a field for wrapping at a confirmed end.
+            guard let field else { hide(); return false }
+            let left = min(max(leftX ?? field.minX + 4, field.minX), caretX)
+            right = min(right, field.maxX - max(4, left - field.minX))
+            guard left >= visible.minX, right - left >= 30 else { hide(); return false }
+            originX = left
             width = right - left
-            guard width >= 30 else { hide(); return false }
             indent = caretX - left
-            let lineHeight = NSLayoutManager().defaultLineHeight(for: font)
-            maxLines = max(1, Int((caretRect.height + 100) / lineHeight))
-            // The first word doesn't fit after the caret: real text would break
-            // there, so the ghost starts on the next line.
-            let firstWord = text.drop(while: { $0 == " " }).prefix(while: { $0 != " " })
-            let firstWidth = (String(text.prefix(while: { $0 == " " }) + firstWord) as NSString)
+            let word = text.drop(while: { $0 == " " }).prefix(while: { $0 != " " })
+            let firstWidth = (String(text.prefix(while: { $0 == " " }) + word) as NSString)
                 .size(withAttributes: [.font: font]).width
             if indent + firstWidth > width {
+                // A suffix detached from the partial word would be misleading.
+                guard text.first == " " else { hide(); return false }
+                lineOffset = NSLayoutManager().defaultLineHeight(for: font)
                 indent = 0
-                lineOffset = lineHeight
-                text = String(text.drop(while: { $0 == " " }))
+                run = String(text.drop(while: { $0 == " " }))
             }
-            originX = left
-        } else {
-            let natural = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 2
-            let available = (maxRightX ?? .greatestFiniteMagnitude) - caretX
-            guard available >= 30 else { hide(); return false }
-            width = min(natural, available)
-            indent = 0
-            maxLines = 1
-            originX = caretX
         }
 
-        let laid = ghost.configure(text: text, font: font, color: color, background: fieldBackground,
-                                   opacity: opacity, width: width,
-                                   firstLineIndent: indent, maxLines: maxLines)
-        ghost.frame = CGRect(x: 0, y: 0, width: width, height: laid.height)
-        ghost.isHidden = false
+        let laid = ghost.configure(text: run, font: font, color: color, background: fieldBackground,
+                                   opacity: opacity, width: width, firstLineIndent: indent, maxLines: 0)
         let top = baselineY + lineOffset - laid.firstBaseline
-        let flippedY = NSScreen.primaryHeight - (top + laid.height)
-        panel.setFrame(CGRect(x: originX, y: flippedY, width: width, height: laid.height),
-                       display: true)
+        let frame = CGRect(x: originX, y: primaryHeight - (top + laid.height), width: width, height: laid.height)
+        guard laid.height > 0, visible.contains(frame),
+              field != nil || laid.singleLine,
+              top >= (field?.minY ?? top) - 1,
+              top + laid.height <= min(field?.maxY ?? .greatestFiniteMagnitude, caretRect.maxY + 100) + 1
+        else { hide(); return false }
+
+        lastInline = InlinePlacement(caretRect: caretRect, font: font, opacity: opacity, color: color,
+                                     background: fieldBackground, maxRightX: maxRightX, fieldRect: field,
+                                     leftX: leftX, baseline: baseline, shortcut: shortcut)
+        resetPreview()
+        background.isHidden = true
+        label.isHidden = true
+        ghost.frame = CGRect(origin: .zero, size: frame.size)
+        ghost.isHidden = false
+        panel.hasShadow = false
+        panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
+        displayedSuggestion = text
+        onSuggestionVisibilityChange?()
         return true
     }
 
@@ -315,6 +340,7 @@ final class SuggestionOverlay {
         var fieldRect: CGRect?
         var leftX: CGFloat?
         var baseline: CGFloat?
+        var shortcut: String?
     }
     private var lastInline: InlinePlacement?
 
@@ -325,23 +351,31 @@ final class SuggestionOverlay {
         ghost.updateColors(color: color, background: background)
     }
 
-    /// The user typed (or we inserted) `typed`, the head of the ghost: show
-    /// `remainder` where real text now ends — the caret moved by `typed`'s width in
-    /// the ghost's own font, which is the field's. Instant; no AX round trip.
-    /// False when there's no inline ghost to move or it would leave its line.
+    /// Show the exact remainder immediately. A floating preview keeps its
+    /// anchor until AX catches up, so accepting words in sequence doesn't
+    /// blank the preview between keystrokes.
     @discardableResult
     func advance(typed: String, remainder: String) -> Bool {
-        guard isVisible, ghost.isHidden == false, var placed = lastInline, !remainder.isEmpty,
-              !typed.contains("\n") else { return false }
+        guard isShowingSuggestion, remainder.contains(where: { !$0.isWhitespace }),
+              !typed.contains(where: \.isNewline) else { return false }
+        if let preview = lastPreview {
+            showPreview(text: remainder, at: preview, shortcut: shortcutLabel?.stringValue,
+                        typedTail: mirrorTail.stringValue + typed)
+            return isShowing(remainder)
+        }
+        guard var placed = lastInline else { return false }
         let width = (typed as NSString).size(withAttributes: [.font: placed.font]).width
         placed.caretRect = placed.caretRect.offsetBy(dx: width, dy: 0)
-        if let right = placed.maxRightX ?? placed.fieldRect?.maxX, placed.caretRect.maxX + 30 > right {
+        if let right = placed.maxRightX ?? placed.fieldRect?.maxX, placed.caretRect.maxX > right {
             return false   // the typed text wrapped — let the settled caret decide
         }
-        return showInline(text: remainder, at: placed.caretRect, font: placed.font, opacity: placed.opacity,
-                          color: placed.color, background: placed.background,
-                          maxRightX: placed.maxRightX, fieldRect: placed.fieldRect,
-                          leftX: placed.leftX, baseline: placed.baseline)
+        if !showInline(text: remainder, at: placed.caretRect, font: placed.font, opacity: placed.opacity,
+                       color: placed.color, background: placed.background,
+                       maxRightX: placed.maxRightX, fieldRect: placed.fieldRect,
+                       leftX: placed.leftX, baseline: placed.baseline, shortcut: placed.shortcut) {
+            showBubble(text: remainder, above: placed.caretRect, shortcut: placed.shortcut)
+        }
+        return isShowing(remainder)
     }
 
     /// A field rect is usable for wrapping only when it plausibly IS the input box
@@ -356,125 +390,163 @@ final class SuggestionOverlay {
 
     // MARK: Floating suggestions and notices
 
-    /// Only offer a key for actionable suggestions. Shortcut conflicts and
-    /// Google Docs setup hints also use this panel.
+    private enum Preview {
+        case caret(CGRect)
+        case mirror(CGRect, opacity: Double)
+        case window(CGRect?)
+        case notice(CGRect?)
+    }
+    private var lastPreview: Preview?
+
+    func showNotice(text: String, windowRect: CGRect?) {
+        showPreview(text: text, at: .notice(windowRect), shortcut: nil)
+    }
+
     func showHUD(text: String, windowRect: CGRect?, shortcut: String? = nil) {
-        guard let panel, !text.isEmpty else { hide(); return }
-        prepareFloatingText(text)
-        let (anchor, visible) = NSScreen.typingArea(for: windowRect)
+        showPreview(text: text, at: .window(windowRect), shortcut: shortcut)
+    }
+
+    func showBubble(text: String, above caretRect: CGRect, shortcut: String? = nil) {
+        showPreview(text: text, at: .caret(caretRect), shortcut: shortcut)
+    }
+
+    func showMirror(typedTail: String, suggestion: String, fieldRect: CGRect, opacity: Double,
+                    shortcut: String? = nil) {
+        showPreview(text: suggestion, at: .mirror(fieldRect, opacity: opacity),
+                    shortcut: shortcut, typedTail: typedTail)
+    }
+
+    /// Only the user's already-typed mirror context may be shortened. Always
+    /// reserve room for the effective shortcut and wrap the *entire* insertion.
+    private func showPreview(text: String, at preview: Preview, shortcut: String?, typedTail: String = "") {
+        guard let panel, text.contains(where: { !$0.isWhitespace }) else { hide(); return }
+        resetPreview()
+        let rect: CGRect?
+        var maxWidth: CGFloat = 680
+        var opacity: CGFloat = 1
+        var font = InterfaceFont.menu
+        switch preview {
+        case .caret(let caret):
+            rect = caret
+            maxWidth = 480
+        case .window(let window):
+            rect = window
+        case .notice(let window):
+            rect = window
+            noticeIcon.isHidden = false
+        case .mirror(let field, let dimming):
+            rect = field
+            maxWidth = min(max(field.width, 320), 640)
+            font = NSFont.menuFont(ofSize: font.pointSize + 1)
+            if !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                opacity = min(max(dimming, 0.65), 1)
+            }
+            mirrorTail.font = font
+            mirrorTail.stringValue = String(typedTail.suffix(48))
+            mirrorTail.isHidden = false
+        }
+        let (anchor, visible) = NSScreen.typingArea(for: rect)
         let key = shortcut.map { TypingSurface.keycap($0) }
-        let extra: CGFloat = key.map { $0.frame.width + 12 } ?? 0
-        let pad: CGFloat = 14
-        let maxWidth = min(680, visible.width) - 2 * pad - extra
-        let textWidth = min(ceil(label.intrinsicContentSize.width), maxWidth)
-        let width = textWidth + extra + 2 * pad
-        let height = max(36, ceil(label.intrinsicContentSize.height) + 16)
-        label.frame = CGRect(x: pad, y: (height - label.intrinsicContentSize.height) / 2,
-                             width: textWidth, height: label.intrinsicContentSize.height)
+        let padding: CGFloat = 12
+        let keySpace = key.map { $0.frame.width + 10 } ?? 0
+        let iconSpace: CGFloat = noticeIcon.isHidden ? 0 : 24
+        let available = min(visible.width, maxWidth) - 2 * padding - keySpace - iconSpace
+        guard available >= 40 else { hide(); return }
+
+        label.font = font
+        label.textColor = opacity == 1 ? .labelColor : .labelColor.withAlphaComponent(opacity)
+        label.stringValue = text
+        let natural = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 5
+        let isMirror = !mirrorTail.isHidden
+        let tailWidth = isMirror ? min(ceil(mirrorTail.intrinsicContentSize.width), floor(available * 0.4)) : 0
+        let tailSpace = isMirror ? tailWidth + 4 : 0
+        let textWidth = isMirror ? available - tailSpace : min(natural, available)
+        label.preferredMaxLayoutWidth = textWidth
+        let textHeight = ceil(label.sizeThatFits(NSSize(width: textWidth, height: .greatestFiniteMagnitude)).height)
+        let width = 2 * padding + iconSpace + tailSpace + textWidth + keySpace
+        let height = max(34, max(textHeight, key?.frame.height ?? 0) + 14)
+        guard textHeight > 0, height <= visible.height else { hide(); return }
+        let size = CGSize(width: width, height: height)
+        let frame: CGRect
+        switch preview {
+        case .caret:
+            guard let anchor, let result = FloatingPlacement.caretFrame(size: size, near: anchor, in: visible)
+            else { hide(); return }
+            frame = result
+        case .mirror:
+            guard let anchor, anchor.intersects(visible) else { hide(); return }
+            frame = FloatingPlacement.frame(size: size, near: anchor, in: visible)
+        case .window, .notice:
+            if let anchor, !anchor.intersects(visible) { hide(); return }
+            let proposed = CGRect(x: (anchor?.midX ?? visible.midX) - width / 2,
+                                  y: anchor.map { $0.minY + 12 } ?? (visible.minY + 120),
+                                  width: width, height: height)
+            frame = FloatingPlacement.clamped(proposed, in: visible)
+        }
+
+        label.frame = CGRect(x: padding + iconSpace + tailSpace, y: (height - textHeight) / 2,
+                             width: textWidth, height: textHeight)
         if let key {
-            key.frame.origin = CGPoint(x: pad + textWidth + 12, y: (height - key.frame.height) / 2)
+            key.frame.origin = CGPoint(x: width - padding - key.frame.width, y: (height - key.frame.height) / 2)
             panel.contentView?.addSubview(key)
             shortcutLabel = key
         }
-
-        let proposed = CGRect(x: (anchor?.midX ?? visible.midX) - width / 2,
-                              y: anchor.map { $0.minY + 12 } ?? (visible.minY + 120),
-                              width: width, height: height)
-        showFloating(in: FloatingPlacement.clamped(proposed, in: visible))
-    }
-
-    /// Keep mid-line suggestions clear of the text after the caret.
-    func showBubble(text: String, above caretRect: CGRect) {
-        guard !text.isEmpty else { hide(); return }
-        prepareFloatingText(text)
-        let (anchor, visible) = NSScreen.typingArea(for: caretRect)
-        guard let anchor else { hide(); return }
-        let width = min(420, ceil(label.intrinsicContentSize.width), visible.width - 24)
-        let height = ceil(label.intrinsicContentSize.height)
-        label.frame = CGRect(x: 12, y: 7, width: width, height: height)
-        let size = CGSize(width: width + 24, height: height + 14)
-        showFloating(in: FloatingPlacement.frame(size: size, near: anchor, in: visible, preferAbove: true))
-    }
-
-    private func prepareFloatingText(_ text: String) {
-        lastInline = nil
-        background.isHidden = false
-        label.isHidden = false
-        ghost.isHidden = true
-        caretBlink?.invalidate()
-        mirrorCaret.isHidden = true
-        shortcutLabel?.removeFromSuperview()
-        shortcutLabel = nil
-        label.preferredMaxLayoutWidth = 0
-        label.maximumNumberOfLines = 1
-        label.attributedStringValue = NSAttributedString(string: text, attributes: [
-            .font: InterfaceFont.menu, .foregroundColor: NSColor.labelColor,
-        ])
-    }
-
-    private func showFloating(in frame: CGRect) {
-        background.frame = CGRect(origin: .zero, size: frame.size)
-        panel?.setFrame(frame, display: true)
-        panel?.orderFrontRegardless()
-    }
-
-    // MARK: Text mirror (per-app opt-in)
-
-    /// Cotypist's text mirror, for apps where inline ghost text can't be placed:
-    /// a floating copy of the end of the line being typed, a blinking caret, then
-    /// the suggestion — just below the input field (above it near the screen's
-    /// bottom). `fieldRect` is AX top-left global.
-    func showMirror(typedTail: String, suggestion: String, fieldRect: CGRect, opacity: Double) {
-        guard !suggestion.isEmpty else { hide(); return }
-        let (anchor, visible) = NSScreen.typingArea(for: fieldRect)
-        guard let anchor else { hide(); return }
-        prepareFloatingText("")
-
-        let font = NSFont.menuFont(ofSize: InterfaceFont.menu.pointSize + 1)
-        let tail = String(typedTail.suffix(48))
-        let attributed = NSMutableAttributedString(string: tail, attributes: [
-            .font: font, .foregroundColor: NSColor.labelColor])
-        attributed.append(NSAttributedString(string: suggestion, attributes: [
-            .font: font, .foregroundColor: NSColor.labelColor.withAlphaComponent(max(opacity, 0.35))]))
-        label.attributedStringValue = attributed
-        label.maximumNumberOfLines = 2
-        label.lineBreakMode = .byTruncatingTail
-
-        let hPad: CGFloat = 12, vPad: CGFloat = 8
-        let width = min(max(fieldRect.width, 240), 640, visible.width)
-        label.preferredMaxLayoutWidth = width - hPad * 2
-        let textHeight = ceil(label.sizeThatFits(NSSize(width: width - hPad * 2, height: 200)).height)
-        let height = textHeight + vPad * 2
-        label.frame = CGRect(x: hPad, y: vPad, width: width - hPad * 2, height: textHeight)
-
-        // Caret right after the typed tail (single-line case; on wrap, at the end
-        // of the tail's own width modulo the line).
-        let tailWidth = ceil((tail as NSString).size(withAttributes: [.font: font]).width)
-        let lineWidth = width - hPad * 2
-        let caretX = hPad + tailWidth.truncatingRemainder(dividingBy: max(lineWidth, 1))
-        let line = font.ascender + abs(font.descender) + font.leading
-        let caretLine = floor(tailWidth / max(lineWidth, 1))
-        mirrorCaret.frame = CGRect(x: caretX, y: height - vPad - line * (caretLine + 1) + 1, width: 1.5, height: line - 2)
-        mirrorCaret.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-        mirrorCaret.isHidden = false
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            caretBlink = Timer.scheduledTimer(withTimeInterval: 0.53, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.mirrorCaret.isHidden.toggle() }
+        if !noticeIcon.isHidden {
+            noticeIcon.frame = CGRect(x: padding, y: (height - 16) / 2, width: 16, height: 16)
+        }
+        if isMirror {
+            // Keep the caret on the first line even with a wide emoji tail.
+            // Width modulo a line is not a valid UTF-16 insertion position.
+            let line = ceil(mirrorTail.intrinsicContentSize.height)
+            let y = label.frame.maxY - line
+            mirrorTail.frame = CGRect(x: padding, y: y, width: tailWidth, height: line)
+            mirrorCaret.frame = CGRect(x: padding + tailWidth + 1, y: y + 1, width: 1.5, height: line - 2)
+            mirrorCaret.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            mirrorCaret.isHidden = false
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                caretBlink = Timer.scheduledTimer(withTimeInterval: 0.53, repeats: true) { [weak self] timer in
+                    guard let self else { timer.invalidate(); return }
+                    MainActor.assumeIsolated { self.mirrorCaret.isHidden.toggle() }
+                }
             }
         }
-        showFloating(in: FloatingPlacement.frame(size: CGSize(width: width, height: height),
-                                                 near: anchor, in: visible))
+
+        lastInline = nil
+        ghost.isHidden = true
+        ghost.clear()
+        background.isHidden = false
+        background.frame = CGRect(origin: .zero, size: frame.size)
+        label.isHidden = false
+        panel.hasShadow = true
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
+        lastPreview = preview
+        displayedSuggestion = noticeIcon.isHidden ? text : nil
+        onSuggestionVisibilityChange?()
     }
 
-    func hide() {
+    private func resetPreview() {
+        lastPreview = nil
         caretBlink?.invalidate()
         caretBlink = nil
         mirrorCaret.isHidden = true
-        lastInline = nil
-        panel?.orderOut(nil)
+        mirrorTail.isHidden = true
+        mirrorTail.stringValue = ""
+        noticeIcon.isHidden = true
         shortcutLabel?.removeFromSuperview()
         shortcutLabel = nil
         label.stringValue = ""
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+        resetPreview()
+        lastInline = nil
+        ghost.clear()
+        if displayedSuggestion != nil {
+            displayedSuggestion = nil
+            onSuggestionVisibilityChange?()
+        }
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }

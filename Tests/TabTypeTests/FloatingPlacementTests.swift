@@ -30,4 +30,24 @@ final class FloatingPlacementTests: XCTestCase {
         let result = CGRect(x: 500, y: -300, width: 2000, height: 40)
         XCTAssertTrue(screen.contains(FloatingPlacement.clamped(result, in: screen)))
     }
+
+    func testCaretPreviewRejectsInvisibleAnchorsClippingAndOverlap() throws {
+        let caret = CGRect(x: -800, y: 410, width: 0, height: 18)
+        let preview = try XCTUnwrap(FloatingPlacement.caretFrame(size: size, near: caret, in: screen))
+        XCTAssertEqual(preview.minY, caret.maxY + 6)
+        for bad in [caret.offsetBy(dx: 1000, dy: 0), caret.offsetBy(dx: 0, dy: -500), .null, .infinite] {
+            XCTAssertNil(FloatingPlacement.caretFrame(size: size, near: bad, in: screen))
+        }
+        XCTAssertNil(FloatingPlacement.caretFrame(size: CGSize(width: 1800, height: 40), near: caret, in: screen))
+        XCTAssertNil(FloatingPlacement.caretFrame(size: CGSize(width: 420, height: 550), near: caret, in: screen))
+    }
+
+    func testLargeMirrorChoosesTheLargerGap() {
+        let field = screen.insetBy(dx: 100, dy: 20)
+        for dy: CGFloat in [-10, 10] {
+            let anchor = field.offsetBy(dx: 0, dy: dy)
+            let result = FloatingPlacement.frame(size: size, near: anchor, in: screen, preferAbove: dy > 0)
+            XCTAssertEqual(result.intersection(anchor).height, 8)
+        }
+    }
 }

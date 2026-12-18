@@ -101,6 +101,116 @@ final class GhostAppearanceTests: XCTestCase {
         try assertContrast(label, over: 1, named: "visible separate preview after dark to light")
     }
 
+    func testOnlyCompleteSuggestionsFitInline() {
+        let (overlay, panel) = overlayFixture()
+        defer { overlay.hide() }
+        let caret = CGRect(x: 285, y: 142, width: 1, height: 20)
+        let field = CGRect(x: 100, y: 140, width: 200, height: 24)
+        let tall = CGRect(x: 100, y: 140, width: 200, height: 130)
+        let font = NSFont.systemFont(ofSize: 14)
+        let phrase = " tomorrow afternoon"
+        XCTAssertFalse(overlay.showInline(text: phrase, at: caret, font: font, opacity: 0.5, fieldRect: field))
+        XCTAssertFalse(overlay.showInline(text: phrase, at: caret, font: font, opacity: 0.5, maxRightX: 340))
+        XCTAssertFalse(overlay.showInline(text: "orrow", at: caret, font: font, opacity: 0.5, fieldRect: tall))
+        XCTAssertFalse(overlay.isShowingSuggestion)
+        XCTAssertTrue(overlay.showInline(text: phrase, at: caret, font: font, opacity: 0.5, fieldRect: tall))
+        XCTAssertTrue(overlay.isShowing(phrase))
+        XCTAssertLessThanOrEqual(NSScreen.primaryHeight - panel.frame.minY, tall.maxY)
+        XCTAssertFalse(overlay.showInline(text: String(repeating: phrase, count: 14), at: caret,
+                                          font: font, opacity: 0.5, fieldRect: tall))
+        XCTAssertFalse(overlay.isShowingSuggestion)
+    }
+
+    func testLookaheadThatOutgrowsItsLineSwitchesToACompletePreview() throws {
+        let (overlay, panel) = overlayFixture()
+        defer { overlay.hide() }
+        let caret = CGRect(x: 120, y: 120, width: 1, height: 20)
+        let key = KeyBinding.controlOptionSpace.hint
+        XCTAssertTrue(overlay.showInline(text: " plan", at: caret, font: .systemFont(ofSize: 14),
+                                         opacity: 0.5, maxRightX: 200, shortcut: key))
+        let next = " the rest of the fictional exhibition together"
+        XCTAssertTrue(overlay.advance(typed: " plan", remainder: next))
+        XCTAssertFalse(overlay.isShowing(" plan"))
+        XCTAssertTrue(overlay.isShowing(next))
+        let root = try XCTUnwrap(panel.contentView)
+        XCTAssertEqual(visibleLabels(in: root).map(\.stringValue), [next, key])
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
+    func testVisibleSuggestionMatchesThePreviewThroughEachTransition() throws {
+        let (overlay, panel) = overlayFixture()
+        defer { overlay.hide() }
+        let root = try XCTUnwrap(panel.contentView)
+        let field = CGRect(x: 100, y: 180, width: 280, height: 24)
+        let caret = CGRect(x: 180, y: 182, width: 0, height: 18)
+        let key = KeyBinding.controlOptionSpace.hint
+        let phrase = " review the international conference arrangements together before tomorrow’s transportation planning meeting"
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            panel.appearance = NSAppearance(named: appearance)
+            var changes: [Bool] = []
+            overlay.onSuggestionVisibilityChange = { [weak overlay] in
+                changes.append(overlay?.isShowingSuggestion == true)
+            }
+            overlay.showBubble(text: phrase, above: caret, shortcut: key)
+            let labels = visibleLabels(in: root)
+            XCTAssertEqual(labels.map(\.stringValue), [phrase, key])
+            let body = try XCTUnwrap(labels.first)
+            XCTAssertGreaterThan(body.frame.height, InterfaceFont.menu.pointSize * 2)
+            XCTAssertEqual(body.lineBreakMode, .byWordWrapping)
+            XCTAssertTrue(overlay.isShowing(phrase))
+            try capturePreview(root, appearance: appearance, name: "preview")
+            XCTAssertTrue(overlay.advance(typed: " review", remainder: " tomorrow"))
+            XCTAssertEqual(visibleLabels(in: root).map(\.stringValue), [" tomorrow", key])
+            overlay.showHUD(text: " outline", windowRect: nil)
+            XCTAssertEqual(visibleLabels(in: root).map(\.stringValue), [" outline"])
+            XCTAssertTrue(overlay.isShowing(" outline"))
+            let tail = String(repeating: "📌", count: 60)
+            overlay.showMirror(typedTail: tail, suggestion: " review the draft", fieldRect: field,
+                               opacity: 0.45, shortcut: key)
+            let mirror = visibleLabels(in: root)
+            XCTAssertEqual(mirror.map(\.stringValue), [" review the draft", String(tail.suffix(48)), key])
+            for label in mirror { XCTAssertTrue(root.bounds.contains(label.frame)) }
+            XCTAssertTrue(overlay.advance(typed: " review", remainder: " the draft"))
+            XCTAssertTrue(overlay.isShowing(" the draft"))
+            overlay.showNotice(text: "Choose another shortcut in Settings.", windowRect: nil)
+            XCTAssertTrue(overlay.isVisible)
+            XCTAssertFalse(overlay.isShowingSuggestion)
+            XCTAssertTrue(root.subviews.contains { $0 is NSImageView && !$0.isHidden })
+            XCTAssertFalse(overlay.advance(typed: " a", remainder: " draft"))
+            XCTAssertEqual(changes, [true, true, true, true, true, false])
+            overlay.showBubble(text: " one more", above: caret)
+            overlay.hide()
+            XCTAssertFalse(overlay.isShowingSuggestion)
+            XCTAssertEqual(changes.suffix(2), [true, false])
+            XCTAssertTrue(root.subviews.compactMap { $0 as? NSTextField }.allSatisfy { $0.stringValue.isEmpty })
+        }
+    }
+
+    private func overlayFixture() -> (SuggestionOverlay, NSPanel) {
+        _ = NSApplication.shared
+        let panel = OffscreenPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: true)
+        return (SuggestionOverlay(panel: panel), panel)
+    }
+
+    private func visibleLabels(in view: NSView) -> [NSTextField] {
+        view.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+    }
+
+    /// Render the panel alone with the fictional text above, never a desktop.
+    private func capturePreview(_ root: NSView, appearance: NSAppearance.Name, name: String) throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["GITHUB_ACTIONS"] == "true", let directory = env["TABTYPE_LAYOUT_ARTIFACTS"] else { return }
+        let folder = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let theme = appearance == .aqua ? "light" : "dark"
+        root.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+        root.cacheDisplay(in: root.bounds, to: rep)
+        try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            .write(to: folder.appendingPathComponent("\(name)-\(theme).png"))
+    }
+
     func testInvalidatingAppearanceWhileAwaitingCaptureDiscardsTheResult() async throws {
         let interruption = CaptureInterruption()
         let old = try sampledAppearance(background: 255, foreground: 0)

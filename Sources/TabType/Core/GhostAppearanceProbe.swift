@@ -96,7 +96,7 @@ final class GhostAppearanceProbe: ObservableObject {
     /// (sometimes lying) AX caret geometry claims. nil = couldn't sample
     /// (no permission / capture failure) — caller decides the default.
     ///
-    nonisolated static func hasTextPixels(in rect: CGRect) async -> Bool? {
+    nonisolated static func hasTextPixels(in rect: CGRect, origin: ContentAccessPolicy.Snapshot) async -> Bool? {
         guard rect.width >= 8, rect.height >= 6 else {
             Log.shared.debug("ghostappearanceprobe.occupancy_strip")
             return nil
@@ -105,7 +105,7 @@ final class GhostAppearanceProbe: ObservableObject {
             Log.shared.debug("ghostappearanceprobe.occupancy_no_screen_capture_permission_nil")
             return nil
         }
-        guard let image = await capture(rect: rect) else {
+        guard let image = await captureScaled(rect: rect, origin: origin)?.image else {
             Log.shared.debug("ghostappearanceprobe.occupancy_capture_failed_for")
             return nil
         }
@@ -126,15 +126,23 @@ final class GhostAppearanceProbe: ObservableObject {
         var baseline: CGFloat
     }
 
+    /// Window coordinates can be negative on a display left of the main one.
+    nonisolated static func inkStrip(caret: CGRect, window: CGRect?) -> CGRect? {
+        guard let window else { return nil }
+        let strip = CGRect(x: caret.minX - 180, y: caret.minY - 3, width: 170, height: caret.height + 6)
+            .intersection(window)
+        return !strip.isNull && strip.width >= 20 && strip.height >= 8 ? strip : nil
+    }
+
     /// The vertical band of screen rows (in global top-left points) that contain
     /// glyph ink within `rect` — sampled from the REAL text left of the caret so
     /// the ghost can align to where the text actually renders, instead of trusting
     /// the (padded, app-dependent) AX line box. nil when the strip is empty or
     /// capture fails.
-    nonisolated static func inkBand(in rect: CGRect) async -> InkBand? {
+    nonisolated static func inkBand(in rect: CGRect, origin: ContentAccessPolicy.Snapshot) async -> InkBand? {
         guard rect.width >= 20, rect.height >= 8,
               CGPreflightScreenCaptureAccess(),
-              let image = await capture(rect: rect),
+              let image = await captureScaled(rect: rect, origin: origin)?.image,
               let data = image.dataProvider?.data,
               let ptr = CFDataGetBytePtr(data) else { return nil }
         let bpr = image.bytesPerRow, bpp = image.bitsPerPixel / 8
@@ -186,10 +194,6 @@ final class GhostAppearanceProbe: ObservableObject {
     }
 
     // MARK: - Sampling
-
-    nonisolated private static func capture(rect: CGRect) async -> CGImage? {
-        await captureScaled(rect: rect)?.image
-    }
 
     /// Screenshot of `rect` (top-left global points) at the display's real pixel
     /// scale, with TabType's own windows excluded so the ghost never sees itself.
