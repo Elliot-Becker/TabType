@@ -39,9 +39,7 @@ public final class EvalHistory {
             guard let app = evalCase.app else { return nil }
             return suffixes.continuation(after: evalCase.prefix, bundleId: app, scope: .currentApp)
         case .scoped(let suffixes):
-            return suffixes.continuation(after: evalCase.prefix,
-                                         in: writingScope(app: evalCase.app, category: evalCase.category,
-                                                          conversationID: evalCase.conversationID),
+            return suffixes.continuation(after: evalCase.prefix, in: writingScope(for: evalCase),
                                          maxWords: maxWords)
         }
     }
@@ -56,6 +54,10 @@ public final class EvalHistory {
             .init(text: entry.text, scope: writingScope(app: entry.app, category: entry.category,
                                                        conversationID: entry.conversationID))
         }))
+    }
+
+    public func writingScope(for evalCase: EvalCase) -> WritingScope {
+        writingScope(app: evalCase.app, category: evalCase.category, conversationID: evalCase.conversationID)
     }
 
     private func writingScope(app: String?, category: String, conversationID: String?) -> WritingScope {
