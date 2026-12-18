@@ -1,4 +1,4 @@
-name: Check macOS 15 compatibility for TabType
+name: Verify TabType with Xcode 26.3 on macOS 15
 
 on:
   push:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Test and package on macOS 15
+    name: Test and package using macOS SDK 26.2
     runs-on: macos-15
     timeout-minutes: 35
     steps:
@@ -26,7 +26,9 @@ jobs:
         run: |
           sw_vers
           test "$(uname -m)" = arm64
-          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          test "$(xcrun --sdk macosx --show-sdk-version)" = 26.2
           xcodebuild -version
           swift --version
       - name: Verify signing fixtures
