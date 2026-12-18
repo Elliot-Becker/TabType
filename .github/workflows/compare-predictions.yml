@@ -1,4 +1,4 @@
-name: Compare public TabType prediction fixtures
+name: Check the complete candidate by public writing set
 on:
   push:
     branches: ['eval/adaptive-suggestions']
@@ -7,7 +7,17 @@ permissions:
 jobs:
   compare:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: context
+            cases: context-followups-v1 context-quality-v2 focused-screen-v1
+          - label: seed
+            cases: seed-v1
+          - label: holdout
+            cases: quality-holdout-v1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -26,11 +36,14 @@ jobs:
           (cd "$RUNNER_TEMP/baseline" && swift build -c release --product tabtype-eval)
           swift build -c release --product tabtype-eval
       - name: Compare 2.3.1 and candidate
+        env:
+          CASES: ${{ matrix.cases }}
         run: |
-          python3 -I eval/tools/compare_predictions.py --before "$RUNNER_TEMP/baseline/.build/release/tabtype-eval" --model "$RUNNER_TEMP/model.gguf" --out "$RUNNER_TEMP/results"
+          python3 -I eval/tools/compare_predictions.py --before "$RUNNER_TEMP/baseline/.build/release/tabtype-eval" --model "$RUNNER_TEMP/model.gguf" --out "$RUNNER_TEMP/results" --sets $CASES
           cat "$RUNNER_TEMP/results/comparison.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
-          name: public-comparison
+          name: public-${{ matrix.label }}
           path: ${{ runner.temp }}/results/*.json
           retention-days: 5
