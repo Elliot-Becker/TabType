@@ -49,17 +49,19 @@ final class PredictionSettingsTests: XCTestCase {
             AppSettings(defaults: defaults).suggestionDisplayStyle = style
             XCTAssertEqual(AppSettings(defaults: defaults).suggestionDisplayStyle, style)
         }
+        defaults.set("inline", forKey: "suggestionDisplayStyle")
+        XCTAssertEqual(AppSettings(defaults: defaults).suggestionDisplayStyle, .automatic)
         defaults.set("future-display", forKey: "suggestionDisplayStyle")
         XCTAssertEqual(AppSettings(defaults: defaults).suggestionDisplayStyle, .automatic)
     }
 
     func testDisplaySyncRoundTripAndOlderPeerPreserveLocalChoice() throws {
         let settings = settings()
-        settings.suggestionDisplayStyle = .inlinePreferred
+        settings.suggestionDisplayStyle = .automatic
         let snapshot = try JSONEncoder().encode(settings.syncSnapshot)
         settings.suggestionDisplayStyle = .separatePreview
         settings.apply(try JSONDecoder().decode(SyncedSettings.self, from: snapshot))
-        XCTAssertEqual(settings.suggestionDisplayStyle, .inlinePreferred)
+        XCTAssertEqual(settings.suggestionDisplayStyle, .automatic)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot) as? [String: Any])
         object.removeValue(forKey: "suggestionDisplayStyle")
         settings.suggestionDisplayStyle = .separatePreview
@@ -216,7 +218,7 @@ final class PredictionSettingsTests: XCTestCase {
         XCTAssertEqual(ordinary.completionLength, .short)
         let site = AppPolicyStore.policy(forBundleId: browser, host: "chat.example.org")
         XCTAssertFalse(site.textMirror)
-        XCTAssertEqual(site.suggestionDisplayStyle, .inlinePreferred)
+        XCTAssertEqual(site.suggestionDisplayStyle, .automatic)
         XCTAssertEqual(site.completionLength, .long)
         XCTAssertEqual(site.learnFromWriting, false)
         let future = AppPolicyStore.policy(forBundleId: browser, host: "future.org")

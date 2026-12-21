@@ -148,21 +148,6 @@ final class GhostTextView: NSView {
 @MainActor
 final class SuggestionOverlay {
 
-    enum PresentationMode: Equatable { case inline, bubble, hud, hidden }
-
-    /// Shared display decision, kept separate from window drawing for regressions.
-    nonisolated static func presentationMode(hasCaret: Bool, noTextAhead: Bool,
-                                             hasSelection: Bool, laggyCaret: Bool,
-                                             style: SuggestionDisplayStyle = .automatic) -> PresentationMode {
-        if hasSelection { return .hidden }
-        guard hasCaret else { return .hud }
-        if style == .separatePreview { return .bubble }
-        // Inline preference relaxes the app-wide fallback, not the live proof
-        // that the insertion point is clear. Settling and final geometry checks
-        // in Engine still apply, including in apps with delayed AX updates.
-        return noTextAhead && (style == .inlinePreferred || !laggyCaret) ? .inline : .bubble
-    }
-
     private var panel: NSPanel?
     private let label = NSTextField(wrappingLabelWithString: "")
     /// The inline ghost (the HUD and bubble use `label`).
@@ -183,6 +168,16 @@ final class SuggestionOverlay {
     /// A pending result, an informational notice and a panel hidden during
     /// scrolling must never cause Tab to insert text the user cannot see.
     var isShowingSuggestion: Bool { isVisible && displayedSuggestion != nil }
+
+    var isShowingBubble: Bool {
+        guard isShowingSuggestion, let lastPreview else { return false }
+        switch lastPreview {
+        case .caret, .window: return true
+        case .mirror, .notice: return false
+        }
+    }
+
+    var bubbleFrame: CGRect? { isShowingBubble ? panel?.frame : nil }
 
     func isShowing(_ suggestion: String) -> Bool {
         isShowingSuggestion && displayedSuggestion == suggestion
@@ -256,15 +251,15 @@ final class SuggestionOverlay {
     /// `background` is the field background when sampled. Contrast takes
     /// precedence over dimming when the requested opacity would hide the text.
     ///
-    /// A completion must fit in its entirety. The caller uses a separate
-    /// preview when wrapping would paint outside the input or hide words
-    /// that an Accept All shortcut would still insert.
+    /// A completion must fit in its entirety. A caller may retry a shorter
+    /// prefix, provided only the visible prefix is available for acceptance.
     @discardableResult
     func showInline(text: String, at caretRect: CGRect, font: NSFont, opacity: Double,
                     color: NSColor? = nil, background fieldBackground: NSColor? = nil,
                     maxRightX: CGFloat? = nil,
                     fieldRect: CGRect? = nil, leftX: CGFloat? = nil,
-                    baseline: CGFloat? = nil, shortcut: String? = nil) -> Bool {
+                    baseline: CGFloat? = nil, shortcut: String? = nil,
+                    willShow: () -> Void = {}) -> Bool {
         guard let panel, text.contains(where: { !$0.isWhitespace }),
               !text.contains(where: \.isNewline), caretRect.height > 0 else { hide(); return false }
         let (_, visible) = NSScreen.typingArea(for: caretRect)
@@ -325,6 +320,7 @@ final class SuggestionOverlay {
         panel.hasShadow = false
         panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
+        willShow()
         displayedSuggestion = text
         onSuggestionVisibilityChange?()
         return true
@@ -370,13 +366,10 @@ final class SuggestionOverlay {
         if let right = placed.maxRightX ?? placed.fieldRect?.maxX, placed.caretRect.maxX > right {
             return false   // the typed text wrapped — let the settled caret decide
         }
-        if !showInline(text: remainder, at: placed.caretRect, font: placed.font, opacity: placed.opacity,
-                       color: placed.color, background: placed.background,
-                       maxRightX: placed.maxRightX, fieldRect: placed.fieldRect,
-                       leftX: placed.leftX, baseline: placed.baseline, shortcut: placed.shortcut) {
-            showBubble(text: remainder, above: placed.caretRect, shortcut: placed.shortcut)
-        }
-        return isShowing(remainder)
+        return showInline(text: remainder, at: placed.caretRect, font: placed.font, opacity: placed.opacity,
+                          color: placed.color, background: placed.background,
+                          maxRightX: placed.maxRightX, fieldRect: placed.fieldRect,
+                          leftX: placed.leftX, baseline: placed.baseline, shortcut: placed.shortcut)
     }
 
     /// A field rect is usable for wrapping only when it plausibly IS the input box

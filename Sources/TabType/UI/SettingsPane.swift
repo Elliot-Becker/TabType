@@ -80,7 +80,7 @@ enum SettingsPane: String, CaseIterable, Identifiable, Sendable {
         case .textTools: return "autocorrect spelling languages macros alternatives synonyms delay typos"
         case .emoji: return "skin tone gender shortcode emoticons"
         case .shortcuts: return "keyboard hotkey accept tab escape dismiss pause punctuation trailing space"
-        case .apps: return "privacy websites domains exclusion overrides saved applications conversation accessibility insertion compatibility mirror offset size per-app prediction style suggestions length display inline separate preview"
+        case .apps: return "privacy websites domains exclusion overrides saved applications conversation accessibility insertion compatibility mirror offset size per-app prediction style suggestions length display inline separate preview bubble automatic"
         case .advanced: return "privacy diagnostics logs delete verbose logging console"
         case .statistics: return "usage accepted shown words saved latency response time funnel"
         case .about: return "version updates license acknowledgments open source"

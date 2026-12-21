@@ -18,7 +18,7 @@ final class AppPolicyTests: XCTestCase {
             XCTAssertTrue(p.includesScreenContext, id)
             XCTAssertEqual(p.screenContextCap, AppPolicyStore.chatContextCap, id)
             XCTAssertTrue(p.laggyCaret, id)
-            XCTAssertFalse(p.allowsMidLine, id)
+            XCTAssertTrue(p.allowsMidLine, id)
         }
         for host in ["chatgpt.com", "www.chatgpt.com", "chat.openai.com"] {
             let p = AppPolicyStore.policy(forBundleId: "company.thebrowser.dia", host: host)
@@ -34,6 +34,12 @@ final class AppPolicyTests: XCTestCase {
             XCTAssertEqual(p.profile, .browser, host)
             XCTAssertFalse(p.transcriptViaAX, host)
         }
+    }
+
+    func testMidLineAppOptOutStillAppliesToDelayedCarets() {
+        let id = "com.openai.chat"
+        AppPolicyStore.userOverrides = [id: AppOverride(midLineEnabled: false)]
+        XCTAssertFalse(AppPolicyStore.policy(forBundleId: id).allowsMidLine)
     }
 
     func testChatOptOutKeepsConversationIsolationAndPreventsScreenshotFallback() {

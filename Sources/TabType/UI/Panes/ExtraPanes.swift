@@ -53,8 +53,8 @@ struct TextToolsPane: View {
         SettingsPage {
             SettingsSection("Alternatives and synonyms") {
                 Toggle(isOn: $settings.alternativesAfterDelay) {
-                    SettingDescription(title: "Show alternatives after a pause",
-                                       detail: "Press \(settings.wordAlternativesKey.hint) to see alternatives without waiting.")
+                    SettingDescription(title: "Show alternatives with a bubble after a pause",
+                                       detail: "Shows numbered choices when there are at least two words to choose from. Press \(settings.wordAlternativesKey.hint) to request choices anytime.")
                 }
                 Toggle("Show synonyms for selected words after a pause", isOn: $settings.synonymsAfterDelay)
                 HStack {

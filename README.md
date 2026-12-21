@@ -158,7 +158,9 @@ Enable **Settings → Personalization → Learn from what I write** to reuse you
 
 If you often use the same phrase in one app or conversation, TabType can prefer it when the model is unsure. This requires a long match and at least two saved examples that agree on the words shown. Gentle personalization keeps the model in charge of wording. For longer suggestions, Balanced and Careful stop when two additional words together have too little support. Frequent still checks each word individually.
 
-**Automatic** places suggestions inline when the cursor is reliable and the text fits. A separate preview keeps suggestions clear of existing text. While a suggestion is still being positioned, Tab remains available to the app. Closing Dashboard or Settings leaves the menu bar running. Quit TabType to stop it and close its windows.
+**Automatic** shows text inline on a clear line. If a word follows the cursor on the same line, a bubble shows the suggestion without covering the word. To see a bubble everywhere, choose **Settings → General → Suggestion display → Bubble only**. You can set a different choice for an app or website under **Apps**.
+
+If space is tight, TabType shortens the inline suggestion to complete words or waits for room. **Accept All** inserts only the text you see. While a suggestion is still being positioned, Tab remains available to the app. Closing Dashboard or Settings leaves the menu bar running. Quit TabType to stop it and close its windows.
 
 In **Settings → Context**, screenshot text recognition and appearance matching have independent switches. Both require Screen Recording permission. Text recognition uses Apple Vision locally to read nearby document text. Chat context uses Accessibility independently. When you change fields, windows, conversations or browser pages, TabType checks whether the previous context still belongs to your draft.
 
