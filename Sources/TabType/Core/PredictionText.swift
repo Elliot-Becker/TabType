@@ -47,6 +47,17 @@ enum PredictionText {
         return text
     }
 
+    /// A number key chooses the same kind of insertion as the original word.
+    /// Keep its leading boundary and leave any space already in the field alone.
+    static func alternative(_ word: String, visible: String?, before: String, after: String,
+                            trailingSpace: Bool) -> String {
+        let leading = visible?.first == " " && before.last?.isWhitespace == false ? " " : ""
+        var text = insertion(leading + word, before: before, after: after)
+        guard text.contains(where: { !$0.isWhitespace }) else { return "" }
+        if trailingSpace, after.isEmpty, text.last?.isWhitespace == false { text += " " }
+        return text
+    }
+
     static func partialMayBeTypo(_ partial: String, input: String, screen: String) -> Bool {
         guard partial.count >= 4, partial.first?.isLowercase == true else { return false }
         let lower = partial.lowercased()

@@ -36,7 +36,7 @@ In builds with an update feed, show Check for Updates directly below the status 
 
 Match the host app’s type and baseline for inline suggestions. Reserve glass for floating choices, search and the writing sample. Use the system material fallback on macOS 14 and 15. Respect Reduce Transparency and Reduce Motion. Key hints should reflect remapped keys and apps that reserve Tab. A notice should never look like a suggestion that can be accepted.
 
-Keep selections clear. Automatic uses a separate preview for delayed carets, existing text ahead or insufficient room. Inline when possible can try a delayed caret, with the same fit and overlap checks. Place a floating preview near the caret when known, or near the window if it is missing. Hide previews anchored outside the usable display. Text mirror adds the current line. Register acceptance keys only while the matching suggestion is visible.
+Keep selections clear. Automatic uses inline text on a clear line and a bubble only for a word after the cursor on that line. A slow caret can delay placement. If the full suggestion cannot fit, try a complete word prefix and limit acceptance to what is visible. With no reliable position or space for a word, skip inline display. Bubble only also uses a bubble at the end of a line. Position eligible bubbles near the caret or, when unavailable, near the window. Hide previews anchored outside the usable display. Text mirror adds the current line. Register acceptance keys only while the matching suggestion is visible. Automatic numbered alternatives need a visible bubble and at least two distinct choices. The alternatives shortcut works independently.
 
 ## Native review
 
@@ -48,5 +48,5 @@ Run `swift test` on macOS with Xcode. The layout tests exercise pane selection a
 - Compare menu and sidebar text and icon weight. Check the standard window buttons as a group. Move across sidebar rows without triggering animation, click a row twice and select with the arrow keys. Rapidly open and close Settings, then repeat with Reduce Motion.
 - Check the welcome window before and after granting Accessibility. Continue to Setup with Screen Recording off. Check a model download, cancellation, retry and the loaded name.
 - Inspect the menu with suggestions off, paused globally and paused in one app. Check a long model name and keyboard navigation during a download.
-- In a test document, compare inline text, the floating fallback, word alternatives, emoji tones and a macro. Try remapping accept, reserving Tab for the app, and moving to a display to the left of the primary screen.
+- In a test document, compare inline text, a mid-line bubble, word alternatives, emoji tones and a macro. Try remapping accept, reserving Tab for the app, and moving to a display to the left of the primary screen.
 - Resize the Apps list, inspect a saved app after it quits and check both website forms. Repeat with reduced transparency and motion, including the text mirror.

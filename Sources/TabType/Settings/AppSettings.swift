@@ -2,31 +2,6 @@ import Foundation
 import Combine
 import TabTypeKit
 
-enum SuggestionDisplayStyle: String, CaseIterable, Codable {
-    case automatic
-    case inlinePreferred = "inline"
-    case separatePreview = "separate"
-
-    var title: String {
-        switch self {
-        case .automatic: return "Automatic"
-        case .inlinePreferred: return "Inline when possible"
-        case .separatePreview: return "Separate preview"
-        }
-    }
-
-    var explanation: String {
-        switch self {
-        case .automatic:
-            return "Shows suggestions inline when they fit and the cursor position is reliable. Otherwise, uses a separate preview."
-        case .inlinePreferred:
-            return "Tries inline text even in apps with delayed cursor updates. Uses a preview if text follows the cursor or the full suggestion won’t fit."
-        case .separatePreview:
-            return "Shows suggestions in a separate preview near the caret, keeping them off the typing line."
-        }
-    }
-}
-
 /// A length is a ceiling. The decoder can stop after a single confident word.
 enum CompletionLength: String, CaseIterable {
     case short, medium, long, veryLong = "verylong"

@@ -361,13 +361,9 @@ enum AppPolicyStore {
             policy.documentProfile = true
             policy.inputContextChars = 2000
         }
-        // Electron/web apps: AX caret bounds lag behind the real caret while
-        // typing — present only after a typing pause, and never mid-line (the
-        // after-text position can't be trusted enough to avoid overlap there).
-        if laggyCaretApps.contains(id) {
-            policy.laggyCaret = true
-            policy.allowsMidLine = false
-        }
+        // Slow hosts still need a pause. Mid-line suggestions use a bubble
+        // away from the existing text, respecting any explicit app override.
+        if laggyCaretApps.contains(id) { policy.laggyCaret = true }
         if codeEditorApps.contains(id)
             || codeEditorBundlePrefixes.contains(where: { id.hasPrefix($0) }) {
             policy.chatPanelsOnly = true

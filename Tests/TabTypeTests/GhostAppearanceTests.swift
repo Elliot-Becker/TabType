@@ -121,7 +121,7 @@ final class GhostAppearanceTests: XCTestCase {
         XCTAssertFalse(overlay.isShowingSuggestion)
     }
 
-    func testLookaheadThatOutgrowsItsLineSwitchesToACompletePreview() throws {
+    func testLookaheadThatOutgrowsItsLineNeverSwitchesToABubble() {
         let (overlay, panel) = overlayFixture()
         defer { overlay.hide() }
         let caret = CGRect(x: 120, y: 120, width: 1, height: 20)
@@ -129,12 +129,91 @@ final class GhostAppearanceTests: XCTestCase {
         XCTAssertTrue(overlay.showInline(text: " plan", at: caret, font: .systemFont(ofSize: 14),
                                          opacity: 0.5, maxRightX: 200, shortcut: key))
         let next = " the rest of the fictional exhibition together"
-        XCTAssertTrue(overlay.advance(typed: " plan", remainder: next))
-        XCTAssertFalse(overlay.isShowing(" plan"))
-        XCTAssertTrue(overlay.isShowing(next))
-        let root = try XCTUnwrap(panel.contentView)
-        XCTAssertEqual(visibleLabels(in: root).map(\.stringValue), [next, key])
+        XCTAssertFalse(overlay.advance(typed: " plan", remainder: next))
+        XCTAssertFalse(overlay.isShowingSuggestion)
+        XCTAssertFalse(overlay.isShowingBubble)
         XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
+    func testNarrowInlineAcceptanceInsertsOnlyTheVisiblePrefix() {
+        let (overlay, _) = overlayFixture()
+        defer { overlay.hide() }
+        let caret = CGRect(x: 120, y: 120, width: 1, height: 20)
+        var session = SuggestionSession()
+        let phrase = " plan the exhibition together"
+        session.register(phrase, isNew: true)
+        var shown: String?
+        overlay.onSuggestionVisibilityChange = {
+            if let text = session.text, overlay.isShowing(text) { shown = text }
+        }
+        defer { overlay.onSuggestionVisibilityChange = nil }
+        let font = NSFont.systemFont(ofSize: 14)
+        let edge = caret.maxX + 6 + (" plan" as NSString).size(withAttributes: [.font: font]).width
+        XCTAssertTrue(SuggestionPresentation.showFittingPrefix(of: phrase) { prefix in
+            overlay.showInline(text: prefix, at: caret, font: font, opacity: 0.5, maxRightX: edge) {
+                session.register(prefix, isNew: false)
+            }
+        })
+        XCTAssertEqual(shown, " plan")
+        XCTAssertFalse(overlay.isShowingBubble)
+        XCTAssertEqual(session.accept(whole: true, options: .init())?.insert, shown)
+    }
+
+    func testBubbleAndInlineSwitchWithoutLeavingEmptyPanels() throws {
+        let (overlay, panel) = overlayFixture()
+        defer { overlay.hide() }
+        let caret = CGRect(x: 160, y: 140, width: 1, height: 20)
+        let root = try XCTUnwrap(panel.contentView)
+        let hint = KeyBinding.controlOptionSpace.hint
+        for (name, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            panel.appearance = NSAppearance(named: appearance)
+            overlay.showBubble(text: "the gallery ", above: caret, shortcut: hint)
+            XCTAssertTrue(overlay.isShowingBubble)
+            XCTAssertEqual(visibleLabels(in: root).map(\.stringValue), ["the gallery ", hint])
+            XCTAssertTrue(visibleLabels(in: root).allSatisfy { root.bounds.contains($0.frame) })
+            try saveOverlay(root, "bubble-\(name)")
+            XCTAssertTrue(overlay.advance(typed: "the ", remainder: "gallery "))
+            XCTAssertTrue(overlay.isShowing("gallery "))
+            XCTAssertTrue(overlay.isShowingBubble)
+            XCTAssertTrue(overlay.showInline(text: " the gallery", at: caret, font: .systemFont(ofSize: 14), opacity: 0.55))
+            XCTAssertFalse(overlay.isShowingBubble)
+            XCTAssertTrue(visibleLabels(in: root).isEmpty)
+            try saveOverlay(root, "inline-\(name)")
+            overlay.showBubble(text: "  ", above: caret)
+            XCTAssertFalse(overlay.isVisible)
+            overlay.showNotice(text: "Paused", windowRect: nil)
+            XCTAssertFalse(overlay.isShowingBubble)
+            overlay.hide()
+        }
+    }
+
+    private func saveOverlay(_ view: NSView, _ name: String) throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["GITHUB_ACTIONS"] == "true", let path = env["TABTYPE_LAYOUT_ARTIFACTS"] else { return }
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        view.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: folder.appendingPathComponent(name + ".png"))
+    }
+
+    func testAutomaticAlternativesRequireTwoRealDistinctChoices() {
+        XCTAssertEqual(AlternativesController.automaticCandidates([".", "…", " "]), [])
+        XCTAssertEqual(AlternativesController.automaticCandidates([" Today!", "today!", "."]), [])
+        XCTAssertEqual(AlternativesController.automaticCandidates([" Plan", "PLAN", "…", "plot", "2", "draft", "next"]),
+                       ["Plan", "plot", "2", "draft"])
+    }
+
+    func testAlternativeRespectsBoundariesAndExistingWords() {
+        XCTAssertEqual(PredictionText.alternative("gallery", visible: " museum", before: "the",
+                                                  after: " opens", trailingSpace: true), " gallery")
+        XCTAssertEqual(PredictionText.alternative("gallery", visible: "museum ", before: "the ",
+                                                  after: "opens", trailingSpace: false), "gallery ")
+        XCTAssertEqual(PredictionText.alternative("opens", visible: "museum ", before: "the ",
+                                                  after: "opens", trailingSpace: true), "")
+        XCTAssertEqual(PredictionText.alternative("lery", visible: "axy", before: "gal",
+                                                  after: "", trailingSpace: true), "lery ")
     }
 
     func testMirrorKeepsShortContextAndFollowsThePanelsAppearance() throws {

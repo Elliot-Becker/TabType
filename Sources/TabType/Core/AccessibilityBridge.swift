@@ -350,21 +350,19 @@ enum AccessibilityBridge {
         textUTF16Length >= 0 && selectionLocation == textUTF16Length && selectionLength == 0
     }
 
-    /// A trailing blank line is clear space, not existing writing. A period or
-    /// any other non-whitespace text anywhere after the caret requires a preview
-    /// off the typing line. Invalid or unreadable ranges never grant inline paint.
-    static func caretHasNoTextAhead(of element: AXUIElement) -> Bool {
-        guard let full = stringValue(of: element), let range = selectedRange(of: element) else { return false }
-        return caretHasNoTextAhead(text: full, selectionLocation: range.location, selectionLength: range.length)
-    }
-
-    nonisolated static func caretHasNoTextAhead(text: String, selectionLocation: Int,
-                                               selectionLength: Int) -> Bool {
-        let length = text.utf16.count
-        guard selectionLength == 0, selectionLocation >= 0, selectionLocation <= length,
-              let tail = Range(NSRange(location: selectionLocation, length: length - selectionLocation),
-                               in: text) else { return false }
-        return text[tail].allSatisfy(\.isWhitespace)
+    /// Read the right-hand side at the current insertion point. Some editors
+    /// supply only ranges. An absent or invalid AX value is never proof of a word.
+    static func caretLine(of element: AXUIElement, selection: NSRange?) -> CaretLine {
+        guard let selection, selection.length == 0 else { return .unknown }
+        if let full = stringValue(of: element), !full.isEmpty, selection.location <= full.utf16.count {
+            return CaretLine(text: full, selection: selection)
+        }
+        guard let count = characterCount(of: element), selection.location <= count else { return .unknown }
+        let length = min(count - selection.location, 600)
+        if length == 0 { return .clear }
+        guard let next = string(in: NSRange(location: selection.location, length: length), of: element)
+        else { return .unknown }
+        return CaretLine(after: next)
     }
 
     /// Text immediately preceding the caret, capped at `maxChars`.

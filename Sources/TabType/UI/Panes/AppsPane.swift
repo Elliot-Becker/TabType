@@ -395,7 +395,7 @@ private struct AppOverrideDetail: View {
                     .accessibilityIdentifier("apps.suggestionDisplay")
             }
             TriStatePicker(title: "Mid-line suggestions", value: $override.midLineEnabled,
-                           detail: "Suggest text when more text follows the cursor.")
+                           detail: "Offer a suggestion when a word follows the cursor on the same line.")
             TriStatePicker(title: "Autocorrect", value: $override.autocorrectEnabled)
             TriStatePicker(title: "Tab key", value: $override.disableTabKey,
                            detail: "Reserve Tab for indenting or moving between fields.",

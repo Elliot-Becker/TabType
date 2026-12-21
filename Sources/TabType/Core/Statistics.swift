@@ -21,8 +21,9 @@ final class Statistics: ObservableObject {
         case rejectedCorrection           // restored a dismissed or deleted word
         case discardedStale               // input changed while the model was generating
         case heldForRemainder             // prediction held while Tabbing through a suggestion
-        case occupiedFallback             // inline spot had pixels — shown as HUD pill instead
-        case separatePreview              // unsafe inline position — use an off-line preview
+        case occupiedFallback             // inline spot had pixels
+        case separatePreview              // shown in a suggestion bubble
+        case inlineUnavailable             // no usable caret or no room for one word
         case discardedStalePaint          // deferred drawing belongs to an older placement/edit
         case suppressedSelection          // a selection is not an insertion point
 
@@ -36,8 +37,9 @@ final class Statistics: ObservableObject {
             case .rejectedCorrection: return "Skipped a dismissed or deleted word"
             case .discardedStale: return "Arrived after the text changed"
             case .heldForRemainder: return "Held while accepting one word at a time"
-            case .occupiedFallback: return "Shown in a floating preview to avoid covering text"
-            case .separatePreview: return "Preview moved off the typing line"
+            case .occupiedFallback: return "Inline space occupied"
+            case .separatePreview: return "Shown in a suggestion bubble"
+            case .inlineUnavailable: return "No room or cursor position for inline text"
             case .discardedStalePaint: return "Outdated previews blocked"
             case .suppressedSelection: return "Skipped while text was selected"
             }
