@@ -89,6 +89,46 @@ final class GhostAppearanceTests: XCTestCase {
         panel.appearance = NSAppearance(named: .darkAqua)
         overlay.updateInlineColors(color: .black, background: .white, revision: lightRevision)
         try assertContrast(ghost, over: 0.10, named: "inline overlay after late light sample")
+        XCTAssertTrue(overlay.advance(typed: " plan", remainder: " the fictional draft"))
+        try assertContrast(ghost, over: 0.10, named: "inline remainder after appearance change")
+
+        overlay.showBubble(text: " the separate preview", above: caret)
+        XCTAssertTrue(ghost.isHidden)
+        let label = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSTextField }.first)
+        XCTAssertFalse(label.isHidden)
+        try assertContrast(label, over: 0.10, named: "dark separate preview label")
+        panel.appearance = NSAppearance(named: .aqua)
+        try assertContrast(label, over: 1, named: "visible separate preview after dark to light")
+    }
+
+    func testOnlyCompleteSuggestionsFitInline() {
+        let (overlay, panel) = overlayFixture()
+        defer { overlay.hide() }
+        let caret = CGRect(x: 285, y: 142, width: 1, height: 20)
+        let field = CGRect(x: 100, y: 140, width: 200, height: 24)
+        let tall = CGRect(x: 100, y: 140, width: 200, height: 130)
+        let font = NSFont.systemFont(ofSize: 14)
+        let phrase = " tomorrow afternoon"
+        XCTAssertFalse(overlay.showInline(text: phrase, at: caret, font: font, opacity: 0.5, fieldRect: field))
+        XCTAssertFalse(overlay.showInline(text: phrase, at: caret, font: font, opacity: 0.5, maxRightX: 340))
+        XCTAssertFalse(overlay.showInline(text: "orrow", at: caret, font: font, opacity: 0.5, fieldRect: tall))
+        XCTAssertFalse(overlay.isShowingSuggestion)
+        XCTAssertTrue(overlay.showInline(text: phrase, at: caret, font: font, opacity: 0.5, fieldRect: tall))
+        XCTAssertTrue(overlay.isShowing(phrase))
+        XCTAssertLessThanOrEqual(NSScreen.primaryHeight - panel.frame.minY, tall.maxY)
+        XCTAssertFalse(overlay.showInline(text: String(repeating: phrase, count: 14), at: caret,
+                                          font: font, opacity: 0.5, fieldRect: tall))
+        XCTAssertFalse(overlay.isShowingSuggestion)
+    }
+
+    func testLookaheadThatOutgrowsItsLineNeverSwitchesToABubble() {
+        let (overlay, panel) = overlayFixture()
+        defer { overlay.hide() }
+        let caret = CGRect(x: 120, y: 120, width: 1, height: 20)
+        let key = KeyBinding.controlOptionSpace.hint
+        XCTAssertTrue(overlay.showInline(text: " plan", at: caret, font: .systemFont(ofSize: 14),
+                                         opacity: 0.5, maxRightX: 200, shortcut: key))
+        let next = " the rest of the fictional exhibition together"
         XCTAssertFalse(overlay.advance(typed: " plan", remainder: next))
         XCTAssertFalse(overlay.isShowingSuggestion)
         XCTAssertFalse(overlay.isShowingBubble)
