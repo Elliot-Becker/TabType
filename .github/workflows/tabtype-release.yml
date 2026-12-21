@@ -1,0 +1,73 @@
+name: TabType release
+run-name: ${{ inputs.mode == 'publish' && format('Publish verified draft {0}', inputs.draft_id) || 'Verify the live TabType update' }}
+
+on:
+  # Regular pushes only audit the existing release. Never publish on push or PR.
+  push:
+    branches: [main, 'release/**']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify the live update or publish a signed draft from the release Mac
+        type: choice
+        options:
+          - verify
+          - publish
+        default: verify
+        required: true
+      draft_id:
+        description: For publication only, the approved draft ID from the Mac
+        type: string
+      sha256:
+        description: For publication only, the SHA-256 printed by the signing Mac
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify publisher and live disk image
+    if: github.repository == 'Elliot-Becker/TabType'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Exercise successful publication and refusal paths with fixtures
+        run: python3 -B -m unittest discover -s Scripts -p 'test_release_update.py' -v
+      - name: Download, mount and verify the current stable update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B Scripts/release_update.py verify
+
+  publish:
+    name: Verify and publish the signed draft
+    needs: verify
+    if: >-
+      github.repository == 'Elliot-Becker/TabType' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.mode == 'publish'
+    concurrency:
+      group: tabtype-stable-publication
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the exact draft, publish and recheck the live feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          APPROVED_SHA256: ${{ inputs.sha256 }}
+        run: python3 -B Scripts/release_update.py promote

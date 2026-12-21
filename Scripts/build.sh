@@ -205,7 +205,7 @@ app|install)
     if [ -n "$LLAMA_FW" ]; then
         cp -R "$LLAMA_FW" "$APP/Contents/Frameworks/"
         install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/TabType" 2>/dev/null || true
-    elif [[ "$cmd" == install ]]; then
+    elif [[ "$cmd" == install || -n "${TABTYPE_UPDATE_REPO:-}" ]]; then
         fail "llama.framework not found in build products."
     else
         echo "WARNING: llama.framework not found in build products — the app will not launch." >&2
@@ -234,6 +234,12 @@ app|install)
     # update from that repository's GitHub releases (see UpdateFeed.swift).
     if [[ -n "${TABTYPE_UPDATE_REPO:-}" ]]; then
         /usr/libexec/PlistBuddy -c "Add :TabTypeUpdateRepo string $TABTYPE_UPDATE_REPO" "$APP/Contents/Info.plist"
+        # Put the exact release commit inside the signature. A working copy
+        # with local edits cannot make that claim.
+        if [[ -z "${TABTYPE_FORK_BUILD:-}" ]] && git diff --quiet HEAD --; then
+            REVISION="$(git rev-parse HEAD)"
+            /usr/libexec/PlistBuddy -c "Add :TabTypeSourceRevision string $REVISION" "$APP/Contents/Info.plist"
+        fi
     fi
     if [ -f "$ROOT/Resources/AppIcon.icns" ]; then
         cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"

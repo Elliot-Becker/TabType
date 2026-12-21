@@ -3,6 +3,7 @@ name: Mac release checks
 on:
   push:
     branches:
+      - main
       - 'release/**'
   workflow_dispatch:
 
@@ -15,8 +16,12 @@ concurrency:
 
 jobs:
   verify:
-    name: Test and package on Apple silicon
-    runs-on: macos-26
+    name: Test and package on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -25,7 +30,13 @@ jobs:
       - name: Check the toolchain
         run: |
           test "$(uname -m)" = arm64
-          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          if [[ "$RUNNER_OS" == macOS && -d /Applications/Xcode_26.3.app && "${{ matrix.os }}" == macos-15 ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          fi
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          test "${sdk%%.*}" -ge 26
           xcodebuild -version
           swift --version
       - name: Verify signing fixtures
@@ -41,7 +52,7 @@ jobs:
       - name: Save the test window renders
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mac-layout
+          name: mac-layout-${{ matrix.os }}
           path: ${{ runner.temp }}/layout/*.png
           if-no-files-found: error
           retention-days: 5
@@ -56,12 +67,17 @@ jobs:
         env:
           CONFIG: Release
           SIGN_IDENTITY: '-'
-          TABTYPE_FORK_BUILD: ci
+          # Exercise release metadata in an ad-hoc build with a dummy feed.
+          # The app never leaves the runner.
+          TABTYPE_UPDATE_REPO: TabType-Tests/fixtures
           TABTYPE_ARCHIVE_ONLY: '1'
         run: |
           bash Scripts/build.sh app
           ditto -x -k dist/TabType.zip "$RUNNER_TEMP/unpacked"
-          codesign --verify --deep --strict "$RUNNER_TEMP/unpacked/TabType.app"
+          app="$RUNNER_TEMP/unpacked/TabType.app"
+          codesign --verify --deep --strict --all-architectures "$app"
+          test "$(plutil -extract TabTypeSourceRevision raw -o - "$app/Contents/Info.plist")" = "$GITHUB_SHA"
+          test "$(plutil -extract TabTypeUpdateRepo raw -o - "$app/Contents/Info.plist")" = "$TABTYPE_UPDATE_REPO"
       - name: Check native window SDK metadata on a disposable copy
         run: |
           exe="$RUNNER_TEMP/unpacked/TabType.app/Contents/MacOS/TabType"

@@ -2,7 +2,8 @@
 # Build a TabType update that installed copies can pick up in-app.
 #   ./Scripts/publish-update.sh <version>        e.g. ./Scripts/publish-update.sh 2.3.0
 #
-# Run this yourself, on the Mac whose /Applications/TabType.app carries the
+# Package-only helper used by release_update.py on the signing Mac. It
+# can also be run by itself. /Applications/TabType.app must carry the
 # signing certificate your users already have. It:
 #   1. refuses ad-hoc signing and any certificate other than the installed app's,
 #   2. bumps the version, builds with that certificate and bakes in the update
@@ -79,10 +80,11 @@ APP="$WORK/app/TabType.app"
 
 # check_app <app>: the in-app updater's own acceptance rules.
 check_app() {
-    codesign --verify --deep --strict -R="$REQUIREMENT" "$1" || fail "$1 doesn't match the installed signing certificate."
+    codesign --verify --deep --strict --all-architectures -R="$REQUIREMENT" "$1" || fail "$1 doesn't match the installed signing certificate."
     local info="$1/Contents/Info.plist"
     [[ "$(plutil -extract CFBundleIdentifier raw -o - "$info")" == "$BUNDLE_ID" ]] || fail "$1: wrong bundle id."
     [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$info")" == "$VERSION" ]] || fail "$1: wrong version."
+    [[ "$(plutil -extract CFBundleVersion raw -o - "$info")" == "$(plutil -extract CFBundleVersion raw -o - "$PLIST")" ]] || fail "$1: wrong build."
     [[ "$(plutil -extract TabTypeUpdateRepo raw -o - "$info" 2>/dev/null)" == "$REPO" ]] || fail "$1: missing update feed."
 }
 check_app "$APP"
@@ -106,21 +108,23 @@ SIZE="$(stat -f %z "$DMG")"
 SHA="$(shasum -a 256 "$DMG" | awk '{print $1}')"
 
 # 4) Release notes with the checksum line the updater reads.
-if [[ -f "docs/releases/$VERSION.md" ]]; then
-    cp "docs/releases/$VERSION.md" "$NOTES"
-else
-    printf 'TabType %s\n' "$VERSION" > "$NOTES"
-fi
-cat >> "$NOTES" <<EOF
+python3 -B - "$VERSION" "$SHA" "$NOTES" <<'PYTHON'
+import sys
+from pathlib import Path
+from Scripts.release_update import release_notes
 
-**SHA-256** \`$SHA\`
-
-Already running TabType from this project? Open Settings ▸ About ▸ Check Now.
-First install: open the DMG, drag TabType to Applications, then approve it in
-System Settings ▸ Privacy & Security ▸ Open Anyway.
-EOF
+version, sha, output = sys.argv[1:]
+notes = Path(f"docs/releases/{version}.md")
+Path(output).write_text(release_notes(notes.read_text() if notes.is_file() else f"TabType {version}", sha))
+PYTHON
 [[ "$(grep -Eo 'SHA-256\**[[:space:]]*`[0-9a-fA-F]{64}`' "$NOTES" | wc -l | tr -d ' ')" == 1 ]] ||
     fail "Release notes must contain exactly one checksum line."
+
+# The automated publisher verifies this output before it creates a draft.
+if [[ "${TABTYPE_AUTOMATED_RELEASE:-}" == 1 ]]; then
+    echo "Verified $DMG ($SIZE bytes) with SHA-256 $SHA"
+    exit 0
+fi
 
 # 5) Print, don't publish.
 cat <<EOF
