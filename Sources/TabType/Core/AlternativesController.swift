@@ -1,25 +1,32 @@
 import AppKit
 
-/// Word alternatives (Cotypist's Pro feature): with a suggestion visible, a
-/// shortcut opens a numbered list of alternative NEXT WORDS below the caret —
-/// digit keys insert one. Candidates come from the current suggestion, the
-/// personal phrase memory, the dictionary, and one higher-temperature model
-/// regeneration that streams in when ready.
+/// A numbered list of up to four next words or synonyms. The Engine registers
+/// number shortcuts only while the corresponding choices are visible.
 @MainActor
 final class AlternativesController {
     private let panel = CommandPreviewPanel()
     private(set) var candidates: [String] = []
+    var onChange: (() -> Void)?
     private(set) var isActive = false
+    private(set) var isAutomatic = false
     /// Bumped on show/hide so late async candidates can detect staleness.
     private var generation = 0
 
     /// Present the panel with initial candidates (deduped, capped at 4).
-    func show(candidates initial: [String], caretRect: CGRect?) {
-        candidates = Self.dedup(initial)
-        guard !candidates.isEmpty else { return }
+    func show(candidates initial: [String], caretRect: CGRect?, avoidingBubble bubble: CGRect? = nil) {
+        let choices = bubble == nil ? Self.dedup(initial) : Self.automaticCandidates(initial)
+        guard !choices.isEmpty, panel.showAlternatives(choices, caretRect: caretRect, avoiding: bubble)
+        else { hide(); return }
+        candidates = choices
+        isAutomatic = bubble != nil
         isActive = true
         generation += 1
-        render(caretRect: caretRect)
+        onChange?()
+    }
+
+    static func automaticCandidates(_ initial: [String]) -> [String] {
+        let choices = dedup(initial.filter { $0.contains(where: { $0.isLetter || $0.isNumber }) })
+        return choices.count > 1 ? choices : []
     }
 
     /// Merge a late-arriving candidate (e.g. the high-temperature regeneration).
@@ -27,7 +34,8 @@ final class AlternativesController {
         guard isActive, gen == generation else { return }
         // The first real candidate replaces the "…" loading placeholder.
         candidates = Self.dedup(candidates.filter { $0 != Self.placeholder } + [word])
-        render(caretRect: caretRect)
+        guard panel.showAlternatives(candidates, caretRect: caretRect) else { hide(); return }
+        onChange?()
     }
 
     var currentGeneration: Int { generation }
@@ -40,14 +48,13 @@ final class AlternativesController {
     }
 
     func hide() {
+        guard isActive else { return }
         isActive = false
+        isAutomatic = false
         generation += 1
         candidates = []
         panel.hide()
-    }
-
-    private func render(caretRect: CGRect?) {
-        panel.showAlternatives(candidates, caretRect: caretRect)
+        onChange?()
     }
 
     static let placeholder = "…"

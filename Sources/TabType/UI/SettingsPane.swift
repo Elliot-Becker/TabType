@@ -60,7 +60,13 @@ enum SettingsPane: String, CaseIterable, Identifiable, Sendable {
         let title = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return nil }
         let matches = results(for: title).flatMap(\.1)
-        return matches.first { $0.rawValue.localizedCaseInsensitiveContains(title) } ?? matches.first
+        if let named = matches.first(where: { $0.rawValue.localizedCaseInsensitiveContains(title) }) { return named }
+        // "App display" should open Apps even though "appearance" also matches "app".
+        if matches.first == .general, matches.contains(.apps),
+           title.lowercased().split(whereSeparator: \.isWhitespace).contains("app") {
+            return .apps
+        }
+        return matches.first
     }
 
     private var keywords: String {
@@ -74,7 +80,7 @@ enum SettingsPane: String, CaseIterable, Identifiable, Sendable {
         case .textTools: return "autocorrect spelling languages macros alternatives synonyms delay typos"
         case .emoji: return "skin tone gender shortcode emoticons"
         case .shortcuts: return "keyboard hotkey accept tab escape dismiss pause punctuation trailing space"
-        case .apps: return "privacy websites domains exclusion overrides saved applications conversation accessibility insertion compatibility mirror offset size"
+        case .apps: return "privacy websites domains exclusion overrides saved applications conversation accessibility insertion compatibility mirror offset size per-app prediction style suggestions length display inline separate preview bubble automatic"
         case .advanced: return "privacy diagnostics logs delete verbose logging console"
         case .statistics: return "usage accepted shown words saved latency response time funnel"
         case .about: return "version updates license acknowledgments open source"

@@ -63,6 +63,11 @@ public enum ScoredPhrase {
         for (previous, word) in zip(words, words.dropFirst()) {
             guard word.probability >= extensionThreshold,
                   !sentenceBreak(after: previous.text, before: word.text) else { break }
+            // For Balanced and Careful, each pair of *additional* words
+            // should clear the extension floor together. The first word has
+            // its own gate. Frequent and raw replays keep the per-word rule.
+            if kept.count >= 2, extensionThreshold >= PredictionStyle.balanced.extensionThreshold,
+               previous.probability * word.probability < extensionThreshold { break }
             kept.append(word)
         }
         return kept

@@ -1,6 +1,48 @@
 import AppKit
 import SwiftUI
 
+/// Only the workspace and welcome window own a Dock presence. Closing the
+/// last one leaves the menu bar engine running, and releases the hosted view.
+@MainActor
+final class WorkspaceWindows: NSObject, NSWindowDelegate {
+    var workspace: NSWindow? { didSet { workspace?.delegate = self } }
+    var welcome: NSWindow? { didSet { welcome?.delegate = self } }
+    private(set) var isQuitting = false
+    private let onLastClose: () -> Void
+
+    init(onLastClose: @escaping () -> Void) {
+        self.onLastClose = onLastClose
+    }
+
+    var windowToReopen: NSWindow? {
+        let managed = [welcome, workspace].compactMap { $0 }
+        return managed.first(where: \.isMainWindow)
+            ?? managed.first { $0.isVisible && !$0.isMiniaturized }
+            ?? managed.first
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === workspace {
+            workspace = nil
+            SettingsNavigator.shared.pendingSection = nil
+        } else if window === welcome {
+            welcome = nil
+        } else {
+            return
+        }
+        if workspace == nil, welcome == nil, !isQuitting { onLastClose() }
+    }
+
+    /// Termination can wait on Metal. Dismiss both windows immediately, even
+    /// when one is minimized, without switching the app back to accessory mode.
+    func closeForQuit() {
+        isQuitting = true
+        workspace?.close()
+        welcome?.close()
+    }
+}
+
 /// Keep the hosting view inside AppKit's unobscured content area.
 @MainActor
 enum SettingsWindow {
@@ -26,6 +68,8 @@ enum SettingsWindow {
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.collectionBehavior.insert(.fullScreenPrimary)
+        window.tabbingMode = .disallowed
+        window.isRestorable = false
         window.title = title
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true

@@ -8,7 +8,20 @@ eval/cases/    generated cases (prefix + what the author really typed next)
 eval/results/  run outputs (per-case suggestions + summary)
 ```
 
+See [the 2.3.1 comparison for editing and native previews](reports/adaptive-suggestions.md) for the measured results and limitations.
+
 ## Workflow
+
+Run `eval/tools/compare-editing.sh` from a checkout with the 2.3.1 commit available and Swift installed. It builds the old and current Swift implementations against the same fictional histories, correction events and display geometries. The script holds model output fixed, so the scores measure history retrieval and display decisions separately from inference.
+
+For a paired model comparison, build the release evaluator in both checkouts. Run the command below on the candidate with the catalog Qwen3 4B Base i1 Q4_K_M file. Omit `--sets` for the five public sets without writing history. Use a separate output directory for each run.
+
+```bash
+python3 -I eval/tools/compare_predictions.py --before /path/to/2.3.1/.build/release/tabtype-eval \
+    --model /path/to/model.gguf --out /tmp/tabtype-writing --sets scoped-writing-v1 personal-synthetic
+```
+
+The two writing sets use the conversation-aware index. The evaluator holds out the source document for each generated case. The named cases use a separate training corpus. The comparison checks both revisions against the same model, case and corpus hashes, flags, IDs and reference text.
 
 ```bash
 ./Scripts/build.sh eval                                   # builds .build/release/tabtype-eval

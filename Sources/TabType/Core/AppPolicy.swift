@@ -90,6 +90,8 @@ struct AppPolicy {
     /// Extra instructions appended to the model persona for this app.
     var customInstructions: String = ""
     var predictionStyle: PredictionStyle?
+    var completionLength: CompletionLength?
+    var suggestionDisplayStyle: SuggestionDisplayStyle?
     /// A resolved app or website preference used with the writing privacy policy.
     var learnFromWriting: Bool?
     /// Long-form writing apps: the surrounding document is the context that
@@ -132,6 +134,12 @@ extension AppPolicy {
         guard isEnabled else { return ["Completions are turned off for this app."] }
         var lines: [String] = []
         if let predictionStyle { lines.append("Uses the \(predictionStyle.rawValue.capitalized) prediction style.") }
+        if let completionLength { lines.append("Suggests up to \(completionLength.wordLimit) words at a time.") }
+        if textMirror {
+            lines.append("Shows the current line and suggestion together in a floating preview.")
+        } else if let suggestionDisplayStyle {
+            lines.append(suggestionDisplayStyle.explanation)
+        }
         if isBrowser { lines.append("Applies website rules to the current tab.") }
         if terminalAgentOnly { lines.append("Shows suggestions only inside an AI agent’s prompt.") }
         if chatPanelsOnly { lines.append("Shows suggestions only in sidebar chats.") }
@@ -203,6 +211,29 @@ struct AppOverride: Codable, Equatable {
     /// Optional string keeps unknown future style values from breaking decoding
     /// of the whole override (including an explicit app disable).
     var predictionStyle: String?
+    var completionLength: String?
+    var suggestionDisplayStyle: String?
+
+    /// Keep the existing mirror flag readable by older Macs, but expose a
+    /// single choice so a mirror and an inline preference cannot compete.
+    enum DisplayChoice: Hashable {
+        case inherit, style(SuggestionDisplayStyle), mirror
+    }
+
+    var displayChoice: DisplayChoice {
+        get {
+            if textMirror == true { return .mirror }
+            if let style = suggestionDisplayStyle.flatMap(SuggestionDisplayStyle.init(rawValue:)) {
+                return .style(style)
+            }
+            return .inherit
+        }
+        set {
+            textMirror = newValue == .mirror ? true : nil
+            if case let .style(style) = newValue { suggestionDisplayStyle = style.rawValue }
+            else { suggestionDisplayStyle = nil }
+        }
+    }
 
     var isDefault: Bool {
         enabled == nil && midLineEnabled == nil && autocorrectEnabled == nil
@@ -213,6 +244,7 @@ struct AppOverride: Codable, Equatable {
             && insertionChunkSize == nil && nonBreakingSpaces == nil && spaceKeyEvents == nil
             && pasteMatchStyle == nil && backspaceAfterPaste == nil && straightQuotes == nil
             && greySuggestion == nil && predictionStyle == nil
+            && completionLength == nil && suggestionDisplayStyle == nil
     }
 }
 
@@ -329,13 +361,9 @@ enum AppPolicyStore {
             policy.documentProfile = true
             policy.inputContextChars = 2000
         }
-        // Electron/web apps: AX caret bounds lag behind the real caret while
-        // typing — present only after a typing pause, and never mid-line (the
-        // after-text position can't be trusted enough to avoid overlap there).
-        if laggyCaretApps.contains(id) {
-            policy.laggyCaret = true
-            policy.allowsMidLine = false
-        }
+        // Slow hosts still need a pause. Mid-line suggestions use a bubble
+        // away from the existing text, respecting any explicit app override.
+        if laggyCaretApps.contains(id) { policy.laggyCaret = true }
         if codeEditorApps.contains(id)
             || codeEditorBundlePrefixes.contains(where: { id.hasPrefix($0) }) {
             policy.chatPanelsOnly = true
@@ -353,11 +381,10 @@ enum AppPolicyStore {
             policy.autocorrectOverride = o.autocorrectEnabled
             if o.improveCompatibility { policy.insertionStrategy = .paste }
             policy.customInstructions = o.customInstructions
-            policy.predictionStyle = o.predictionStyle.flatMap(PredictionStyle.init(rawValue:))
+            applySuggestionOverrides(o, to: &policy)
             policy.learnFromWriting = o.learnFromWriting
             if let scale = o.ghostFontScale { policy.fontFactor *= scale }
             if let offset = o.ghostVerticalOffset { policy.verticalOffset += offset }
-            if let mirror = o.textMirror { policy.textMirror = mirror }
             if let ignore = o.ignoreSizeThresholds { policy.ignoreSizeThresholds = ignore }
             policy.insertion.chunkSize = o.insertionChunkSize
             policy.insertion.nonBreakingSpaces = o.nonBreakingSpaces ?? false
@@ -388,6 +415,23 @@ enum AppPolicyStore {
         guard !policy.terminalAgentOnly else { return }
         policy.conversationMode = read ? .visibleMessages : .isolated
         if policy.screenContextCap == nil { policy.screenContextCap = chatContextCap }
+    }
+
+    /// Apply only recognized choices, so a missing or future website value
+    /// inherits the browser's choice just like an app inherits General.
+    private static func applySuggestionOverrides(_ o: AppOverride, to policy: inout AppPolicy) {
+        if let style = o.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) { policy.predictionStyle = style }
+        if let length = o.completionLength.flatMap(CompletionLength.init(rawValue:)) { policy.completionLength = length }
+        switch o.displayChoice {
+        case .inherit:
+            if o.textMirror == false { policy.textMirror = false }
+        case .style(let style):
+            policy.suggestionDisplayStyle = style
+            policy.textMirror = false
+        case .mirror:
+            policy.suggestionDisplayStyle = nil
+            policy.textMirror = true
+        }
     }
 
     /// The user-facing context knobs (Apps pane): promote any app to full chat
@@ -436,7 +480,7 @@ enum AppPolicyStore {
             // A website can further restrict an app, never undo an app denial.
             if o.enabled == false { policy.isEnabled = false }
             if let m = o.midLineEnabled { policy.allowsMidLine = m }
-            if let style = o.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) { policy.predictionStyle = style }
+            applySuggestionOverrides(o, to: &policy)
             if let learn = o.learnFromWriting, policy.learnFromWriting != false { policy.learnFromWriting = learn }
             if !o.customInstructions.isEmpty {
                 policy.customInstructions = policy.customInstructions.isEmpty

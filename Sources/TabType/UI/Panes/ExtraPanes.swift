@@ -53,8 +53,8 @@ struct TextToolsPane: View {
         SettingsPage {
             SettingsSection("Alternatives and synonyms") {
                 Toggle(isOn: $settings.alternativesAfterDelay) {
-                    SettingDescription(title: "Show alternatives after a pause",
-                                       detail: "Press \(settings.wordAlternativesKey.hint) to see alternatives without waiting.")
+                    SettingDescription(title: "Show alternatives with a bubble after a pause",
+                                       detail: "Shows numbered choices when there are at least two words to choose from. Press \(settings.wordAlternativesKey.hint) to request choices anytime.")
                 }
                 Toggle("Show synonyms for selected words after a pause", isOn: $settings.synonymsAfterDelay)
                 HStack {
@@ -356,7 +356,8 @@ struct PersonalizationPane: View {
                     (PersonalizationScope.allApps, "All apps")
                 ])
             }
-            SettingsRow("Personalization strength") {
+            SettingsRow("Personalization strength",
+                        detail: "Repeated edits can help newer wording win over an older phrase. Gentle always asks the model to confirm a suggestion.") {
                 Picker("Personalization strength", selection: $settings.personalizationStrength) {
                     Text("Gentle").tag("gentle")
                     Text("Balanced").tag("balanced")
@@ -366,7 +367,7 @@ struct PersonalizationPane: View {
             }
             Toggle(isOn: $settings.recordWithoutAccepts) {
                 SettingDescription(title: "Learn even when I accept no suggestion",
-                    detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion.")
+                    detail: "When off, TabType learns only from drafts or messages where you accepted a suggestion. It uses the edited text, including your corrections.")
             }
             LearnedWritingRow(store: store)
         }

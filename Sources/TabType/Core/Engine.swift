@@ -36,10 +36,18 @@ final class Engine: ObservableObject {
     /// repeated results) — see `SuggestionSession`.
     private var session = SuggestionSession() { didSet { refreshHotKeys() } }
     private var currentSuggestion: String? { session.text }
+    // The session can be ahead of the panel while the caret settles. Only
+    // what's actually on screen may claim Tab or count toward the shown rate.
+    private var visibleSuggestion: String? {
+        guard let text = session.text, overlay.isShowing(text) else { return nil }
+        return text
+    }
+    private var awaitingFirstPaint = false
     private struct SuggestionAnchor {
         let origin: ContentAccessPolicy.Snapshot
         var before: String
         let after: String
+        var alternatives: [String]
     }
     private var suggestionAnchor: SuggestionAnchor?
     /// What comes AFTER the suggestion on screen, computed in the background while
@@ -129,7 +137,9 @@ final class Engine: ObservableObject {
         let origin: ContentAccessPolicy.Snapshot
         let scope: WritingScope
         let original: String
-        var latest: String
+        // Nil from an edit until we have verified the result in the same field.
+        // Don't save the old, uncorrected version if focus moves in that gap.
+        var latest: String?
         var accepted = false
     }
     private var writingDraft: WritingDraft?
@@ -145,7 +155,6 @@ final class Engine: ObservableObject {
 
     private func learnsFromWriting(in origin: ContentAccessPolicy.Snapshot) -> Bool {
         settings.allowsLearning(bundleId: origin.bundleId, host: origin.host)
-            && AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host).learnFromWriting != false
     }
 
     private func writingValue(in origin: ContentAccessPolicy.Snapshot) -> String? {
@@ -162,7 +171,7 @@ final class Engine: ObservableObject {
               (!origin.isConversation || origin.conversation != nil),
               allowedByChatPanelPolicy(policy, element: origin.element, bundleId: origin.bundleId),
               AccessibilityBridge.isTextInput(origin.element), let original = writingValue(in: origin) else { return }
-        writingDraft = WritingDraft(origin: origin, scope: scope, original: original, latest: original)
+        writingDraft = WritingDraft(origin: origin, scope: scope, original: original)
     }
 
     private func scheduleWritingRead(in origin: ContentAccessPolicy.Snapshot) {
@@ -183,13 +192,14 @@ final class Engine: ObservableObject {
 
     private func noteAcceptedWriting(in origin: ContentAccessPolicy.Snapshot) {
         trackWriting(in: origin)
+        writingDraft?.latest = nil
         writingDraft?.accepted = true
         scheduleWritingRead(in: origin)
     }
 
     private func recordFieldWriting() {
-        guard let draft = writingDraft, !draft.origin.isConversation else { return }
-        recordWriting(draft.latest, draft: draft, as: .excerpt)
+        guard let draft = writingDraft, !draft.origin.isConversation, let latest = draft.latest else { return }
+        recordWriting(latest, draft: draft, as: .excerpt)
     }
 
     private func recordWriting(_ text: String, draft: WritingDraft, as kind: WritingStore.Kind) {
@@ -276,6 +286,17 @@ final class Engine: ObservableObject {
         self.settings = settings
         self.router = EngineRouter()
         self.inlineCommand = InlineCommandController(settings: settings)
+        alternatives.onChange = { [weak self] in self?.refreshHotKeys() }
+        overlay.onSuggestionVisibilityChange = { [weak self] in
+            guard let self else { return }
+            if self.alternatives.isAutomatic && !self.overlay.isShowingBubble { self.alternatives.hide() }
+            if self.awaitingFirstPaint, let suggestion = self.visibleSuggestion {
+                self.awaitingFirstPaint = false
+                Statistics.shared.recordShown()
+                self.scheduleAlternativesAfterPause(for: suggestion)
+            }
+            self.refreshHotKeys()
+        }
         overlay.onAppearanceChange = { [weak self] in
             GhostAppearanceProbe.shared.invalidate()
             FieldFitCache.shared.invalidate()
@@ -316,6 +337,7 @@ final class Engine: ObservableObject {
         dropPendingEdits()
         inlineCommand.cancel()
         clearSuggestion()
+        session.resetField()
         pauseCapture?.cancel()
         ScreenContextProvider.shared.discardHistory()
         lastReq = nil
@@ -350,8 +372,8 @@ final class Engine: ObservableObject {
             // A screenshot can arrive just as the writer is about to press
             // Tab. Keep a visible word ending only in an unchanged document.
             // A chat, a new selection or an unreadable field always rechecks.
-            if !origin.isConversation, self.lastReq?.screenRevision == nil, self.overlay.isVisible,
-               let anchor = self.suggestionAnchor, let suggestion = self.currentSuggestion,
+            if !origin.isConversation, self.lastReq?.screenRevision == nil,
+               let anchor = self.suggestionAnchor, let suggestion = self.visibleSuggestion,
                AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host).documentProfile,
                ContentAccessPolicy.isCurrent(anchor.origin) {
                 let field = ContextReader.gather(origin: origin, fallbackBuffer: "", inputChars: self.expectedLimit)
@@ -567,15 +589,13 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// Word alternatives: numbered list of alternative next words. Candidates:
-    /// the current suggestion's first word, the phrase memory's top continuations,
-    /// a dictionary completion (mid-word), plus one higher-temperature model
-    /// regeneration that streams in when ready.
-    private func showWordAlternatives() {
+    /// A manual shortcut can request choices anywhere. The pause timer may
+    /// add choices only alongside the same, still-visible suggestion bubble.
+    private func showWordAlternatives(automatic: Bool = false) {
         guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return }
         // A selected word: offer words that fit in its place instead.
         let llama = router.current
-        if let element = AccessibilityBridge.focusedElement(),
+        if !automatic, let element = AccessibilityBridge.focusedElement(),
            let selection = AccessibilityBridge.selection(of: element) {
             let word = selection.selected.trimmingCharacters(in: .whitespacesAndNewlines)
             if !word.isEmpty, !word.contains("\n"), word.split(separator: " ").count <= 3 {
@@ -585,32 +605,34 @@ final class Engine: ObservableObject {
             }
         }
         alternativesReplaceSelection = false
-        let caretRect = AccessibilityBridge.focusedElement()
-            .flatMap { AccessibilityBridge.caretRect(of: $0) }
+        let caretRect = AccessibilityBridge.caretRect(of: origin.element)
         var initial: [String] = []
-        if lastReqOrigin.map(ContentAccessPolicy.isCurrent) == true, let suggestion = currentSuggestion,
-           let first = suggestion.split(whereSeparator: { $0 == " " || $0 == "\n" }).first {
-            initial.append(String(first))
+        if let anchor = suggestionAnchor, anchor.origin.matchesSurface(origin),
+           let suggestion = visibleSuggestion, let first = suggestion.split(whereSeparator: \.isWhitespace).first {
+            initial = [String(first)] + anchor.alternatives
         }
-        if let result = router.current.lastResult {
-            // The decoder's runner-up first words, already scored against the context.
-            initial += result.alternatives.map { $0.text.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !initial.contains($0) }
+        if automatic {
+            guard let bubble = overlay.bubbleFrame, caretRect != nil else { return }
+            alternatives.show(candidates: initial, caretRect: caretRect, avoidingBubble: bubble)
+            return
         }
-        guard !initial.isEmpty || lastReqOrigin.map(ContentAccessPolicy.isCurrent) == true else { return }
-        alternatives.show(candidates: initial.isEmpty ? ["…"] : initial, caretRect: caretRect)
+        let partial = String(buffer.reversed().prefix { $0.isLetter }.reversed())
+        guard !initial.isEmpty || partial.count >= 3 else { return }
+        alternatives.show(candidates: initial.isEmpty ? [AlternativesController.placeholder] : initial,
+                          caretRect: caretRect)
         let gen = alternatives.currentGeneration
 
-        // Mid-word dictionary completion joins asynchronously.
-        let partial = String(buffer.reversed().prefix { $0.isLetter }.reversed())
+        // Mid-word dictionary completion joins an explicitly requested list.
         if partial.count >= 3 {
             Task { [weak self] in
                 guard let self, ContentAccessPolicy.isCurrent(origin) else { return }
-                if let word = await SpellChecker.shared.completion(
-                    for: partial, language: self.settings.autocorrectLanguage) {
-                    guard ContentAccessPolicy.isCurrent(origin) else { return }
+                let word = await SpellChecker.shared.completion(for: partial, language: self.settings.autocorrectLanguage)
+                guard ContentAccessPolicy.isCurrent(origin), gen == self.alternatives.currentGeneration else { return }
+                if let word, word.count > partial.count {
                     self.alternatives.addCandidate(String(word.dropFirst(partial.count)),
                                                    forGeneration: gen, caretRect: caretRect)
+                } else if self.alternatives.candidates == [AlternativesController.placeholder] {
+                    self.alternatives.hide()
                 }
             }
         }
@@ -657,18 +679,38 @@ final class Engine: ObservableObject {
     /// Insert a chosen alternative word (accept-word bookkeeping included).
     private func insertAlternative(_ word: String) {
         guard let origin = ContentAccessPolicy.current() else { discardSensitiveState(); return }
-        alternatives.hide()
-        overlay.hide()
-        session.clear()
-        let toInsert = word + (settings.includeTrailingSpace ? " " : "")
+        let anchor = suggestionAnchor
         let insertPolicy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
+        guard let field = currentFieldText(in: origin, policy: insertPolicy), !field.hasSelection else {
+            clearSuggestion()
+            return
+        }
+        let visible = visibleSuggestion
+        if let anchor, let visible {
+            guard anchor.origin.matchesSurface(origin), field.input == anchor.before, field.afterCursor == anchor.after
+            else { clearSuggestion(); return }
+            if visible.split(whereSeparator: \.isWhitespace).first.map(String.init) == word {
+                alternatives.hide()
+                _ = acceptCurrent(whole: false)
+                return
+            }
+            session.dismiss(before: anchor.before, after: anchor.after)
+        }
+        clearSuggestion()
+        let toInsert = PredictionText.alternative(word, visible: visible, before: field.input,
+                                                 after: field.afterCursor, trailingSpace: settings.includeTrailingSpace)
+        guard !toInsert.isEmpty else { return }
         let baselineLen = AccessibilityBridge.textLength(of: origin.element)
         DispatchQueue.main.async {
             guard ContentAccessPolicy.isCurrent(origin) else { self.discardSensitiveState(); return }
             self.markEdit()
             self.dropPendingEdits()   // text changed other than by typing
             self.noteAcceptedWriting(in: origin)
-            self.buffer += TextInserter.transformed(toInsert, options: insertPolicy.insertion)
+            let inserted = TextInserter.transformed(toInsert, options: insertPolicy.insertion)
+            self.buffer += inserted
+            if let anchor, anchor.origin.matchesSurface(origin) {
+                self.session.didInsert(inserted, before: anchor.before, after: anchor.after)
+            }
             Statistics.shared.recordAccepted(wordCount: 1)
             TextInserter.insert(toInsert, policy: insertPolicy)
             self.hostBaselineLen = baselineLen
@@ -783,6 +825,7 @@ final class Engine: ObservableObject {
                 self.observedInputOrigin = nil
                 if !chars.isEmpty || isDeletion || keyCode == 9 {   // V can paste text with no Unicode keystroke
                     self.trackWriting(in: origin)
+                    self.writingDraft?.latest = nil
                 }
                 self.beforeEditDelivered(in: origin)
                 self.recordKeystroke(chars: chars, isDeletion: isDeletion, at: timestamp)
@@ -807,15 +850,20 @@ final class Engine: ObservableObject {
             MainActor.assumeIsolated { self.isHotKeyManaged(keyCode: keyCode, flags: flags) }
         }
         HotKeyCenter.shared.onPress = { binding in self.handleHotKey(binding) }
-        HotKeyCenter.shared.onConflict = { binding in
+        HotKeyCenter.shared.onConflict = { [weak self] binding in
             // Say so once instead of failing silently: without its hotkey TabType
             // can't act on that key.
-            let window = AccessibilityBridge.focusedElement().flatMap { ContextReader.windowRect(of: $0) }
-            self.overlay.showHUD(text: "\(binding.displayString) is used by another app's shortcut — choose another key in TabType Settings ▸ Shortcuts",
-                                 windowRect: window)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-                guard let self, self.currentSuggestion == nil else { return }
-                self.overlay.hide()
+            // Don't change hotkey registrations inside setActive's own loop.
+            DispatchQueue.main.async {
+                guard let self, self.isRunning else { return }
+                let window = AccessibilityBridge.focusedElement().flatMap { ContextReader.windowRect(of: $0) }
+                self.clearSuggestion()
+                self.overlay.showNotice(text: "\(binding.displayString) is in use. Choose another key in TabType Settings → Shortcuts.",
+                                        windowRect: window)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+                    guard let self, self.currentSuggestion == nil else { return }
+                    self.overlay.hide()
+                }
             }
         }
     }
@@ -828,14 +876,16 @@ final class Engine: ObservableObject {
     private func desiredHotKeys() -> Set<KeyBinding> {
         var keys = Set([settings.toggleKey, settings.forceActivateKey, settings.appPauseKey,
                         settings.wordAlternativesKey].filter(\.isSet))
-        if currentSuggestion != nil || inlineCommand.isActive {
-            let tabDisabled = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId()).disableTabKey
+        let visible = visibleSuggestion != nil
+        if visible || inlineCommand.isActive {
+            let origin = suggestionAnchor?.origin ?? activeSurface
+            let tabDisabled = AppPolicyStore.policy(forBundleId: origin?.bundleId, host: origin?.host).disableTabKey
             for key in [settings.acceptWordKey, settings.acceptAllKey] where key.isSet {
                 if tabDisabled && key.keyCode == 48 { continue }
                 keys.insert(key)
                 // ⌥ + the key sends the plain key on (a real Tab with a ghost up).
                 let option = CGEventFlags.maskAlternate.rawValue
-                if currentSuggestion != nil, key.modifiers & option == 0 {
+                if visible, key.modifiers & option == 0 {
                     keys.insert(KeyBinding(keyCode: key.keyCode, modifiers: key.modifiers | option))
                 }
             }
@@ -846,7 +896,10 @@ final class Engine: ObservableObject {
             keys.insert(KeyBinding(keyCode: 125, modifiers: 0))
         }
         if alternatives.isActive {
-            for code in [18, 19, 20, 21, 53] { keys.insert(KeyBinding(keyCode: code, modifiers: 0)) }
+            keys.insert(KeyBinding(keyCode: 53, modifiers: 0))
+            for (index, code) in [18, 19, 20, 21].enumerated() where alternatives.candidate(at: index + 1) != nil {
+                keys.insert(KeyBinding(keyCode: code, modifiers: 0))
+            }
         }
         return keys
     }
@@ -859,8 +912,17 @@ final class Engine: ObservableObject {
     /// The tap ignores these: they're acted on only through hotkeys, so a key the
     /// app also received is never acted on twice.
     private func isHotKeyManaged(keyCode: Int64, flags: CGEventFlags) -> Bool {
-        let shortcuts = [settings.acceptWordKey, settings.acceptAllKey, settings.dismissKey, settings.toggleKey,
-                         settings.forceActivateKey, settings.appPauseKey, settings.wordAlternativesKey]
+        let suggestionKeys = [settings.acceptWordKey, settings.acceptAllKey, settings.dismissKey]
+        if suggestionKeys.contains(where: { $0.matches(keyCode: keyCode, flags: flags) }) {
+            // An unclaimed Tab or Escape reaches the host. Cancel a pending
+            // placement so it can't appear at the old location afterwards.
+            if !HotKeyCenter.shared.isRegistered(keyCode: keyCode, flags: flags),
+               currentSuggestion != nil || inFlight != nil || debounceWork != nil {
+                clearSuggestion()
+            }
+            return true
+        }
+        let shortcuts = [settings.toggleKey, settings.forceActivateKey, settings.appPauseKey, settings.wordAlternativesKey]
         if shortcuts.contains(where: { $0.matches(keyCode: keyCode, flags: flags) }) { return true }
         return HotKeyCenter.shared.isRegistered(keyCode: keyCode, flags: flags)
     }
@@ -950,8 +1012,12 @@ final class Engine: ObservableObject {
         }
         // Dismiss.
         if settings.dismissKey.matches(keyCode: keyCode, flags: flags) {
-            if inlineCommand.isActive || currentSuggestion != nil {
-                if inlineCommand.isActive { inlineCommand.cancel() }
+            if inlineCommand.isActive || visibleSuggestion != nil {
+                if inlineCommand.isActive {
+                    inlineCommand.cancel()
+                } else if let anchor = suggestionAnchor, anchor.origin.matchesSurface(origin) {
+                    session.dismiss(before: anchor.before, after: anchor.after)
+                }
                 clearSuggestion()
                 if settings.escapeBehavior == "pause" {
                     pausedUntil = Date().addingTimeInterval(5)   // brief pause after Esc
@@ -975,6 +1041,16 @@ final class Engine: ObservableObject {
         if origin.isConversation, origin.conversation == nil,
            Self.isChatNavigation(keyCode: keyCode, flags: flags) {
             resetConversationContext()
+            return .passthrough
+        }
+        // Undo is processed by the host. Read the resulting field on the
+        // next edit instead of applying a guessed deletion to our local copy.
+        if keyCode == kVK_ANSI_Z, flags.intersection(KeyBinding.relevantMask) == .maskCommand {
+            session.noteDeletion()
+            dropPendingEdits()
+            clearSuggestion()
+            writingDraft?.latest = nil
+            scheduleWritingRead(in: origin)
             return .passthrough
         }
         // Navigation / editing keys that invalidate a shown suggestion but pass through.
@@ -1059,6 +1135,7 @@ final class Engine: ObservableObject {
 
         // Maintain fallback buffer.
         if isDeletion {
+            session.noteDeletion()
             if !buffer.isEmpty { buffer.removeLast() }
         } else {
             buffer += chars
@@ -1071,21 +1148,18 @@ final class Engine: ObservableObject {
                 AccessibilityBridge.focusedElement().flatMap { AccessibilityBridge.caretRect(of: $0) }
             })
         if commandActive {
-            router.cancelInFlight()
-            overlay.hide()
-            session.clear()
-            debounceWork?.cancel()
+            clearSuggestion()
             return
         }
 
         // Type-through: when the user types exactly what the ghost predicts, keep
         // the suggestion and shrink it in place instead of killing and regenerating
         // it — stable, instant, and zero model calls for matching keystrokes.
-        if !isDeletion, currentSuggestion != nil, let remainder = session.typeThrough(chars) {
+        if !isDeletion, let previous = currentSuggestion, let remainder = session.typeThrough(chars) {
             advanceSuggestionAnchor(by: chars)
             // Move the ghost past the typed characters right away (their width in
             // the field's font); the settled caret then confirms the position.
-            if !overlay.advance(typed: chars, remainder: remainder) { overlay.hide() }
+            if !overlay.isShowing(previous) || !overlay.advance(typed: chars, remainder: remainder) { overlay.hide() }
             presentWhenSettled(suggestion: remainder, isNewSuggestion: false, allowWrap: shownAllowWrap)
             return
         }
@@ -1145,8 +1219,10 @@ final class Engine: ObservableObject {
             Statistics.shared.record(.heldForRemainder)
             return
         }
+        if isNewSuggestion { awaitingFirstPaint = true }
         let pendingPresentation = session.ghost
-        let policy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
+        guard let origin = suggestionAnchor?.origin else { clearSuggestion(); return }
+        let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
         // Electron bounds lag ~0.3s after the last keystroke; 0.4s matches the
         // observed Cotypist timing, with the occupancy/ink-band guards as backstop.
         // The settle time is a DEADLINE, not a wait: the caret is ready as soon as
@@ -1188,7 +1264,7 @@ final class Engine: ObservableObject {
                 return
             }
             // Retry plan: no caret from the app yet — ask again (40 / 80 / 160ms)
-            // before settling for the pill.
+            // before deciding whether the suggestion can be shown.
             if caretRect == nil, retries < 3, element != nil {
                 let delay = 0.04 * Double(1 << retries)
                 retries += 1
@@ -1321,16 +1397,24 @@ final class Engine: ObservableObject {
 
     private var labsTimer: DispatchWorkItem?
 
-    /// "Show alternative suggestions after a pause": the picker opens by itself
-    /// when the user leaves a suggestion up without typing.
+    /// An idle inline suggestion must stay inline, even with Labs enabled.
     private func scheduleAlternativesAfterPause(for suggestion: String) {
-        guard settings.alternativesAfterDelay else { return }
+        guard settings.alternativesAfterDelay, overlay.isShowingBubble,
+              let anchor = suggestionAnchor, let ghost = session.ghost else { return }
         labsTimer?.cancel()
         let typedAt = lastKeystrokeAt
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.currentSuggestion == suggestion, self.lastKeystrokeAt == typedAt,
-                  !self.alternatives.isActive else { return }
-            self.showWordAlternatives()
+            guard let self, self.settings.alternativesAfterDelay, self.overlay.isShowingBubble,
+                  self.visibleSuggestion == suggestion, self.session.ghost == ghost,
+                  self.lastKeystrokeAt == typedAt, !self.alternatives.isActive,
+                  ContentAccessPolicy.isCurrent(anchor.origin) else { return }
+            let policy = AppPolicyStore.policy(forBundleId: anchor.origin.bundleId, host: anchor.origin.host)
+            guard let field = self.currentFieldText(in: anchor.origin, policy: policy),
+                  !field.hasSelection, field.input == anchor.before, field.afterCursor == anchor.after,
+                  SuggestionPresentation.resolve(line: CaretLine(after: field.afterCursor), hasCaret: true,
+                    hasSelection: false, style: policy.suggestionDisplayStyle ?? self.settings.suggestionDisplayStyle,
+                    mirror: policy.textMirror) == .bubble else { return }
+            self.showWordAlternatives(automatic: true)
         }
         labsTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + settings.labsDelay, execute: work)
@@ -1555,8 +1639,8 @@ final class Engine: ObservableObject {
         if !settings.didShowGoogleDocsHint,
            let host = origin.host, WebsiteRule.matches(host: host, rule: "docs.google.com"), !ctx.hasAccessibleText {
             settings.didShowGoogleDocsHint = true
-            overlay.showHUD(text: "Google Docs: turn on View ▸ Show accessibility (⌘⌥Z) to get suggestions",
-                            windowRect: ctx.focused.flatMap { ContextReader.windowRect(of: $0) })
+            overlay.showNotice(text: "In Google Docs, turn on View → Show accessibility (⌘⌥Z) to get suggestions.",
+                               windowRect: ctx.focused.flatMap { ContextReader.windowRect(of: $0) })
             DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in
                 guard let self, self.currentSuggestion == nil else { return }
                 self.overlay.hide()
@@ -1592,7 +1676,7 @@ final class Engine: ObservableObject {
         // Code editors: only sidebar chat inputs, never the main editor.
         guard allowedByChatPanelPolicy(policy, element: ctx.focused, bundleId: bundleId) else { return }
 
-        if !forceNextPrediction, !policy.allowsMidLine, !ctx.afterCursor.isEmpty { return }
+        if !forceNextPrediction, !policy.allowsMidLine, CaretLine(after: ctx.afterCursor) != .clear { return }
         if PredictionText.splitsWord(before: ctx.input, after: ctx.afterCursor) { return }
 
         // Read the cache once, after the input gates. The final query can
@@ -1633,8 +1717,7 @@ final class Engine: ObservableObject {
             documentStart: ctx.documentStart,
             screenIsConversation: screen?.source == .accessibility,
             screenRevision: screen?.revision,
-            maxWords: (PowerMonitor.shared.onBattery && settings.batteryShorterCompletions)
-                ? AppSettings.shorterWords(for: settings.completionLength) : settings.maxWords)
+            maxWords: settings.maxWords(for: policy, onBattery: PowerMonitor.shared.onBattery))
         applyWriterContext(&req, appName: frontApp, policy: policy)
         req.windowTitle = ctx.windowTitle
         req.fieldPlaceholder = ctx.placeholder
@@ -1643,7 +1726,8 @@ final class Engine: ObservableObject {
         req.writingScope = writingScope(for: origin)
         if !forceNextPrediction, req == lastPredictedRequest { return }
         // Allow type-through reuse only when everything except the typed prefix matches.
-        if let running = inFlight, req.extends(running.request) {
+        let onDemand = forceNextPrediction
+        if !onDemand, let running = inFlight, req.extends(running.request) {
             deferredWhileInFlight = true
             return
         }
@@ -1685,7 +1769,8 @@ final class Engine: ObservableObject {
             Statistics.shared.record(.requested)
             let raw = await engine.complete(req)
             guard self.inFlight?.id == id, ContentAccessPolicy.isCurrent(origin) else { return }
-            self.handlePredictionResult(raw: raw, req: req, origin: origin, policy: policy, startedAt: startedAt)
+            self.handlePredictionResult(raw: raw, req: req, origin: origin, policy: policy,
+                                        onDemand: onDemand, startedAt: startedAt)
         }
     }
 
@@ -1734,7 +1819,7 @@ final class Engine: ObservableObject {
     /// after-cursor duplicate trim, staleness/remainder/repeat checks via the
     /// session, then presentation.
     private func handlePredictionResult(raw: String?, req: CompletionRequest, origin: ContentAccessPolicy.Snapshot,
-                                        policy: AppPolicy, startedAt: DispatchTime) {
+                                        policy: AppPolicy, onDemand: Bool, startedAt: DispatchTime) {
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000
         if settings.verboseLog {
             Log.shared.debug("engine.predict_raw_model_output_pre_post_processing")
@@ -1767,7 +1852,8 @@ final class Engine: ObservableObject {
             suggestion = tail
             requestedInput = fresh.input
         }
-        switch session.evaluate(suggestion, requestedInput: requestedInput, currentInput: fresh.input) {
+        switch session.evaluate(suggestion, requestedInput: requestedInput, currentInput: fresh.input,
+                                afterCursor: fresh.afterCursor, onDemand: onDemand) {
         case .present:
             break
         case .stale(let rekick):
@@ -1785,6 +1871,9 @@ final class Engine: ObservableObject {
         case .repeatOfAccepted:
             Statistics.shared.record(.rejectedRepeatAccepted)
             return
+        case .corrected:
+            Statistics.shared.record(.rejectedCorrection)
+            return
         case .empty:
             return
         }
@@ -1795,10 +1884,12 @@ final class Engine: ObservableObject {
         let allowWrap = req.afterCursor.isEmpty
         // Placement resolves inside the settle gate: presentation waits for a
         // typing pause and reads the caret THEN (mid-burst reads are stale).
-        suggestionAnchor = SuggestionAnchor(origin: origin, before: requestedInput, after: req.afterCursor)
+        // Keep first-word choices tied to this prediction until typing or acceptance.
+        let choices = requestedInput == req.beforeCursor ? router.current.lastResult?.alternatives.map(\.text) ?? [] : []
+        suggestionAnchor = SuggestionAnchor(origin: origin, before: requestedInput, after: req.afterCursor,
+                                            alternatives: choices)
         presentWhenSettled(suggestion: suggestion, isNewSuggestion: true, allowWrap: allowWrap)
         startLookahead(after: suggestion, input: requestedInput, request: req, origin: origin)
-        scheduleAlternativesAfterPause(for: suggestion)
     }
 
     /// Compute the continuation of `input + suggestion` while `suggestion` is shown.
@@ -1837,17 +1928,17 @@ final class Engine: ObservableObject {
     private func advanceSuggestionAnchor(by text: String) {
         if let before = suggestionAnchor?.before {
             suggestionAnchor?.before = String((before + text).suffix(expectedLimit))
+            suggestionAnchor?.alternatives = []
         }
     }
 
-    /// Display the suggestion: inline ghost text when we have precise caret bounds,
-    /// otherwise a HUD pill anchored to the focused window (Electron/Catalyst apps).
+    /// The text ahead decides whether a bubble is appropriate. A slow caret
+    /// or a failed inline layout must never change the requested presentation.
     private func present(suggestion: String, inlineCaret: CGRect?, windowRect: CGRect?,
                          policy: AppPolicy? = nil, isNewSuggestion: Bool = true,
                          allowWrap: Bool = false) {
         guard let origin = ContentAccessPolicy.current(), let anchor = suggestionAnchor,
-              anchor.origin.generation == origin.generation, anchor.origin.matchesSurface(origin),
-              (AccessibilityBridge.selectedTextRange(of: origin.element)?.length ?? 0) == 0 else {
+              anchor.origin.generation == origin.generation, anchor.origin.matchesSurface(origin) else {
             clearSuggestion()
             return
         }
@@ -1864,33 +1955,33 @@ final class Engine: ObservableObject {
         shownAllowWrap = allowWrap
         guard let presentation = session.ghost else { return }
         let editAt = lastKeystrokeAt
-        let displayStyle = settings.suggestionDisplayStyle
+        let displayStyle = policy.suggestionDisplayStyle ?? settings.suggestionDisplayStyle
+        let shortcut = settings.acceptHint(tabDisabled: policy.disableTabKey)
         let appearanceRevision = overlay.appearanceRevision
         let canPaint: () -> Bool = { [weak self] in
             guard let self else { return false }
             guard self.session.ghost == presentation, self.lastKeystrokeAt == editAt,
-                  self.settings.suggestionDisplayStyle == displayStyle,
+                  (policy.suggestionDisplayStyle ?? self.settings.suggestionDisplayStyle) == displayStyle,
                   self.overlay.appearanceRevision == appearanceRevision else {
                 Statistics.shared.record(.discardedStalePaint)
                 return false
             }
             return ContentAccessPolicy.isCurrent(origin)
         }
-        let element = origin.element
-        let mode = SuggestionOverlay.presentationMode(
-            hasCaret: inlineCaret != nil,
-            noTextAhead: AccessibilityBridge.caretHasNoTextAhead(of: element),
-            hasSelection: (AccessibilityBridge.selectedRange(of: element)?.length ?? 0) > 0,
-            laggyCaret: policy.laggyCaret, style: displayStyle)
-        if mode == .hidden {
-            Statistics.shared.record(.suppressedSelection)
+        let selection = AccessibilityBridge.selectedTextRange(of: origin.element)
+        let hasSelection = (selection?.length ?? 0) > 0
+        let line = AccessibilityBridge.caretLine(of: origin.element, selection: selection)
+        let mode = SuggestionPresentation.resolve(line: line, hasCaret: inlineCaret != nil,
+                                                  hasSelection: hasSelection, style: displayStyle,
+                                                  mirror: policy.textMirror)
+        guard mode != .hidden else {
+            Statistics.shared.record(hasSelection ? .suppressedSelection : .inlineUnavailable)
             clearSuggestion()
             return
         }
-        if isNewSuggestion { Statistics.shared.recordShown() }
         // Text mirror (per-app opt-in): preview the line + suggestion in a
         // floating mirror instead of placing ghost text in the field.
-        if policy.textMirror {
+        if mode == .mirror {
             let element = AccessibilityBridge.focusedElement()
             let anchor = element.flatMap { AccessibilityBridge.elementFrame(of: $0) }
                 ?? inlineCaret.map { CGRect(x: $0.minX - 200, y: $0.minY, width: 400, height: $0.height) }
@@ -1898,19 +1989,21 @@ final class Engine: ObservableObject {
             let before = expectedInput
                 ?? element.flatMap { AccessibilityBridge.textBeforeCaret(of: $0, maxChars: 120) } ?? ""
             let line = String(before.split(separator: "\n", omittingEmptySubsequences: false).last ?? "")
-            if let anchor {
-                overlay.showMirror(typedTail: line, suggestion: suggestion, fieldRect: anchor,
-                                   opacity: settings.ghostOpacity)
-            } else {
-                overlay.showHUD(text: suggestion, windowRect: windowRect,
-                                shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
-            }
+            guard let anchor else { clearSuggestion(); return }
+            overlay.showMirror(typedTail: line, suggestion: suggestion, fieldRect: anchor,
+                               opacity: settings.ghostOpacity, shortcut: shortcut)
+            if !overlay.isShowing(suggestion) { clearSuggestion() }
             return
         }
-        if mode == .bubble, let caret = inlineCaret {
-            if isNewSuggestion { Statistics.shared.record(.separatePreview) }
+        if mode == .bubble || mode == .window {
             lastPaintedCaret = nil
-            overlay.showBubble(text: suggestion, above: caret)
+            if let caret = inlineCaret {
+                overlay.showBubble(text: suggestion, above: caret, shortcut: shortcut)
+            } else {
+                overlay.showHUD(text: suggestion, windowRect: windowRect, shortcut: shortcut)
+            }
+            guard overlay.isShowing(suggestion) else { clearSuggestion(); return }
+            if isNewSuggestion { Statistics.shared.record(.separatePreview) }
             return
         }
         if var caretRect = inlineCaret {
@@ -1969,48 +2062,41 @@ final class Engine: ObservableObject {
                 guard let self, canPaint() else { return }
                 // A capture/font fit may finish after the host has moved its
                 // caret. Recheck the live insertion point at the final draw.
-                let freshCaret = AccessibilityBridge.caretRect(of: origin.element)
-                let freshMode = SuggestionOverlay.presentationMode(
-                    hasCaret: freshCaret != nil,
-                    noTextAhead: AccessibilityBridge.caretHasNoTextAhead(of: origin.element),
-                    hasSelection: (AccessibilityBridge.selectedRange(of: origin.element)?.length ?? 0) > 0,
-                    laggyCaret: policy.laggyCaret, style: displayStyle)
-                if freshMode == .hidden {
-                    Statistics.shared.record(.suppressedSelection)
+                let current = AccessibilityBridge.selectedTextRange(of: origin.element)
+                guard current == selection,
+                      AccessibilityBridge.caretLine(of: origin.element, selection: current) == .clear,
+                      let freshCaret = AccessibilityBridge.caretRect(of: origin.element),
+                      Self.sameCaret(self.normalizedLineHeight(freshCaret)
+                        .offsetBy(dx: 0, dy: policy.verticalOffset), rect) else {
+                    Statistics.shared.record(.discardedStalePaint)
                     self.clearSuggestion()
-                    return
-                }
-                let freshAnchor = freshCaret.map {
-                    self.normalizedLineHeight($0).offsetBy(dx: 0, dy: policy.verticalOffset)
-                }
-                guard freshMode == .inline, let freshAnchor, Self.sameCaret(freshAnchor, rect) else {
-                    Statistics.shared.record(.separatePreview)
-                    self.lastPaintedCaret = nil
-                    if let freshCaret {
-                        self.overlay.showBubble(text: suggestion, above: freshCaret)
-                    } else {
-                        self.overlay.showHUD(text: suggestion, windowRect: windowRect,
-                                             shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
-                    }
                     return
                 }
                 let probe = GhostAppearanceProbe.shared
                 let sample = style?.color == nil ? probe.current(origin: origin, revision: appearanceRevision) : nil
-                let shown = self.overlay.showInline(
-                    text: suggestion, at: rect, font: useFont,
-                    opacity: self.settings.ghostOpacity,
-                    color: fieldColor ?? (policy.greySuggestion ? nil : sample?.textColor),
-                    background: sample?.backgroundColor,
-                    maxRightX: boxRight, fieldRect: fieldRect, leftX: leftX,
-                    baseline: baseline)
-                if !shown {
-                    // No room for even a couple of characters inline — HUD pill.
-                    self.overlay.showHUD(text: suggestion, windowRect: windowRect,
-                                         shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
-                } else if style?.color == nil, sample == nil, self.settings.useScreenshotAppearance {
+                let shown = SuggestionPresentation.showFittingPrefix(of: suggestion) { prefix in
+                    self.overlay.showInline(
+                        text: prefix, at: rect, font: useFont, opacity: self.settings.ghostOpacity,
+                        color: fieldColor ?? (policy.greySuggestion ? nil : sample?.textColor),
+                        background: sample?.backgroundColor, maxRightX: boxRight, fieldRect: fieldRect,
+                        leftX: leftX, baseline: baseline, shortcut: shortcut) {
+                            // Synchronize what Tab can accept before the visibility
+                            // callback registers shortcuts or starts a timer.
+                            if prefix != suggestion {
+                                self.lookahead = nil
+                                self.session.register(prefix, isNew: false)
+                            }
+                        }
+                }
+                guard shown else {
+                    Statistics.shared.record(.inlineUnavailable)
+                    self.clearSuggestion()
+                    return
+                }
+                if style?.color == nil, sample == nil, self.settings.useScreenshotAppearance {
                     Task { [weak self] in
                         guard canPaint(), let sample = await probe.refresh(
-                            caretRect: freshCaret ?? rect, origin: origin, revision: appearanceRevision),
+                            caretRect: freshCaret, origin: origin, revision: appearanceRevision),
                               let self, canPaint(), self.settings.useScreenshotAppearance else { return }
                         self.overlay.updateInlineColors(
                             color: fieldColor ?? (policy.greySuggestion ? nil : sample.textColor),
@@ -2043,7 +2129,7 @@ final class Engine: ObservableObject {
             // Final occupancy check: AX caret geometry sometimes lies (stale
             // selection index, wrong y on wrapped lines in Electron) — before
             // painting inline, look at the actual PIXELS where the ghost would go.
-            // Occupied → retry once at a freshly-read caret; still occupied → HUD.
+            // Occupied → retry once at a freshly-read caret, then leave the line clear.
             // Unknown → trust AX.
             // Skipped when AX vouches for the caret: nothing follows it in the text,
             // the app reports its text style, and the caret has moved off where it
@@ -2063,9 +2149,9 @@ final class Engine: ObservableObject {
                     return CGRect(x: rect.maxX + 2, y: rect.minY + 2,
                                   width: width, height: max(rect.height - 4, 6))
                 }
-                func checkOccupied(_ rect: CGRect) async -> Bool? {
-                    guard let strip = stripRight(of: rect) else { return nil }
-                    return await GhostAppearanceProbe.hasTextPixels(in: strip)
+                @MainActor func checkOccupied(_ rect: CGRect) async -> Bool? {
+                    guard self.settings.useScreenshotAppearance, let strip = stripRight(of: rect) else { return nil }
+                    return await GhostAppearanceProbe.hasTextPixels(in: strip, origin: origin)
                 }
                 var target = anchored
                 var occupied = trustedCaret ? false : await checkOccupied(target)
@@ -2081,19 +2167,15 @@ final class Engine: ObservableObject {
                     occupied = await checkOccupied(target)
                     guard canPaint() else { return }
                     if occupied == true {
-                        // Never paint a ghost over real pixels; the HUD pill is
-                        // anchored to the window, so it can't overlap the text.
-                        Log.shared.debug("engine.placement_strip_still_occupied_showing_hud_pill_instead")
+                        // Occupied pixels alone are not evidence of a word.
                         Statistics.shared.record(.occupiedFallback)
-                        self.overlay.showHUD(text: suggestion, windowRect: windowRect,
-                                             shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
+                        self.clearSuggestion()
                         return
                     }
                 }
 
                 // The left strip of real text, for measuring the baseline.
-                let leftStrip = CGRect(x: max(0, target.minX - 180), y: target.minY - 3,
-                                       width: min(170, target.minX), height: target.height + 6)
+                let leftStrip = GhostAppearanceProbe.inkStrip(caret: target, window: origin.windowFrame)
 
                 // Best: the app told us its font and colour. Paint now; measure this
                 // field's baseline once from the real glyphs and correct if needed.
@@ -2121,8 +2203,8 @@ final class Engine: ObservableObject {
                             return
                         }
                     }
-                    guard self.baselineAdjust[fitKey] == nil,
-                          let band = await GhostAppearanceProbe.inkBand(in: leftStrip),
+                    guard self.baselineAdjust[fitKey] == nil, let leftStrip,
+                          let band = await GhostAppearanceProbe.inkBand(in: leftStrip, origin: origin),
                           canPaint() else { return }
                     let bandHeight = band.bottom - band.top
                     guard bandHeight >= 6, bandHeight <= target.height + 2 else { return }
@@ -2150,7 +2232,8 @@ final class Engine: ObservableObject {
                 // Last resort: size and baseline from the real text's ink band.
                 var useFont = font
                 var probedBaseline: CGFloat?
-                if let band = await GhostAppearanceProbe.inkBand(in: leftStrip) {
+                if self.settings.useScreenshotAppearance, let leftStrip,
+                   let band = await GhostAppearanceProbe.inkBand(in: leftStrip, origin: origin) {
                     guard canPaint() else { return }
                     let bandHeight = band.bottom - band.top
                     // Taller than the caret's line box: the strip caught more than
@@ -2170,8 +2253,7 @@ final class Engine: ObservableObject {
                 paint(target, useFont, probedBaseline)
             }
         } else {
-            overlay.showHUD(text: suggestion, windowRect: windowRect,
-                            shortcut: self.settings.acceptHint(tabDisabled: policy.disableTabKey))
+            clearSuggestion()
         }
     }
 
@@ -2202,7 +2284,7 @@ final class Engine: ObservableObject {
         }
 
         guard let anchor = suggestionAnchor, anchor.origin.generation == origin.generation,
-              anchor.origin.matchesSurface(origin), currentSuggestion != nil else { return false }
+              anchor.origin.matchesSurface(origin), visibleSuggestion != nil else { return false }
         let insertPolicy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
         guard let field = currentFieldText(in: origin, policy: insertPolicy) else { return false }
         guard !field.hasSelection, field.input == anchor.before, field.afterCursor == anchor.after else {
@@ -2227,11 +2309,12 @@ final class Engine: ObservableObject {
         var continuationRequest: CompletionRequest?
         if remainder.isEmpty, let ahead = lookahead, ahead.after.hasSuffix(accepted),
            ahead.input == suggestionAnchor?.before,
-           let text = ahead.text, !text.isEmpty {
+           let text = ahead.text,
+           session.evaluate(text, requestedInput: ahead.input, currentInput: ahead.input) == .present {
             next = text
             continuationRequest = ahead.request
             session.register(text, isNew: true)
-            Statistics.shared.recordShown()
+            awaitingFirstPaint = true
             Log.shared.debug("engine.predict")
         }
         let shownNext = next ?? remainder
@@ -2275,6 +2358,7 @@ final class Engine: ObservableObject {
             self.buffer += inserted
             self.recordKeystroke(chars: inserted, isDeletion: false, at: Engine.uptimeNow())
             TextInserter.insert(toInsert, policy: insertPolicy)
+            self.session.didInsert(inserted, before: anchor.before, after: anchor.after)
             let wordCount = inserted.split(whereSeparator: \.isWhitespace).count
             Statistics.shared.recordAccepted(wordCount: max(wordCount, inserted.isEmpty ? 0 : 1))
             if let next {
@@ -2364,6 +2448,7 @@ final class Engine: ObservableObject {
         router.current.clearRecent()
         ScreenContextProvider.shared.discardHistory()
         clearSuggestion()
+        session.resetField()
     }
 
     /// `keepGeneration`: typing ahead — let a running generation finish so its
@@ -2385,6 +2470,7 @@ final class Engine: ObservableObject {
         lookahead = nil
         pendingPlacement = nil
         suggestionAnchor = nil
+        awaitingFirstPaint = false
         session.clear()
         hostExpectedLen = nil
         alternatives.hide()

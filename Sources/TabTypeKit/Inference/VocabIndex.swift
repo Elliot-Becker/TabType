@@ -14,6 +14,9 @@ public final class VocabIndex: @unchecked Sendable {
     public let blocked: [Bool]
     /// Tokens that end generation outright (EOS/EOT/end-of-turn).
     public let endOfGeneration: [Bool]
+    /// Used to sum the probability of ending a visible word. Compute once
+    /// per model so a beam step never has to rescan the token strings.
+    let wordBoundaryMask: [Float]
     /// Generable token ids grouped by their first byte.
     private let byFirstByte: [[TokenID]]
 
@@ -24,9 +27,14 @@ public final class VocabIndex: @unchecked Sendable {
         self.blocked = blocked
         self.endOfGeneration = endOfGeneration
         var buckets = [[TokenID]](repeating: [], count: 256)
-        for (id, piece) in pieces.enumerated() where !blocked[id] {
+        var boundaries = [Float](repeating: 0, count: pieces.count)
+        for (id, piece) in pieces.enumerated() {
+            if endOfGeneration[id] { boundaries[id] = 1 }
+            guard !blocked[id] else { continue }
+            if Self.startsWithWhitespace(piece) || Self.containsNewline(piece) { boundaries[id] = 1 }
             if let first = piece.first { buckets[Int(first)].append(TokenID(id)) }
         }
+        self.wordBoundaryMask = boundaries
         self.byFirstByte = buckets
     }
 
@@ -44,11 +52,19 @@ public final class VocabIndex: @unchecked Sendable {
     }
 
     public func startsWithWhitespace(_ id: TokenID) -> Bool {
-        guard let b = pieces[Int(id)].first else { return false }
+        Self.startsWithWhitespace(pieces[Int(id)])
+    }
+
+    private static func startsWithWhitespace(_ piece: [UInt8]) -> Bool {
+        guard let b = piece.first else { return false }
         return b == 0x20 || b == 0x0A || b == 0x09 || b == 0x0D
     }
 
     public func containsNewline(_ id: TokenID) -> Bool {
-        pieces[Int(id)].contains(0x0A) || pieces[Int(id)].contains(0x0D)
+        Self.containsNewline(pieces[Int(id)])
+    }
+
+    private static func containsNewline(_ piece: [UInt8]) -> Bool {
+        piece.contains(0x0A) || piece.contains(0x0D)
     }
 }

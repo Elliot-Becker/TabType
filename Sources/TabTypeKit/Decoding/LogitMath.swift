@@ -7,6 +7,29 @@ public enum LogitMath {
     /// log Σ exp(logit) over the whole vocabulary, skipping blocked tokens (nil:
     /// include everything, so end-of-text mass lowers every other probability).
     public static func logSumExp(_ logits: Logits, blocked: [Bool]?, scratch: inout [Float]) -> Float {
+        let (peak, total) = scaledMass(logits, scratch: &scratch)
+        var sum = total
+        // Blocked tokens (control/EOG markers) are rare; subtract their mass.
+        if let blocked {
+            for i in logits.values.indices where blocked[i] { sum -= scratch[i] }
+        }
+        return peak + log(max(sum, .leastNormalMagnitude))
+    }
+
+    /// At the word cap, all endings of the same word have identical visible
+    /// text. Sum them in the existing softmax buffer, including endings outside
+    /// the beam. A token that continues the word contributes only to the total.
+    static func beamScores(_ logits: Logits, boundaryMask: [Float]?, scratch: inout [Float])
+        -> (normalizer: Float, logBoundary: Double?) {
+        let (peak, total) = scaledMass(logits, scratch: &scratch)
+        let norm = peak + log(max(total, .leastNormalMagnitude))
+        guard let boundaryMask else { return (norm, nil) }
+        var endings: Float = 0
+        vDSP_dotpr(scratch, 1, boundaryMask, 1, &endings, vDSP_Length(logits.values.count))
+        return (norm, log(min(1, Double(endings) / Double(total))))
+    }
+
+    private static func scaledMass(_ logits: Logits, scratch: inout [Float]) -> (peak: Float, total: Float) {
         let values = logits.values
         let n = values.count
         if scratch.count < n { scratch = [Float](repeating: 0, count: n) }
@@ -21,11 +44,7 @@ public enum LogitMath {
         }
         var sum: Float = 0
         vDSP_sve(scratch, 1, &sum, vDSP_Length(n))
-        // Blocked tokens (control/EOG markers) are rare; subtract their mass.
-        if let blocked {
-            for i in 0..<n where blocked[i] { sum -= scratch[i] }
-        }
-        return maxValue + log(max(sum, .leastNormalMagnitude))
+        return (maxValue, sum)
     }
 
     /// log Σ exp(logit) over just `ids`.

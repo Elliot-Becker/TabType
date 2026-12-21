@@ -4,6 +4,70 @@ import XCTest
 final class SuggestionSessionTests: XCTestCase {
     private let defaults = SuggestionSession.AcceptOptions()
 
+    func testCorrectionOnlyStopsTheRejectedWordAtItsOriginalPosition() {
+        var session = SuggestionSession()
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let context = String(repeating: "An earlier line 👋🏾. ", count: 15) + "Meet in"
+        session.register(" town tonight", isNew: true)
+        session.dismiss(before: context, after: ".", now: timestamp)
+        XCTAssertNil(session.ghost)
+        func result(_ text: String, typed: String = "", after: String = ".", elapsed: Double = 2,
+                    requested: Bool = false) -> SuggestionSession.Verdict {
+            let input = context + typed
+            return session.evaluate(text, requestedInput: input, currentInput: input,
+                                    afterCursor: after, onDemand: requested,
+                                    now: timestamp.addingTimeInterval(elapsed))
+        }
+        XCTAssertEqual(result(" town tomorrow"), .corrected)
+        XCTAssertEqual(result("wn!", typed: " to"), .corrected)
+        XCTAssertEqual(result("town"), .present)
+        XCTAssertEqual(result("tal", typed: " to"), .present)
+        XCTAssertEqual(result(" town", after: "?"), .present)
+        XCTAssertEqual(result(" town", elapsed: 15), .present)
+        XCTAssertEqual(result(" town", requested: true), .present)
+        XCTAssertEqual(result(" town", typed: " the park"), .present)
+    }
+
+    func testOnlyRecentDeletedInsertionsProvideFeedbackAndFieldResetForgetsIt() {
+        var session = SuggestionSession()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let input = "Call after "
+        let accepted = "lunch today"
+        session.register(accepted, isNew: true)
+        let original = session.ghost
+        _ = session.accept(whole: true, options: defaults, now: start)
+        session.didInsert(accepted, before: input, after: "", now: start)
+        let partial = input + "lunch to"
+        func suffix() -> SuggestionSession.Verdict {
+            session.evaluate("day", requestedInput: partial, currentInput: partial,
+                             now: start.addingTimeInterval(5))
+        }
+        XCTAssertEqual(suffix(), .present)
+        session.noteDeletion(now: start.addingTimeInterval(2))
+        session.clear()
+        XCTAssertEqual(suffix(), .corrected)
+        session.resetField()
+        XCTAssertEqual(suffix(), .present)
+        XCTAssertEqual(session.evaluate(accepted, requestedInput: input, currentInput: input,
+                                        now: start.addingTimeInterval(2)), .present)
+        session.register(accepted, isNew: true)
+        XCTAssertNotEqual(original, session.ghost)
+        session.didInsert(accepted, before: input, after: "", now: start)
+        session.noteDeletion(now: start.addingTimeInterval(9))
+        XCTAssertEqual(session.evaluate("lunch", requestedInput: input, currentInput: input,
+                                        now: start.addingTimeInterval(10)), .present)
+    }
+
+    func testOnDemandNeverOverridesSelectionOfAProtectedRemainderOrStaleText() {
+        var session = SuggestionSession()
+        session.register("green tea", isNew: true)
+        _ = session.accept(whole: false, options: defaults)
+        XCTAssertEqual(session.evaluate("tea", requestedInput: "green", currentInput: "green", onDemand: true), .held)
+        session.clear()
+        XCTAssertEqual(session.evaluate("tea", requestedInput: "green", currentInput: "blue", onDemand: true),
+                       .stale(rekick: true))
+    }
+
     func testDeferredPaintCannotSurviveDismissalAndIdenticalTextReturning() {
         var s = SuggestionSession()
         s.register("ional", isNew: true)

@@ -5,7 +5,7 @@ import SwiftUI
 import TabTypeKit
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = AppSettings.shared
     private let llamaModels = LlamaModelManager.shared
     private lazy var engine = Engine(settings: settings)
@@ -13,8 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
     private var updateMenu: UpdateMenuController?
-    private var settingsWindow: NSWindow?
-    private var onboardingWindow: NSWindow?
+    private let windows = WorkspaceWindows { NSApp.setActivationPolicy(.accessory) }
     private var trustTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
 
@@ -85,15 +84,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        let windows = [onboardingWindow, settingsWindow].compactMap { $0 }
-        if !windows.contains(where: { $0.isVisible && !$0.isMiniaturized }),
-           let minimized = windows.first(where: \.isMiniaturized) {
-            presentWindow(minimized)
-        } else if !flag {
-            if AccessibilityBridge.isTrusted() { openDashboard() } else { showOnboarding() }
-        }
-        return true
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        // A visible suggestion panel doesn't count as an open workspace.
+        if let window = windows.windowToReopen { presentWindow(window) }
+        else if AccessibilityBridge.isTrusted() { openDashboard() }
+        else { showOnboarding() }
+        return false
     }
 
     private var launchedAsLoginItem: Bool {
@@ -136,6 +132,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// The model must be freed before exit: ggml aborts if Metal resources are
     /// still alive when the process tears down.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !windows.isQuitting else { return .terminateLater }
+        statusMenu.cancelTracking()
+        windows.closeForQuit()
         Task { @MainActor in
             await llamaModels.shutdown()
             NSApp.reply(toApplicationShouldTerminate: true)
@@ -335,32 +334,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func showWorkspace(_ pane: SettingsPane) {
-        SettingsNavigator.shared.pendingSection = pane
-        if settingsWindow == nil {
-            let view = SettingsView().environmentObject(settings).environmentObject(llamaModels)
-                .environmentObject(engine)
-            let window = SettingsWindow.make(rootView: view)
-            window.delegate = self
-            settingsWindow = window
+        guard !windows.isQuitting else { return }
+        if let window = windows.workspace {
+            SettingsNavigator.shared.pendingSection = pane
+            presentWindow(window)
+            return
         }
-        if let settingsWindow { presentWindow(settingsWindow) }
+        let view = SettingsView(initialPane: pane).environmentObject(settings)
+            .environmentObject(llamaModels).environmentObject(engine)
+        let window = SettingsWindow.make(rootView: view)
+        windows.workspace = window
+        presentWindow(window)
     }
 
     @objc private func showOnboarding() {
-        if onboardingWindow == nil {
+        guard !windows.isQuitting else { return }
+        if windows.welcome == nil {
             let view = OnboardingView(
                 onGrant: { AccessibilityBridge.requestTrust() },
                 onGrantScreen: { _ = ScreenContextProvider.shared.requestPermission() },
                 onDone: { [weak self] in
-                    self?.onboardingWindow?.close()
                     self?.showWorkspace(.setup)
+                    self?.windows.welcome?.close()
                 }
             ).environmentObject(settings)
-            let window = SettingsWindow.welcome(rootView: view)
-            window.delegate = self
-            onboardingWindow = window
+            windows.welcome = SettingsWindow.welcome(rootView: view)
         }
-        if let onboardingWindow { presentWindow(onboardingWindow) }
+        if let welcome = windows.welcome { presentWindow(welcome) }
     }
 
     private func presentWindow(_ window: NSWindow) {
@@ -382,17 +382,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func quit() {
         NSApp.terminate(nil)
-    }
-
-    // MARK: - NSWindowDelegate
-
-    func windowWillClose(_ notification: Notification) {
-        guard let closed = notification.object as? NSWindow else { return }
-        if closed === onboardingWindow { onboardingWindow = nil }
-        let otherWindowIsOpen = [onboardingWindow, settingsWindow].compactMap { $0 }.contains {
-            $0 !== closed && ($0.isVisible || $0.isMiniaturized)
-        }
-        if !otherWindowIsOpen { NSApp.setActivationPolicy(.accessory) }
     }
 
     // MARK: - Permission polling

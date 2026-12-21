@@ -16,14 +16,18 @@ public struct RetrievalHint: Equatable, Sendable {
     /// Fraction of matching samples that agree on the first word.
     public var agreement: Double
     public var origin: Origin = .unscoped
+    /// Ranking can use a majority phrase. Without model confirmation, stop
+    /// before the first word not shared by every matching document.
+    var unanimousWords = Int.max
 
     /// A long, unanimous scoped match can fill in when the model would show nothing.
     public func reliableFallback(maxWords: Int) -> String? {
+        let limit = min(maxWords, unanimousWords)
         guard origin == .conversation || origin == .app, support >= 2, agreement == 1,
-              matchedCharacters >= (origin == .conversation ? 18 : 22), maxWords > 0,
+              matchedCharacters >= (origin == .conversation ? 18 : 22), limit > 0,
               !text.contains(SecretSanitizer.placeholder),
               !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              let end = text.split(whereSeparator: \.isWhitespace).prefix(maxWords).last?.endIndex else { return nil }
+              let end = text.split(whereSeparator: \.isWhitespace).prefix(limit).last?.endIndex else { return nil }
         return String(text[..<end])
     }
 }
@@ -34,35 +38,40 @@ public struct RetrievalHint: Equatable, Sendable {
 /// in the original casing.
 public final class SuffixIndex: @unchecked Sendable {
     private let text: [UInt8]      // normalized, original casing; documents joined by 0x01
-    private let lower: [UInt8]     // ASCII-lowercased copy, same length
+    private let lower: [UInt8]     // ASCII-lowercased search copy, line breaks folded to spaces
     private let suffixes: [Int32]
-    private let documentStarts: [Int]
+    private let documents: [(start: Int, updated: Date?)]
     private static let separator: UInt8 = 0x01
+    private static let lineBreak: UInt8 = 0x0A
     /// Comparisons look at most this many bytes; queries are shorter.
     private static let compareLength = 64
 
     public var isEmpty: Bool { suffixes.isEmpty }
     public var byteCount: Int { text.count }
 
-    public init(documents: [String]) {
+    public convenience init(documents: [String]) {
+        self.init(entries: documents.map { ($0, nil) })
+    }
+
+    init(entries: [(text: String, updated: Date?)]) {
         var bytes: [UInt8] = []
-        var starts: [Int] = []
-        for doc in documents {
-            let normalized = Self.normalize(doc)
+        var starts: [(start: Int, updated: Date?)] = []
+        for entry in entries {
+            let normalized = Self.normalize(entry.text)
             guard normalized.count >= 4 else { continue }
-            starts.append(bytes.count)
+            starts.append((bytes.count, entry.updated))
             bytes += normalized
             bytes.append(Self.separator)
         }
-        documentStarts = starts
+        documents = starts
         text = bytes
-        lower = bytes.map(Self.asciiLower)
+        lower = bytes.map(Self.searchByte)
         let lowerCopy = lower
         // Queries start at a word boundary. Index only those positions to avoid
         // matching inside another word and to keep long writing histories cheap.
-        var order = bytes.indices.filter { i in
-            bytes[i] != Self.separator && bytes[i] != 0x20
-                && (i == 0 || bytes[i - 1] == Self.separator || bytes[i - 1] == 0x20)
+        var order = lowerCopy.indices.filter { i in
+            lowerCopy[i] != Self.separator && lowerCopy[i] != 0x20
+                && (i == 0 || lowerCopy[i - 1] == Self.separator || lowerCopy[i - 1] == 0x20)
         }.map(Int32.init)
         lowerCopy.withUnsafeBufferPointer { buf in
             let n = buf.count
@@ -109,33 +118,52 @@ public final class SuffixIndex: @unchecked Sendable {
         return nil
     }
 
+    /// A split vote on a specific prefix must not turn into a confident result
+    /// from a shorter suffix, another app, or older imported writing.
+    enum RankedMatch {
+        case conflict
+        case candidate(RetrievalHint)
+
+        func hint(from origin: RetrievalHint.Origin) -> RetrievalHint? {
+            guard case .candidate(var hint) = self else { return nil }
+            hint.origin = origin
+            return hint
+        }
+    }
+
     /// Ranks one sample per document, in order of recency (the caller sorts the
     /// input documents), and only extends past the first word when samples agree.
     func rankedContinuation(after typed: String, minimumMatch: Int, maxWords: Int,
-                            minimumSupport: Int = 1) -> RetrievalHint? {
+                            minimumSupport: Int = 1) -> RankedMatch? {
         guard maxWords > 0 else { return nil }
         for pattern in patterns(after: typed, minimumMatch: minimumMatch) {
             var latestByDocument: [Int: (offset: Int, text: String)] = [:]
-            for i in matches(pattern) {
-                let start = Int(suffixes[i])
-                let end = start + pattern.count
-                let document = documentIndex(containing: start)
-                guard end > (latestByDocument[document]?.offset ?? -1),
-                      let text = continuationText(from: end, maxWords: maxWords) else { continue }
-                latestByDocument[document] = (end, text)
+            for spelling in Self.apostropheVariants(pattern) {
+                for i in matches(spelling) {
+                    let start = Int(suffixes[i])
+                    let end = start + spelling.count
+                    let document = documentIndex(containing: start)
+                    guard end > (latestByDocument[document]?.offset ?? -1),
+                          let text = continuationText(from: end, maxWords: maxWords) else { continue }
+                    latestByDocument[document] = (end, text)
+                }
             }
-            let units = latestByDocument.map { document, match in
-                Sample(document: document, text: match.text)
-            }
-            let groups = Dictionary(grouping: units, by: { firstWordKey($0.text) })
-            guard let winners = Self.majority(in: groups.values, sampleCount: units.count) else { continue }
+            guard !latestByDocument.isEmpty else { continue }
             let matched = String(decoding: pattern, as: UTF8.self).count
+            // A generic app fallback in a chat and very short matches require
+            // independent majority evidence, even after a recent change.
+            let required = max(minimumSupport, matched < 10 ? 2 : 1)
+            let units = latestByDocument.map { document, match in
+                Sample(document: document, updated: required == 1 ? documents[document].updated : nil, text: match.text)
+            }
+            guard let winners = Self.winningGroup(units, at: 0) else { return .conflict }
             // Short matches in chat can help with frequent phrases. A single
             // example needs more typed context before it can bias the model.
-            guard winners.count >= max(minimumSupport, matched < 10 ? 2 : 1) else { continue }
+            guard winners.count >= required else { continue }
             let phrase = Self.phrase(from: winners, matched: matched, maxWords: maxWords)
-            return RetrievalHint(text: phrase, matchedCharacters: matched, support: winners.count,
-                                 agreement: Double(winners.count) / Double(units.count))
+            return .candidate(RetrievalHint(text: phrase.text, matchedCharacters: matched, support: winners.count,
+                                            agreement: Double(winners.count) / Double(units.count),
+                                            unanimousWords: phrase.unanimousWords))
         }
         return nil
     }
@@ -144,42 +172,78 @@ public final class SuffixIndex: @unchecked Sendable {
 
     private struct Sample {
         let document: Int
+        let updated: Date?
         let text: String
         let words: [Substring]
 
-        init(document: Int, text: String) {
+        init(document: Int, updated: Date?, text: String) {
             self.document = document
+            self.updated = updated
             self.text = text
             words = text.split(separator: " ")
         }
+
+        func key(at index: Int) -> String? {
+            guard index < words.count else { return nil }
+            return (index == 0 && text.hasPrefix(" ") ? " " : "") + words[index].lowercased()
+        }
     }
 
-    private static func phrase(from winners: [Sample], matched: Int, maxWords: Int) -> String {
+    private static func phrase(from winners: [Sample], matched: Int, maxWords: Int) -> (text: String, unanimousWords: Int) {
         if let only = winners.first, winners.count == 1 {
             let limit = matched >= 18 ? maxWords : min(2, maxWords)
-            return (only.text.hasPrefix(" ") ? " " : "") + only.words.prefix(limit).joined(separator: " ")
+            return ((only.text.hasPrefix(" ") ? " " : "") + only.words.prefix(limit).joined(separator: " "), 0)
         }
         var prefix = winners
         var wordCount = 1
+        var unanimousWords = 1
         while wordCount < maxWords {
-            let groups = Dictionary(grouping: prefix.filter { $0.words.count > wordCount },
-                                    by: { $0.words[wordCount].lowercased() })
-            guard let next = majority(in: groups.values, sampleCount: prefix.count), next.count >= 2 else { break }
+            guard let next = winningGroup(prefix, at: wordCount), next.count >= 2 else { break }
             prefix = next
             wordCount += 1
+            if prefix.count == winners.count { unanimousWords = wordCount }
         }
         // Pick casing from the newest document that used the winning phrase.
-        guard let newest = prefix.max(by: { $0.document < $1.document }) else { return "" }
-        return (newest.text.hasPrefix(" ") ? " " : "") + newest.words.prefix(wordCount).joined(separator: " ")
+        guard let newest = prefix.max(by: { $0.document < $1.document }) else { return ("", 0) }
+        let phrase = (newest.text.hasPrefix(" ") ? " " : "") + newest.words.prefix(wordCount).joined(separator: " ")
+        return (phrase, unanimousWords)
     }
 
-    private static func majority(in groups: Dictionary<String, [Sample]>.Values, sampleCount: Int) -> [Sample]? {
-        groups.first { $0.count > sampleCount / 2 }
+    /// A new habit can break a tie or a one-vote deficit after two independently
+    /// dated uses in a row. Never inflate the support or agreement reported to
+    /// the decoder. One-offs, tied timestamps and undated imports keep the vote.
+    private static func winningGroup(_ samples: [Sample], at index: Int) -> [Sample]? {
+        let groups = Dictionary(grouping: samples, by: { $0.key(at: index) })
+        let majority = groups.first { $0.key != nil && $0.value.count > samples.count / 2 }?.value
+        guard samples.count >= 4,
+              let newest = samples.max(by: { $0.document < $1.document }),
+              let date = newest.updated, let key = newest.key(at: index),
+              let recent = groups[key], recent.count == samples.count / 2,
+              let lastOther = samples.lazy.filter({ $0.key(at: index) != key }).compactMap(\.updated).max()
+        else { return majority }
+        let repeated = recent.contains { sample in
+            guard let earlier = sample.updated else { return false }
+            return lastOther < earlier && earlier < date
+        }
+        return repeated ? recent : majority
+    }
+
+    /// macOS can convert straight apostrophes to curly ones per app. Search
+    /// both spellings before backing off, preserving the author's actual bytes.
+    private static func apostropheVariants(_ pattern: ArraySlice<UInt8>) -> [ArraySlice<UInt8>] {
+        guard pattern.contains(0x27) || pattern.contains(0xE2) else { return [pattern] }
+        let text = String(decoding: pattern, as: UTF8.self)
+        var variants = [pattern]
+        for spelling in [text.replacingOccurrences(of: "'", with: "’"), text.replacingOccurrences(of: "’", with: "'")]
+            where spelling != text && spelling.utf8.count <= compareLength {
+            variants.append(Array(spelling.utf8)[...])
+        }
+        return variants
     }
 
     private func patterns(after typed: String, minimumMatch: Int) -> [ArraySlice<UInt8>] {
         guard !suffixes.isEmpty else { return [] }
-        let query = Self.normalize(typed).map(Self.asciiLower)
+        let query = Self.normalize(typed).map(Self.searchByte)
         let first = max(0, query.count - Self.compareLength)
         let last = query.count - max(1, minimumMatch)
         guard first <= last else { return [] }
@@ -195,10 +259,10 @@ public final class SuffixIndex: @unchecked Sendable {
 
     private func documentIndex(containing offset: Int) -> Int {
         var low = 0
-        var high = documentStarts.count
+        var high = documents.count
         while low < high {
             let mid = (low + high) / 2
-            if documentStarts[mid] <= offset { low = mid + 1 } else { high = mid }
+            if documents[mid].start <= offset { low = mid + 1 } else { high = mid }
         }
         return low - 1
     }
@@ -228,7 +292,7 @@ public final class SuffixIndex: @unchecked Sendable {
         var inWord = false
         var lastWordEnd = start
         let limit = min(text.count, start + 192)
-        while end < limit, text[end] != Self.separator {
+        while end < limit, text[end] != Self.separator, text[end] != Self.lineBreak {
             let isSpace = text[end] == 0x20
             if isSpace, inWord {
                 lastWordEnd = end
@@ -238,7 +302,7 @@ public final class SuffixIndex: @unchecked Sendable {
             inWord = !isSpace
             end += 1
         }
-        if end == limit, end < text.count, text[end] != 0x20, text[end] != Self.separator {
+        if end == limit, end < text.count, text[end] != 0x20, text[end] != Self.separator, text[end] != Self.lineBreak {
             end = lastWordEnd
         }
         guard end > start else { return nil }
@@ -262,6 +326,9 @@ public final class SuffixIndex: @unchecked Sendable {
         for character in s.precomposedStringWithCanonicalMapping {
             if character.isWhitespace {
                 if !lastSpace { out.append(0x20) }
+                // Match through a line break the author already typed, but never
+                // flatten a following line into a single-line suggestion.
+                if character.isNewline, !out.isEmpty { out[out.count - 1] = lineBreak }
                 lastSpace = true
             } else if character != "\u{01}" {
                 out += character.utf8
@@ -271,5 +338,8 @@ public final class SuffixIndex: @unchecked Sendable {
         return out
     }
 
-    static func asciiLower(_ b: UInt8) -> UInt8 { (b >= 65 && b <= 90) ? b + 32 : b }
+    private static func searchByte(_ b: UInt8) -> UInt8 {
+        if b == lineBreak { return 0x20 }
+        return (b >= 65 && b <= 90) ? b + 32 : b
+    }
 }

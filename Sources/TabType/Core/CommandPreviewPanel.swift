@@ -33,8 +33,8 @@ final class CommandPreviewPanel {
         render(items, spacing: 10, caretRect: caretRect)
     }
 
-    func showAlternatives(_ words: [String], caretRect: CGRect?) {
-        guard !words.isEmpty else { hide(); return }
+    func showAlternatives(_ words: [String], caretRect: CGRect?, avoiding bubble: CGRect? = nil) -> Bool {
+        guard !words.isEmpty else { hide(); return false }
         var items: [NSView] = []
         for (index, word) in words.enumerated() {
             if word != AlternativesController.placeholder {
@@ -44,7 +44,7 @@ final class CommandPreviewPanel {
             name.frame.size.width = min(name.frame.width, 120)
             items.append(name)
         }
-        render(items, spacing: 6, caretRect: caretRect)
+        return render(items, spacing: 6, caretRect: caretRect, avoiding: bubble)
     }
 
     func showEmojiCandidates(_ candidates: [Emoji], selectedIndex: Int, caretRect: CGRect?) {
@@ -83,7 +83,9 @@ final class CommandPreviewPanel {
         return field
     }
 
-    private func render(_ items: [NSView], spacing: CGFloat, caretRect: CGRect?) {
+    @discardableResult
+    private func render(_ items: [NSView], spacing: CGFloat, caretRect: CGRect?,
+                        avoiding bubble: CGRect? = nil) -> Bool {
         content.subviews.forEach { $0.removeFromSuperview() }
         let height = max(34, (items.map { $0.frame.height }.max() ?? 0) + 10)
         let inset: CGFloat = height > 36 ? 6 : 11
@@ -97,10 +99,12 @@ final class CommandPreviewPanel {
         let (anchor, visible) = NSScreen.typingArea(for: caretRect)
         let fallback = CGRect(x: visible.midX - size.width / 2, y: visible.minY + 140, width: 0, height: 0)
         let frame = FloatingPlacement.frame(size: size, near: anchor ?? fallback, in: visible)
+        if let bubble, frame.intersects(bubble) || frame.width < size.width { hide(); return false }
         background.frame = CGRect(origin: .zero, size: frame.size)
         content.frame = background.frame
         panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
+        return panel.isVisible
     }
 
     func hide() {

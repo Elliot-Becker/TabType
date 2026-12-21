@@ -43,6 +43,8 @@ public struct SuggestionSession: Sendable {
         case held
         /// Just regenerates what was accepted a moment ago.
         case repeatOfAccepted
+        /// Tries to put back a word the writer dismissed or just deleted.
+        case corrected
         case empty
     }
 
@@ -50,7 +52,75 @@ public struct SuggestionSession: Sendable {
     private var presentationCounter: UInt64 = 0
     private var lastAccepted: (text: String, at: Date)?
 
+    /// One field only. No additions to saved writing, the model prompt or logs.
+    /// A negative signal is useful while editing the same word, not in a later
+    /// sentence that happens to contain the word.
+    private struct Edit: Sendable {
+        let left: String
+        let right: String
+        let text: String
+        let at: Date
+
+        init(before: String, after: String, text: String, at: Date) {
+            left = String(before.suffix(80))
+            right = String(after.prefix(80))
+            self.text = String(text.prefix(160))
+            self.at = at
+        }
+
+        func repeats(_ suggestion: String, before: String, after: String, now: Date) -> Bool {
+            guard (0..<15).contains(now.timeIntervalSince(at)), !left.isEmpty,
+                  after.prefix(80) == right,
+                  let anchor = before.suffix(left.count + text.count).range(of: left, options: .backwards)
+            else { return false }
+            let retained = before[anchor.upperBound...]
+            guard text.hasPrefix(retained), retained.count < text.count else { return false }
+            // A partial backspace in "after lu|nch" and an Escape followed by
+            // typing "lu" both reject "nch". Allow a different completion.
+            let remaining = text.dropFirst(retained.count)
+            // "in" + "to" and "in" + " to" are different edits.
+            guard remaining.first?.isWhitespace == suggestion.first?.isWhitespace else { return false }
+            func firstWord(_ value: Substring) -> String {
+                let word = value.drop(while: \.isWhitespace).prefix { !$0.isWhitespace }
+                return String(word.reversed().drop(while: { ".,!?;:…".contains($0) }).reversed()).lowercased()
+            }
+            let rejected = firstWord(remaining)
+            return !rejected.isEmpty && rejected == firstWord(suggestion[...])
+        }
+    }
+    private var insertion: Edit?
+    private var rejected: Edit?
+
     public init() {}
+
+    /// Only called for an explicit dismissal of a visible completion.
+    public mutating func dismiss(before: String, after: String, now: Date = Date()) {
+        if let ghost {
+            rejected = Edit(before: before, after: after, text: ghost.text, at: now)
+            insertion = nil
+        }
+        clear()
+    }
+
+    /// Record what was actually sent to the host, including insertion transforms.
+    public mutating func didInsert(_ text: String, before: String, after: String, now: Date = Date()) {
+        insertion = Edit(before: before, after: after, text: text, at: now)
+    }
+
+    public mutating func noteDeletion(now: Date = Date()) {
+        guard let insertion else { return }
+        if (0..<8).contains(now.timeIntervalSince(insertion.at)) { rejected = insertion }
+        self.insertion = nil
+    }
+
+    /// Invalidate pending paints and all feedback when leaving a field. Keep
+    /// the monotonic presentation counter so an old paint cannot match a new one.
+    public mutating func resetField() {
+        clear()
+        lastAccepted = nil
+        rejected = nil
+        insertion = nil
+    }
 
     public var text: String? { ghost?.text }
     public var isProtectingRemainder: Bool { ghost?.isRemainder == true }
@@ -101,10 +171,14 @@ public struct SuggestionSession: Sendable {
     /// Decide what to do with a prediction made for `requestedInput` when the field
     /// now holds `currentInput`.
     public func evaluate(_ suggestion: String, requestedInput: String, currentInput: String,
-                         now: Date = Date()) -> Verdict {
+                         afterCursor: String = "", onDemand: Bool = false, now: Date = Date()) -> Verdict {
         guard suggestion.contains(where: { !$0.isWhitespace }) else { return .empty }
         if requestedInput != currentInput { return .stale(rekick: !isProtectingRemainder) }
         if isProtectingRemainder { return .held }
+        if onDemand { return .present }
+        if rejected?.repeats(suggestion, before: currentInput, after: afterCursor, now: now) == true {
+            return .corrected
+        }
         if let accepted = lastAccepted, now.timeIntervalSince(accepted.at) < 3,
            suggestion.trimmingCharacters(in: .whitespaces) == accepted.text.trimmingCharacters(in: .whitespaces) {
             return .repeatOfAccepted

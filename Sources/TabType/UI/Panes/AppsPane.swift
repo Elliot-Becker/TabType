@@ -253,10 +253,14 @@ private struct TriStatePicker: View {
 
 private struct AppOverrideDetail: View {
     let app: AppsSettingsView.RunningApp
+    @EnvironmentObject private var settings: AppSettings
     @Binding var override: AppOverride
     @State private var confirmingReset = false
 
     private var resolved: AppPolicy { AppPolicyStore.policy(forBundleId: app.id) }
+    private var usesInlineText: Bool {
+        !resolved.textMirror && (resolved.suggestionDisplayStyle ?? settings.suggestionDisplayStyle) != .separatePreview
+    }
 
     private func optionalFlag(_ key: WritableKeyPath<AppOverride, Bool?>) -> Binding<Bool> {
         Binding(get: { override[keyPath: key] ?? false },
@@ -286,9 +290,9 @@ private struct AppOverrideDetail: View {
                 }
             }
             if !AppPolicyStore.isProtected(app.id) {
-                if !resolved.terminalAgentOnly { context }
                 suggestions
-                appearance
+                if !resolved.terminalAgentOnly { context }
+                appearance.disabled(!usesInlineText)
                 troubleshooting
                 SettingsSection("Custom instructions") {
                     TextField("Use concise, technical language in this app.", text: $override.customInstructions, axis: .vertical)
@@ -359,16 +363,39 @@ private struct AppOverrideDetail: View {
         }
     }
 
+    private var displayChoices: [(AppOverride.DisplayChoice, String)] {
+        var choices: [(AppOverride.DisplayChoice, String)] = [
+            (.inherit, "Default (\(settings.suggestionDisplayStyle.title))")
+        ]
+        choices += SuggestionDisplayStyle.allCases.map { (.style($0), $0.title) }
+        choices.append((.mirror, "Text mirror"))
+        return choices
+    }
+
     private var suggestions: some View {
         SettingsSection("Suggestions") {
             SettingsRow("Prediction style") {
-                SettingsChoice("Prediction style", selection: Binding(
-                    get: { override.predictionStyle.flatMap(PredictionStyle.init(rawValue:))?.rawValue ?? "default" },
-                    set: { override.predictionStyle = $0 == "default" ? nil : $0 }
-                ), options: [("default", "Default")] + PredictionStyle.allCases.map { ($0.rawValue, $0.rawValue.capitalized) })
+                SettingsChoice("Prediction style", selection: Binding<PredictionStyle?>(
+                    get: { override.predictionStyle.flatMap(PredictionStyle.init(rawValue:)) },
+                    set: { override.predictionStyle = $0?.rawValue }
+                ), options: [(nil, "Default (\(settings.predictionStyle.rawValue.capitalized))")]
+                    + PredictionStyle.allCases.map { ($0, $0.rawValue.capitalized) })
+            }
+            SettingsRow("Suggestion length") {
+                SettingsChoice("Suggestion length", selection: Binding<CompletionLength?>(
+                    get: { override.completionLength.flatMap(CompletionLength.init(rawValue:)) },
+                    set: { override.completionLength = $0?.rawValue }
+                ), options: [(nil, "Default (up to \(settings.maxWords) words)")]
+                    + CompletionLength.allCases.map { ($0, $0.title) })
+                    .accessibilityIdentifier("apps.suggestionLength")
+            }
+            SettingsRow("Suggestion display", detail: resolved.textMirror
+                        ? "The preview shows the current line alongside the suggestion." : nil) {
+                SettingsChoice("Suggestion display", selection: $override.displayChoice, options: displayChoices)
+                    .accessibilityIdentifier("apps.suggestionDisplay")
             }
             TriStatePicker(title: "Mid-line suggestions", value: $override.midLineEnabled,
-                           detail: "Suggest text when more text follows the cursor.")
+                           detail: "Offer a suggestion when a word follows the cursor on the same line.")
             TriStatePicker(title: "Autocorrect", value: $override.autocorrectEnabled)
             TriStatePicker(title: "Tab key", value: $override.disableTabKey,
                            detail: "Reserve Tab for indenting or moving between fields.",
@@ -377,7 +404,7 @@ private struct AppOverrideDetail: View {
     }
 
     private var appearance: some View {
-        SettingsSection("Appearance") {
+        SettingsSection("Inline appearance") {
             SettingsRow("Ghost text size") {
                 HStack(spacing: 6) {
                     Slider(value: Binding(
@@ -406,9 +433,6 @@ private struct AppOverrideDetail: View {
 
     private var troubleshooting: some View {
         SettingsSection("Troubleshooting") {
-            Toggle(isOn: optionalFlag(\.textMirror)) {
-                SettingDescription(title: "Use a text mirror", detail: "Show the current line and suggestion in a floating preview.")
-            }
             Toggle(isOn: optionalFlag(\.ignoreSizeThresholds)) {
                 SettingDescription(title: "Suggest in small fields", detail: "Include search boxes and other short fields.")
             }
