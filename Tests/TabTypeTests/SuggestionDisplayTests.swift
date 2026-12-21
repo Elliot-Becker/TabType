@@ -30,9 +30,12 @@ final class SuggestionDisplayTests: XCTestCase {
 
     func testMissingOrInvalidCaretCannotCreateAnAutomaticBubble() {
         let text = "A👍🏽é"
-        for location in [-1, 2, 3, text.utf16.count + 1, NSNotFound] {
-            XCTAssertEqual(CaretLine(text: text, selection: NSRange(location: location, length: 0)), .unknown)
+        for location in [-1, 2, 3, 4, text.utf16.count + 1, NSNotFound] {
+            XCTAssertEqual(CaretLine(text: text, selection: NSRange(location: location, length: 0)), .unknown,
+                           "UTF-16 offset \(location)")
         }
+        XCTAssertEqual(CaretLine(text: "Ae\u{301}z", selection: NSRange(location: 2, length: 0)), .unknown)
+        XCTAssertEqual(CaretLine(text: text, selection: NSRange(location: 5, length: 0)), .word)
         for length in [1, -1] {
             XCTAssertEqual(CaretLine(text: text, selection: NSRange(location: 0, length: length)), .unknown)
         }
@@ -60,6 +63,15 @@ final class SuggestionDisplayTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    func testInvisibleEditorMarkersCannotCreateBlankSuggestions() {
+        for text in ["", "\t ", " \u{200B}\u{FEFF}", "\u{200D}\u{FE0F}", "\u{0000}"] {
+            XCTAssertFalse(SuggestionPresentation.hasVisibleText(text))
+        }
+        for text in ["…", "👩🏽‍💻", " café", "\u{200B}next"] {
+            XCTAssertTrue(SuggestionPresentation.hasVisibleText(text))
         }
     }
 

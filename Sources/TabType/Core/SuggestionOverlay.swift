@@ -260,7 +260,7 @@ final class SuggestionOverlay {
                     fieldRect: CGRect? = nil, leftX: CGFloat? = nil,
                     baseline: CGFloat? = nil, shortcut: String? = nil,
                     willShow: () -> Void = {}) -> Bool {
-        guard let panel, text.contains(where: { !$0.isWhitespace }),
+        guard let panel, SuggestionPresentation.hasVisibleText(text),
               !text.contains(where: \.isNewline), caretRect.height > 0 else { hide(); return false }
         let (_, visible) = NSScreen.typingArea(for: caretRect)
         let primaryHeight = NSScreen.primaryHeight
@@ -413,7 +413,7 @@ final class SuggestionOverlay {
     /// Only the user's already-typed mirror context may be shortened. Always
     /// reserve room for the effective shortcut and wrap the *entire* insertion.
     private func showPreview(text: String, at preview: Preview, shortcut: String?, typedTail: String = "") {
-        guard let panel, text.contains(where: { !$0.isWhitespace }) else { hide(); return }
+        guard let panel, SuggestionPresentation.hasVisibleText(text) else { hide(); return }
         resetPreview()
         let rect: CGRect?
         var maxWidth: CGFloat = 680
