@@ -1884,8 +1884,8 @@ final class Engine: ObservableObject {
         let allowWrap = req.afterCursor.isEmpty
         // Placement resolves inside the settle gate: presentation waits for a
         // typing pause and reads the caret THEN (mid-burst reads are stale).
-        // Capture the first-word choices before speculative decoding changes lastResult.
-        let choices = router.current.lastResult?.alternatives.map(\.text) ?? []
+        // Keep first-word choices tied to this prediction until typing or acceptance.
+        let choices = requestedInput == req.beforeCursor ? router.current.lastResult?.alternatives.map(\.text) ?? [] : []
         suggestionAnchor = SuggestionAnchor(origin: origin, before: requestedInput, after: req.afterCursor,
                                             alternatives: choices)
         presentWhenSettled(suggestion: suggestion, isNewSuggestion: true, allowWrap: allowWrap)
@@ -2129,7 +2129,7 @@ final class Engine: ObservableObject {
             // Final occupancy check: AX caret geometry sometimes lies (stale
             // selection index, wrong y on wrapped lines in Electron) — before
             // painting inline, look at the actual PIXELS where the ghost would go.
-            // Occupied → retry once at a freshly-read caret; still occupied → HUD.
+            // Occupied → retry once at a freshly-read caret, then leave the line clear.
             // Unknown → trust AX.
             // Skipped when AX vouches for the caret: nothing follows it in the text,
             // the app reports its text style, and the caret has moved off where it

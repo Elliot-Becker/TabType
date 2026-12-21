@@ -179,7 +179,7 @@ final class GhostAppearanceTests: XCTestCase {
             XCTAssertFalse(overlay.isShowingBubble)
             XCTAssertTrue(visibleLabels(in: root).isEmpty)
             try saveOverlay(root, "inline-\(name)")
-            overlay.showBubble(text: "  ", above: caret)
+            overlay.showBubble(text: " \u{200B} ", above: caret, shortcut: hint)
             XCTAssertFalse(overlay.isVisible)
             overlay.showNotice(text: "Paused", windowRect: nil)
             XCTAssertFalse(overlay.isShowingBubble)

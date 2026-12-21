@@ -37,14 +37,22 @@ enum CaretLine: Equatable {
     case clear, word, occupied, unknown
 
     init(text: String, selection: NSRange) {
+        let offset = selection.location
         let length = text.utf16.count
-        guard selection.length == 0, selection.location >= 0, selection.location <= length,
-              let rest = Range(NSRange(location: selection.location, length: length - selection.location),
-                               in: text) else {
+        guard selection.length == 0, offset >= 0, offset <= length else {
             self = .unknown
             return
         }
-        self.init(after: text[rest])
+        if offset == length { self = .clear; return }
+        // Darwin can bridge an NSRange that starts inside a composed character.
+        // Check the exact UTF-16 position before interpreting its suffix.
+        let position = text.utf16.index(text.utf16.startIndex, offsetBy: offset)
+        guard let start = String.Index(position, within: text),
+              (text as NSString).rangeOfComposedCharacterSequence(at: offset).location == offset else {
+            self = .unknown
+            return
+        }
+        self.init(after: text[start...])
     }
 
     init(after: some StringProtocol) {
@@ -68,6 +76,15 @@ enum CaretLine: Equatable {
 /// A missing position can only float a suggestion already eligible for a bubble.
 enum SuggestionPresentation: Equatable {
     case inline, bubble, window, mirror, hidden
+
+    /// An editor's invisible caret marker is not a suggestion. Avoid showing
+    /// an empty panel or taking an acceptance key for invisible text.
+    static func hasVisibleText(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            !scalar.properties.isWhitespace && !scalar.properties.isDefaultIgnorableCodePoint
+                && scalar.properties.generalCategory != .control
+        }
+    }
 
     static func resolve(line: CaretLine, hasCaret: Bool, hasSelection: Bool,
                         style: SuggestionDisplayStyle, mirror: Bool = false) -> Self {
