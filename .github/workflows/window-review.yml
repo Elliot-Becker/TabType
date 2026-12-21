@@ -1,4 +1,4 @@
-name: Check the linked SDK and native controls
+name: Review system controls, inline text and bubble shortcuts
 on:
   push:
     branches: ['eval/native-window-review']
@@ -7,46 +7,39 @@ permissions:
 jobs:
   review:
     runs-on: macos-26
-    timeout-minutes: 7
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [767ea7949cac82c34a2bd23c3f2f60f4538aff71]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Compare the stock AppKit window with the Settings toolbar
+          fetch-depth: 0
+      - name: Package only the fictional window for review
         run: |
           set -euo pipefail
-          xcrun swiftc -parse-as-library -target arm64-apple-macos14.0 -O Sources/TabType/UI/SettingsWindow.swift eval/native/SDKReview.swift -o review
-          sdk="$(xcrun --sdk macosx --show-sdk-version)"
-          mkdir -p captures/{legacy,repaired,native}
-          xcrun vtool -set-build-version macos 14.0 14.0 -output legacy review
-          cp legacy repaired
-          cp review native
-          bash Scripts/check-app-sdk.sh repaired "$sdk"
-          # This runner is an ephemeral GitHub-hosted guest. Compare native controls with
-          # the normal transparency preference when the guest supports that setting.
-          old="$(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null || true)"
-          restore() {
-            if [[ -n "$old" ]]; then
-              defaults write com.apple.universalaccess reduceTransparency -bool "$old" || true
-            else
-              defaults delete com.apple.universalaccess reduceTransparency || true
-            fi
-          }
-          if defaults write com.apple.universalaccess reduceTransparency -bool false; then
-            trap restore EXIT
-            sleep 2
-          fi
-          for name in legacy repaired native; do
-            chmod +x "$name"
-            codesign --force --sign - "$name"
-            codesign --verify --strict "$name"
-            xcrun vtool -show-build "$name" > "captures/$name/macho.txt"
-            (cd "captures/$name" && "../../$name")
-            echo "$name"
-            cat "captures/$name/"*.txt
-          done
+          git worktree add --detach "$RUNNER_TEMP/source" ${{ matrix.revision }}
+          cp eval/native/WindowReview.swift "$RUNNER_TEMP/source/Sources/TabType/App/AppMain.swift"
+          cd "$RUNNER_TEMP/source"
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          CONFIG=Release TABTYPE_ARCHIVE_ONLY=1 SIGN_IDENTITY=- TABTYPE_FORK_BUILD=review bash Scripts/build.sh app
+          ditto -x -k dist/TabType.zip "$RUNNER_TEMP/stage"
+          cd "$RUNNER_TEMP/stage"
+          codesign --verify --deep --strict TabType.app
+          xcrun vtool -show-build TabType.app/Contents/MacOS/TabType
+      - name: Render the native workspace and hover on the test window
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/stage"
+          open -n -W TabType.app
+          cat review/*.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
-          name: controls
-          path: captures/
+          name: window-${{ matrix.revision }}
+          path: ${{ runner.temp }}/stage/review/
+          if-no-files-found: error
           retention-days: 5

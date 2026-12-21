@@ -97,6 +97,45 @@ final class ReviewDelegate: NSObject, NSApplicationDelegate {
             let phrase = " review the international conference arrangements together before tomorrow’s transportation planning meeting"
             for theme in ["dark", "light"] {
                 panel.appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
+                let prefix = "We can "
+                func mode(_ suffix: String, style: SuggestionDisplayStyle = .automatic) -> SuggestionPresentation {
+                    let line = CaretLine(text: prefix + suffix,
+                        selection: NSRange(location: prefix.utf16.count, length: 0))
+                    return SuggestionPresentation.resolve(line: line, hasCaret: true, hasSelection: false, style: style)
+                }
+                precondition(mode("\nLater that day") == .inline)
+                precondition(overlay.showInline(text: "visit the gallery", at: caret, font: .systemFont(ofSize: 15),
+                    opacity: 0.70, color: theme == "dark" ? .white : .black))
+                precondition(!overlay.isShowingBubble && overlay.isShowing("visit the gallery"))
+                try await Task.sleep(for: .milliseconds(240))
+                await screenshot(panel, "inline-" + theme)
+                precondition(mode("this Friday.") == .bubble)
+                overlay.showBubble(text: "visit the gallery ", above: caret, shortcut: "Tab")
+                precondition(overlay.isShowingBubble && overlay.isShowing("visit the gallery "))
+                try await Task.sleep(for: .milliseconds(330))
+                await screenshot(panel, "word-ahead-" + theme)
+                let picker = AlternativesController()
+                var changes = 0
+                picker.onChange = { changes += 1 }
+                picker.show(candidates: ["."], caretRect: caret, avoidingBubble: panel.frame)
+                precondition(!picker.isActive)
+                picker.show(candidates: ["visit", "see", "Visit"], caretRect: caret, avoidingBubble: panel.frame)
+                precondition(picker.isActive && picker.candidate(at: 1) == "visit"
+                             && picker.candidate(at: 2) == "see" && picker.candidate(at: 3) == nil)
+                if let choices = NSApp.windows.first(where: { $0 !== panel && $0 is NSPanel && $0.isVisible }) {
+                    choices.appearance = panel.appearance
+                    try await Task.sleep(for: .milliseconds(330))
+                    await screenshot(choices, "choices-" + theme)
+                }
+                picker.hide()
+                precondition(changes == 2 && picker.candidate(at: 1) == nil)
+                precondition(overlay.advance(typed: "visit ", remainder: "the gallery "))
+                try await Task.sleep(for: .milliseconds(310))
+                await screenshot(panel, "advance-" + theme)
+                precondition(mode("", style: .separatePreview) == .bubble)
+                overlay.showBubble(text: "WORLD!", above: caret, shortcut: "Tab")
+                try await Task.sleep(for: .milliseconds(330))
+                await screenshot(panel, "bubble-only-" + theme)
                 overlay.showBubble(text: phrase, above: caret, shortcut: "Tab")
                 try await Task.sleep(for: .milliseconds(500))
                 await screenshot(panel, "preview-" + theme)
