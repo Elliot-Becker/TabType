@@ -104,8 +104,9 @@ struct MacroEngine {
         let rounded = abs(n) <= Double.greatestFiniteMagnitude / scale
             ? (n * scale).rounded() / scale : n
         if let integer = Int(exactly: rounded) { return String(integer) }
-        // Swift writes small values as 1e-05. Spell them out while they stay readable.
-        guard abs(rounded) < 1, places <= 15 else { return String(rounded) }
+        // Swift writes small values as 1e-05, so spell them out. A command has at most
+        // 40 characters, so nothing typed needs more places than this.
+        guard abs(rounded) < 1, places <= 50 else { return String(rounded) }
         var text = String(format: "%.\(places)f", rounded)
         while text.hasSuffix("0") { text.removeLast() }
         return text
