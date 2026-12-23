@@ -24,12 +24,12 @@ struct MacroEngine {
 
     /// Whether `query` could still grow into a valid macro — used to decide when the
     /// inline-command session should give up. True when the query is a prefix of a
-    /// known keyword, or looks like a growing expression (contains a digit or an
-    /// arithmetic/conversion operator).
+    /// known keyword, is `random` with a number, or looks like a growing expression
+    /// (contains a digit or an arithmetic/conversion operator).
     static func couldMatch(_ query: String) -> Bool {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         guard !q.isEmpty else { return true }
-        if keywords.contains(where: { $0.hasPrefix(q) || q.hasPrefix($0) }) { return true }
+        if keywords.contains(where: { $0.hasPrefix(q) }) { return true }
         return q.contains(where: { $0.isNumber }) || q.contains(where: { "+-*/()->.".contains($0) })
     }
 
@@ -62,8 +62,8 @@ struct MacroEngine {
         if lower == "coin" { return randomInt(0...1) == 0 ? "Heads" : "Tails" }
         if lower.hasPrefix("random") {
             let rest = lower.dropFirst("random".count).trimmingCharacters(in: .whitespaces)
-            let bound = Int(rest) ?? 100
-            return String(randomInt(0...max(1, bound)))
+            guard let bound = rest.isEmpty ? 100 : Int(rest), bound >= 0 else { return nil }
+            return String(randomInt(0...bound))
         }
         return nil
     }
@@ -85,10 +85,17 @@ struct MacroEngine {
         let from = String(lhs[i...]).trimmingCharacters(in: .whitespaces)
 
         if let result = Self.convert(value, from: from, to: target),
-           let number = formatNumber(result, places: 2) {
+           let number = formatNumber(result, places: Self.conversionPlaces(result)) {
             return "\(number) \(target)"
         }
         return nil
+    }
+
+    /// Two decimal places, or as many as a result below 1 needs for three significant
+    /// digits. Otherwise 5 m reads as 0.01 km and 1 g as 0 kg.
+    private static func conversionPlaces(_ n: Double) -> Int {
+        guard n != 0, abs(n) < 1 else { return 2 }
+        return 2 - Int(floor(log10(abs(n))))
     }
 
     private func formatNumber(_ n: Double, places: Int) -> String? {
@@ -97,7 +104,12 @@ struct MacroEngine {
         let rounded = abs(n) <= Double.greatestFiniteMagnitude / scale
             ? (n * scale).rounded() / scale : n
         if let integer = Int(exactly: rounded) { return String(integer) }
-        return String(rounded)
+        // Swift writes small values as 1e-05, so spell them out. A command has at most
+        // 40 characters, so nothing typed needs more places than this.
+        guard abs(rounded) < 1, places <= 50 else { return String(rounded) }
+        var text = String(format: "%.\(places)f", rounded)
+        while text.hasSuffix("0") { text.removeLast() }
+        return text
     }
 
     /// Base-unit conversion tables (length, mass, temperature).
