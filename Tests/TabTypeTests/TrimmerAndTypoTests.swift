@@ -68,7 +68,7 @@ final class TrimmerAndTypoTests: XCTestCase {
     // MARK: - SymSpell.topCompletion
 
     private func makeSym() -> SymSpell {
-        let sym = SymSpell()
+        var sym = SymSpell()
         sym.load(contents: """
         unfortunately 900000
         unfortunate 200000

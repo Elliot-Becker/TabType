@@ -72,14 +72,14 @@ struct TextToolsPane: View {
             SettingsSection("Autocorrect") {
                 Toggle(isOn: $settings.autocorrectEnabled) {
                     SettingDescription(title: "Fix typos automatically",
-                                       detail: "Correct obvious typos when you finish a word. Password fields are excluded.")
+                                       detail: "Fix spelling as you type or accept suggestions. Press Backspace once within five seconds to undo.")
                 }
                 .onChange(of: settings.autocorrectEnabled) { _, on in
                     if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
                 }
                 Toggle(isOn: $settings.skipOnTypo) {
                     SettingDescription(title: "Pause suggestions on typos",
-                                       detail: "Wait until you correct the word at the cursor.")
+                                       detail: "Pause unless TabType can confidently fix the word when you accept.")
                 }
                 .onChange(of: settings.skipOnTypo) { _, on in
                     if on { SpellChecker.shared.loadIfNeeded(language: settings.autocorrectLanguage) }
@@ -347,7 +347,7 @@ struct PersonalizationPane: View {
         SettingsSection("Saved writing", link: PaneLink(title: "Manage Learning by App", destination: .apps)) {
             Toggle(isOn: $settings.collectTypingHistory) {
                 SettingDescription(title: "Learn from what I write",
-                    detail: "Save encrypted writing on this Mac to reuse familiar phrases. In supported chats, TabType learns from sent messages when it can identify the conversation. Filters can miss sensitive details.")
+                    detail: "Save encrypted writing to reuse familiar phrases. Undo the same correction twice to remember your spelling on this Mac. In chats, spelling preferences require a stable conversation ID. Filters can miss sensitive details.")
             }
             SettingsRow("Reuse learned phrases from",
                         detail: "Choose All apps to reuse general writing across apps. Messages stay with their conversation in either mode.") {
