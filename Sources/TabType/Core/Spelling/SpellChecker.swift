@@ -16,6 +16,8 @@ final class SpellChecker: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "app.tabtype.spell", qos: .utility)
+    // Published indexes are read-only. Tab must never wait behind a queued prefix scan.
+    private let indexLock = NSLock()
     private var loaded: [String: SymSpell] = [:]       // language -> index
     private var lru: [String] = []                     // most-recent last
     /// Building an index takes seconds: it runs here, never on `queue`, so a
@@ -51,6 +53,53 @@ final class SpellChecker: @unchecked Sendable {
         }
     }
 
+    static func joinedWord(before: String, insert: String) -> String {
+        let typed = String(before.reversed().prefix(while: \.isLetter).reversed())
+        return typed + insert.prefix(while: \.isLetter)
+    }
+
+    struct AcceptanceEdit {
+        let change: SpellingChange
+        let removed: String
+        let insertion: String
+    }
+
+    func acceptanceEdit(before: String, insert: String, after: String, language: String) -> AcceptanceEdit? {
+        let lang = normalized(language)
+        guard let index = indexLock.withLock({ loaded[lang] }) else {
+            loadIfNeeded(language: lang)
+            return nil
+        }
+        return Self.acceptanceEdit(before: before, insert: insert, after: after, index: index)
+    }
+
+    /// Only repair the word spanning the caret. Allow up to two edits in the
+    /// typed part and keep every character of the accepted suggestion intact.
+    static func acceptanceEdit(before: String, insert: String, after: String, index: SymSpell) -> AcceptanceEdit? {
+        guard before.last?.isLetter == true, insert.first?.isLetter == true else { return nil }
+        let typed = String(before.reversed().prefix(while: { $0.isLetter }).reversed())
+        let fragment = insert.prefix(while: { $0.isLetter })
+        let word = typed + fragment
+        guard (4...32).contains(word.count),
+              word == word.lowercased() || word == word.capitalized || word == word.uppercased()
+        else { return nil }
+
+        // Reject identifiers, handles, compounds and incomplete words.
+        if let left = before.dropLast(typed.count).last,
+           !left.isWhitespace && !"([{“\"".contains(left) { return nil }
+        if let right = insert.dropFirst(fragment.count).first ?? after.first,
+           !right.isWhitespace && !".,!?;:)]}”\"".contains(right) { return nil }
+
+        guard let suggestion = index.bestSuggestion(word, forAcceptance: true) else { return nil }
+        let fixed = applyCase(of: word, to: suggestion)
+        guard fixed.hasSuffix(fragment) else { return nil }
+        let prefix = String(fixed.dropLast(fragment.count))
+        let shared = typed.commonPrefix(with: prefix).count
+        return AcceptanceEdit(change: SpellingChange(original: word, corrected: fixed),
+                              removed: String(typed.dropFirst(shared)),
+                              insertion: String(prefix.dropFirst(shared)) + insert)
+    }
+
     /// Whether `partial + fragment` is a known word or a prefix of one, for the given
     /// language. Falls open (true) if no dictionary is loaded/ready. Used as a
     /// mid-word sanity check on model suggestions — cheap, since it runs once per
@@ -68,8 +117,7 @@ final class SpellChecker: @unchecked Sendable {
         return await checkPlausible(partial: partial, fragment: fragment, lang: "en")
     }
 
-    /// Whether the token before the caret looks like a typo, used to skip suggesting
-    /// entirely (a completion of a misspelling is never what the user wants).
+    /// Whether a completion needs a confident repair before it can be shown.
     /// `isPartial` = the caret is mid-word: a typo means the partial can never become
     /// a word. Otherwise the word is complete: a typo means it's not in the dictionary
     /// but a near-neighbor is. Fails open (false) when no dictionary is ready, the
@@ -144,7 +192,7 @@ final class SpellChecker: @unchecked Sendable {
 
     /// The language's index, or nil while it's built in the background.
     private func ensureLoaded(_ lang: String) -> SymSpell? {
-        if let s = loaded[lang] {
+        if let s = indexLock.withLock({ loaded[lang] }) {
             touch(lang)
             return s
         }
@@ -152,7 +200,7 @@ final class SpellChecker: @unchecked Sendable {
         loading.insert(lang)
         loadQueue.async { [weak self] in
             let sym = Self.build(lang)
-            self?.queue.async {
+            self?.queue.async { [weak self] in
                 self?.loading.remove(lang)
                 if let sym { self?.store(lang, sym) }
             }
@@ -167,7 +215,7 @@ final class SpellChecker: @unchecked Sendable {
         ]
         for case let url? in urls {
             if let text = try? String(contentsOf: url, encoding: .utf8) {
-                let sym = SymSpell(maxEditDistance: 2, prefixLength: 7)
+                var sym = SymSpell(maxEditDistance: 2, prefixLength: 7)
                 sym.load(contents: text)
                 Log.shared.info("spellchecker.spellchecker_ready")
                 return sym
@@ -178,11 +226,12 @@ final class SpellChecker: @unchecked Sendable {
     }
 
     private func store(_ lang: String, _ sym: SymSpell) {
-        loaded[lang] = sym
         touch(lang)
-        while lru.count > maxLoaded {
-            let evict = lru.removeFirst()
-            loaded[evict] = nil
+        indexLock.withLock {
+            loaded[lang] = sym
+            while lru.count > maxLoaded {
+                loaded[lru.removeFirst()] = nil
+            }
         }
     }
 

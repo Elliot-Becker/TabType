@@ -60,9 +60,37 @@ final class WritingStore: ObservableObject {
         var deletions: Deletions? = nil
         /// Older builds only read `documents` and can reuse those across people.
         var scopedDocuments: [Document]? = nil
+        // Device-local only. Never feed spelling pairs into synced writing or the shared index.
+        var spelling: SpellingMemory? = nil
     }
 
     private var documents: [Document] = []
+    private var spelling = SpellingMemory()
+    private var cutoff: Date {
+        retentionDays > 0 ? now().addingTimeInterval(-Double(retentionDays) * 86400) : .distantPast
+    }
+
+    func spellingPreferences(scope: WritingScope, language: String) -> SpellingPreferences {
+        guard storageIssue == nil, key != nil else { return SpellingPreferences() }
+        return spelling.preferences(scope: Self.storedScope(scope), language: language, since: cutoff)
+    }
+
+    func rejectCorrection(_ change: SpellingChange, scope: WritingScope, language: String) {
+        guard storageIssue == nil, key != nil,
+              scope.host == nil || scope.host.flatMap(WebsiteRule.host(from:)) != nil else { return }
+        let since = cutoff
+        spelling.entries.removeAll { $0.updated < since }
+        spelling.reject(change, scope: Self.storedScope(scope), language: language, now: now())
+        do {
+            try writeState()
+            refreshCounts()
+        } catch {
+            storageIssue = "Could not save spelling preferences. Learning is paused."
+            onErase?()
+            onChange?(true)
+        }
+    }
+
     private let maxCharacters = 1_000_000
     private let directory: URL
     private let keyVault: WritingKeyVault
@@ -175,6 +203,7 @@ final class WritingStore: ObservableObject {
         if let remoteErase, remoteErase > (erasedBefore ?? .distantPast) {
             erasedBefore = remoteErase
             deletions = Deletions()
+            spelling = SpellingMemory()
             documents.removeAll { $0.epoch != remoteErase }
             onErase?()
             changed = true
@@ -191,6 +220,7 @@ final class WritingStore: ObservableObject {
             if previous != deletions {
                 changed = true
                 invalidatesIndex = true
+                removeSpellingErased(since: previous)
                 documents.removeAll { !survives($0) }
                 onErase?()
             }
@@ -233,12 +263,15 @@ final class WritingStore: ObservableObject {
     func eraseAll() throws {
         guard storageIssue == nil, key != nil else { throw WritingStorageError.keyUnavailable }
         let previous = documents, previousEpoch = erasedBefore
+        let oldSpelling = spelling
+        spelling = SpellingMemory()
         let previousDeletions = deletions
         documents.removeAll()
         erasedBefore = nextEpoch(after: erasedBefore)
         deletions = Deletions()
         do { try writeState() }
         catch {
+            spelling = oldSpelling
             documents = previous; erasedBefore = previousEpoch; deletions = previousDeletions
             throw error
         }
@@ -255,14 +288,19 @@ final class WritingStore: ObservableObject {
 
     // MARK: Storage
 
+    private var savedScopes: [WritingScope] {
+        guard storageIssue == nil else { return [] }
+        return documents.map { WritingScope(bundleId: $0.bundleId, host: $0.host) } + spelling.entries.map(\.scope)
+    }
+
     var scopes: [Scope] {
-        Dictionary(grouping: allDocuments, by: { $0.bundleId + "|" + ($0.host ?? "") }).values.compactMap {
+        Dictionary(grouping: savedScopes, by: { $0.bundleId + "|" + ($0.host ?? "") }).values.compactMap {
             guard let first = $0.first else { return nil }
             return Scope(bundleId: first.bundleId, host: first.host, count: $0.count)
         }.sorted { $0.id < $1.id }
     }
     var appScopes: [Scope] {
-        Dictionary(grouping: allDocuments, by: \.bundleId).map {
+        Dictionary(grouping: savedScopes, by: \.bundleId).map {
             Scope(bundleId: $0.key, host: nil, count: $0.value.count)
         }.sorted { $0.id < $1.id }
     }
@@ -284,6 +322,21 @@ final class WritingStore: ObservableObject {
             && doc.siteEpoch == siteEpoch(bundleId: doc.bundleId, host: doc.host)
     }
 
+    private func removeSpellingErased(since previous: Deletions) {
+        let apps = deletions.apps.filter { previous.apps[$0.key] != $0.value }
+        let sites = deletions.sites.filter { previous.sites[$0.key] != $0.value }
+        spelling.entries.removeAll { entry in
+            let scope = entry.scope
+            if apps[scope.bundleId] != nil { return true }
+            let prefix = scope.bundleId + "|"
+            return sites.keys.contains { rule in
+                guard rule.hasPrefix(prefix) else { return false }
+                guard let host = scope.host else { return true }
+                return WebsiteRule.matches(host: host, rule: String(rule.dropFirst(prefix.count)))
+            }
+        }
+    }
+
     /// Website erasure also removes unlabelled legacy writing from that browser.
     func erase(bundleId: String, host: String? = nil) throws {
         guard storageIssue == nil, key != nil else { throw WritingStorageError.keyUnavailable }
@@ -295,9 +348,11 @@ final class WritingStore: ObservableObject {
         } else {
             deletions.apps[bundleId] = nextEpoch(after: deletions.apps[bundleId])
         }
+        let oldSpelling = spelling
+        removeSpellingErased(since: oldDeletions)
         documents.removeAll { !survives($0) }
         do { try writeState() }
-        catch { documents = old; deletions = oldDeletions; throw error }
+        catch { spelling = oldSpelling; documents = old; deletions = oldDeletions; throw error }
         refreshCounts()
         onErase?()
         onChange?(true)
@@ -311,19 +366,23 @@ final class WritingStore: ObservableObject {
 
     func expiringCount(days: Int) -> Int {
         guard days > 0 else { return 0 }
-        return documents.filter { $0.updated < now().addingTimeInterval(-Double(days) * 86400) }.count
+        let since = now().addingTimeInterval(-Double(days) * 86400)
+        return documents.filter { $0.updated < since }.count + spelling.entries.filter { $0.updated < since }.count
     }
 
     func enforceRetention() {
         guard storageIssue == nil, retentionDays > 0 else { return }
         let cutoff = now().addingTimeInterval(-Double(retentionDays) * 86400)
         let expired = documents.filter { $0.updated < cutoff }
-        guard !expired.isEmpty else { return }
+        let oldSpelling = spelling
+        spelling.entries.removeAll { $0.updated < cutoff }
+        guard !expired.isEmpty || oldSpelling.entries.count != spelling.entries.count else { return }
         let old = documents, oldDeletions = deletions
         for doc in expired { deletions.ids[doc.key] = now() }
         documents.removeAll { deletions.ids[$0.key] != nil }
         do { try writeState() }
         catch {
+            spelling = oldSpelling
             documents = old
             deletions = oldDeletions
             storageIssue = "Could not apply writing retention. Learning is paused."
@@ -359,14 +418,15 @@ final class WritingStore: ObservableObject {
     }
 
     private func refreshCounts() {
-        documentCount = documents.count
+        documentCount = documents.count + spelling.entries.count
         characterCount = documents.reduce(0) { $0 + $1.text.count }
+            + spelling.entries.reduce(0) { $0 + $1.change.original.count + $1.change.corrected.count }
     }
 
     private func writeState() throws {
         guard storageIssue == nil, let key else { throw WritingStorageError.keyUnavailable }
         let state = State(documents: documents.filter { $0.scope == nil }, erasedBefore: erasedBefore,
-                          deletions: deletions, scopedDocuments: documents.filter { $0.scope != nil })
+                          deletions: deletions, scopedDocuments: documents.filter { $0.scope != nil }, spelling: spelling)
         let data = try JSONEncoder().encode(state)
         let sealed = try AES.GCM.seal(data, using: key).combined!
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -388,10 +448,12 @@ final class WritingStore: ObservableObject {
         do {
             let data = try secureKey()
             let candidate = SymmetricKey(data: data)
+            spelling = SpellingMemory()
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 let sealed = try SecureStorageFile.read(fileURL, maximumBytes: 16 * 1024 * 1024)
                 let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: sealed), using: candidate)
                 if let state = try? JSONDecoder().decode(State.self, from: plain) {
+                    spelling = state.spelling ?? SpellingMemory()
                     erasedBefore = state.erasedBefore
                     deletions = state.deletions ?? Deletions()
                     documents = (state.documents + (state.scopedDocuments ?? []))

@@ -32,6 +32,12 @@ final class Engine: ObservableObject {
     /// Fallback context buffer, used when the Accessibility API can't provide the
     /// focused field's text. Rebuilt on focus change.
     private var buffer = ""
+    private var spellingUndo: (origin: ContentAccessPolicy.Snapshot, edit: SpellingUndo)? {
+        didSet { refreshHotKeys() }
+    }
+    private var undoExpiry: DispatchWorkItem?
+    private var inputRevision = 0
+
     /// The ghost suggestion's lifecycle (type-through, Tab remainders, stale and
     /// repeated results) — see `SuggestionSession`.
     private var session = SuggestionSession() { didSet { refreshHotKeys() } }
@@ -48,6 +54,7 @@ final class Engine: ObservableObject {
         var before: String
         let after: String
         var alternatives: [String]
+        var requiresRepair = false
     }
     private var suggestionAnchor: SuggestionAnchor?
     /// What comes AFTER the suggestion on screen, computed in the background while
@@ -155,6 +162,17 @@ final class Engine: ObservableObject {
 
     private func learnsFromWriting(in origin: ContentAccessPolicy.Snapshot) -> Bool {
         settings.allowsLearning(bundleId: origin.bundleId, host: origin.host)
+    }
+
+    private func spellingScope(in origin: ContentAccessPolicy.Snapshot) -> WritingScope? {
+        guard learnsFromWriting(in: origin), let scope = writingScope(for: origin),
+              !scope.isConversation || origin.conversation?.hasStableIdentifier == true else { return nil }
+        return scope
+    }
+
+    private func spellingPreferences(in origin: ContentAccessPolicy.Snapshot) -> SpellingPreferences {
+        guard let scope = spellingScope(in: origin) else { return SpellingPreferences() }
+        return WritingStore.shared.spellingPreferences(scope: scope, language: settings.autocorrectLanguage)
     }
 
     private func writingValue(in origin: ContentAccessPolicy.Snapshot) -> String? {
@@ -333,6 +351,7 @@ final class Engine: ObservableObject {
     /// A chat app can reuse a single field for two threads. If the new field
     /// has no readable value, the old keystrokes cannot be its text.
     private func resetConversationContext() {
+        cancelSpellingUndo()
         buffer = ""
         dropPendingEdits()
         inlineCommand.cancel()
@@ -477,6 +496,7 @@ final class Engine: ObservableObject {
         ) { _ in
             MainActor.assumeIsolated {
                 guard let origin = self.currentSurface() else { return }
+                self.cancelSpellingUndo()
                 let hadSuggestion = self.currentSuggestion != nil
                 if !origin.isConversation { self.refreshWritingDraft(in: origin) }
                 self.watchForSend(in: origin)
@@ -876,6 +896,7 @@ final class Engine: ObservableObject {
     private func desiredHotKeys() -> Set<KeyBinding> {
         var keys = Set([settings.toggleKey, settings.forceActivateKey, settings.appPauseKey,
                         settings.wordAlternativesKey].filter(\.isSet))
+        if spellingUndo != nil { keys.insert(KeyBinding(keyCode: 51, modifiers: 0)) }
         let visible = visibleSuggestion != nil
         if visible || inlineCommand.isActive {
             let origin = suggestionAnchor?.origin ?? activeSurface
@@ -912,6 +933,12 @@ final class Engine: ObservableObject {
     /// The tap ignores these: they're acted on only through hotkeys, so a key the
     /// app also received is never acted on twice.
     private func isHotKeyManaged(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        // The tap is listen-only. Temporarily register plain Backspace as a
+        // system hotkey, and release it as soon as another key is pressed.
+        if keyCode != 51 || !flags.intersection(KeyBinding.relevantMask).isEmpty
+            || !HotKeyCenter.shared.isRegistered(keyCode: keyCode, flags: flags) {
+            cancelSpellingUndo()
+        }
         let suggestionKeys = [settings.acceptWordKey, settings.acceptAllKey, settings.dismissKey]
         if suggestionKeys.contains(where: { $0.matches(keyCode: keyCode, flags: flags) }) {
             // An unclaimed Tab or Escape reaches the host. Cancel a pending
@@ -930,6 +957,18 @@ final class Engine: ObservableObject {
     /// A hotkey fired: act on it, or hand the key back to the app untouched.
     private func handleHotKey(_ binding: KeyBinding) {
         let flags = CGEventFlags(rawValue: binding.modifiers)
+        if binding.keyCode == 51, binding.modifiers == 0, let pending = spellingUndo {
+            cancelSpellingUndo()
+            if !undoSpelling(pending.edit, in: pending.origin) {
+                dropPendingEdits()
+                clearSuggestion()
+                buffer = ""
+                HotKeyCenter.shared.suspend(binding)
+                HotKeyCenter.repost(keyCode: binding.keyCode, flags: flags)
+            }
+            return
+        }
+        cancelSpellingUndo()
         let decision = handleControlKey(keyCode: Int64(binding.keyCode), flags: flags)
         switch decision {
         case .swallow:
@@ -1156,6 +1195,7 @@ final class Engine: ObservableObject {
         // the suggestion and shrink it in place instead of killing and regenerating
         // it — stable, instant, and zero model calls for matching keystrokes.
         if !isDeletion, let previous = currentSuggestion, let remainder = session.typeThrough(chars) {
+            if remainder.first?.isLetter != true { suggestionAnchor?.requiresRepair = false }
             advanceSuggestionAnchor(by: chars)
             // Move the ghost past the typed characters right away (their width in
             // the field's font); the settled caret then confirms the position.
@@ -1182,13 +1222,10 @@ final class Engine: ObservableObject {
 
         // On a word boundary: replace an emoticon, else autocorrect the finished word.
         // Never autocorrect a code editor's main surface (identifiers aren't typos).
-        let autocorrectAllowed = (policy.autocorrectOverride ?? settings.autocorrectEnabled)
-            && (!policy.chatPanelsOnly
-                || allowedByChatPanelPolicy(policy, element: AccessibilityBridge.focusedElement(),
-                                            bundleId: bundleId))
+        let autocorrectAllowed = allowsAutocorrect(policy, in: origin)
         if !isDeletion, let ch = chars.last, ch == " " || ch == "\n" {
             if !(settings.emoticonsEnabled && replaceEmoticon(boundary: ch)), autocorrectAllowed {
-                maybeAutocorrect()
+                maybeAutocorrect(in: origin)
             }
         }
 
@@ -1520,31 +1557,115 @@ final class Engine: ObservableObject {
         return true
     }
 
-    /// Correct the word just before the trailing boundary in the buffer, if SymSpell
-    /// finds a confident fix. Applied asynchronously and only if the buffer tail is
-    /// still intact (the user hasn't typed past it).
-    private func maybeAutocorrect() {
-        guard let origin = ContentAccessPolicy.current() else { return }
-        // buffer currently ends with the boundary char just typed.
-        guard buffer.count >= 4 else { return }
-        let withoutBoundary = String(buffer.dropLast())
-        guard let word = withoutBoundary.split(whereSeparator: { $0 == " " || $0 == "\n" }).last,
-              word.count >= 3, word.allSatisfy({ $0.isLetter }) else { return }
-        let wordStr = String(word)
-        let boundary = String(buffer.last!)
-        let expectedSuffix = wordStr + boundary
+    private func allowsAutocorrect(_ policy: AppPolicy, in origin: ContentAccessPolicy.Snapshot) -> Bool {
+        !policy.terminalAgentOnly && (policy.autocorrectOverride ?? settings.autocorrectEnabled)
+            && allowedByChatPanelPolicy(policy, element: origin.element, bundleId: origin.bundleId)
+    }
 
-        // Don't touch secure fields.
-        if let f = AccessibilityBridge.focusedElement(), AccessibilityBridge.isSecureField(f) { return }
+    private func cancelSpellingUndo() {
+        inputRevision &+= 1
+        undoExpiry?.cancel()
+        undoExpiry = nil
+        if spellingUndo != nil { spellingUndo = nil }
+    }
 
-        SpellChecker.shared.correct(wordStr, language: settings.autocorrectLanguage) { [weak self] corrected in
-            guard let self, let corrected, ContentAccessPolicy.isCurrent(origin) else { return }
-            guard self.buffer.hasSuffix(expectedSuffix) else { return }  // tail unchanged
-            let deleteCount = expectedSuffix.count
-            self.buffer = String(self.buffer.dropLast(deleteCount)) + corrected + boundary
-            self.dropPendingEdits()   // text changed other than by typing
-            TextInserter.backspace(count: deleteCount)
-            TextInserter.insert(corrected + boundary, strategy: .keystroke)
+    private func armSpellingUndo(_ change: SpellingChange, trailing: String, left: String, after: String,
+                                 caret: Int, in origin: ContentAccessPolicy.Snapshot) {
+        cancelSpellingUndo()
+        let edit = SpellingUndo(change: change, trailing: trailing, left: String(left.suffix(80)),
+                                after: after, caret: caret, created: Date())
+        spellingUndo = (origin, edit)
+        let expiry = DispatchWorkItem { [weak self] in self?.cancelSpellingUndo() }
+        undoExpiry = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + SpellingUndo.lifetime, execute: expiry)
+    }
+
+    // Read actual host text, without replaying pending keystrokes. An unknown
+    // selection or a changed surface must never authorize destructive edits.
+    private func matchesSpelling(_ edit: SpellingUndo, in origin: ContentAccessPolicy.Snapshot,
+                                 restored: Bool) -> Bool {
+        guard ContentAccessPolicy.isCurrent(origin) else { return false }
+        let field = ContextReader.gather(origin: origin, fallbackBuffer: "",
+                                         inputChars: edit.left.count + max(edit.inserted.count, edit.replacement.count))
+        return field.hasAccessibleText && !field.hasSelection
+            && edit.matches(before: field.input, after: field.afterCursor,
+                            selection: AccessibilityBridge.selectedTextRange(of: origin.element),
+                            now: Date(), restored: restored)
+            && ContentAccessPolicy.isCurrent(origin)
+    }
+
+    private func undoSpelling(_ edit: SpellingUndo, in origin: ContentAccessPolicy.Snapshot) -> Bool {
+        guard matchesSpelling(edit, in: origin, restored: false) else { return false }
+        let policy = AppPolicyStore.policy(forBundleId: origin.bundleId, host: origin.host)
+        let bySelection = edit.inserted.count > 48 || edit.inserted.contains(where: \.isNewline)
+            || edit.inserted.unicodeScalars.count != edit.inserted.count
+        if bySelection {
+            // Avoid a long stream of deletes, especially across paragraphs.
+            var range = CFRange(location: edit.caret - edit.inserted.utf16.count, length: edit.inserted.utf16.count)
+            guard let value = AXValueCreate(.cfRange, &range),
+                  AXUIElementSetAttributeValue(origin.element, kAXSelectedTextRangeAttribute as CFString, value) == .success
+            else { return false }
+            guard ContentAccessPolicy.isCurrent(origin),
+                  AccessibilityBridge.selectedTextRange(of: origin.element) == NSRange(location: range.location, length: range.length)
+            else { return true }
+        }
+        clearSuggestion()
+        session.noteDeletion()
+        dropPendingEdits()
+        markEdit()
+        writingDraft?.latest = nil
+        buffer = buffer.hasSuffix(edit.inserted) ? String(buffer.dropLast(edit.inserted.count)) + edit.replacement : ""
+        if !bySelection { TextInserter.backspace(count: edit.inserted.count) }
+        // The tail is already transformed for the host. Keep a typed space
+        // exactly as it was, including in editors configured to use NBSP.
+        if edit.trailing == " " || edit.trailing == "\n" {
+            TextInserter.insert(edit.replacement, strategy: .keystroke)
+        } else {
+            TextInserter.insert(edit.replacement, policy: policy)
+        }
+        scheduleWritingRead(in: origin)
+
+        // Count only explicit, confirmed reversals. A stale shortcut or an
+        // editor rejecting synthetic input is not evidence of a preference.
+        guard settings.recordWithoutAccepts || writingDraft?.accepted == true,
+              let scope = spellingScope(in: origin) else { return true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.matchesSpelling(edit, in: origin, restored: true),
+                  self.spellingScope(in: origin) == scope else { return }
+            let context = edit.left + edit.replacement
+            guard SecretSanitizer.sanitize(context) == context else { return }
+            WritingStore.shared.rejectCorrection(edit.change, scope: scope, language: self.settings.autocorrectLanguage)
+        }
+        return true
+    }
+
+    private func maybeAutocorrect(in origin: ContentAccessPolicy.Snapshot) {
+        guard buffer.count >= 4, let last = buffer.last else { return }
+        let word = String(buffer.dropLast().reversed().prefix(while: { !$0.isWhitespace }).reversed())
+        guard (3...32).contains(word.count), word.allSatisfy(\.isLetter),
+              !spellingPreferences(in: origin).protects(word) else { return }
+        let boundary = String(last)
+        let expected = word + boundary
+        let revision = inputRevision
+        SpellChecker.shared.correct(word, language: settings.autocorrectLanguage) { [weak self] corrected in
+            guard let self, let corrected, self.inputRevision == revision,
+                  ContentAccessPolicy.isCurrent(origin), self.buffer.hasSuffix(expected) else { return }
+            let field = ContextReader.gather(origin: origin, fallbackBuffer: "", inputChars: 128)
+            guard field.hasAccessibleText, !field.hasSelection, field.input.hasSuffix(expected),
+                  let selection = AccessibilityBridge.selectedTextRange(of: origin.element), selection.length == 0,
+                  ContentAccessPolicy.isCurrent(origin) else { return }
+            let replacement = corrected + boundary
+            self.clearSuggestion()
+            self.buffer = String(self.buffer.dropLast(expected.count)) + replacement
+            self.dropPendingEdits()
+            self.markEdit()
+            TextInserter.backspace(count: expected.count)
+            TextInserter.insert(replacement, strategy: .keystroke)
+            self.armSpellingUndo(SpellingChange(original: word, corrected: corrected), trailing: boundary,
+                                 left: String(field.input.dropLast(expected.count)), after: field.afterCursor,
+                                 caret: selection.location - expected.utf16.count + replacement.utf16.count, in: origin)
+            self.scheduleWritingRead(in: origin)
+            if self.router.current.isReady { self.schedulePrediction() }
             Log.shared.debug("engine.autocorrect")
         }
     }
@@ -1751,26 +1872,29 @@ final class Engine: ObservableObject {
                     }
                 }
             }
-            // Completing a misspelling is never what the user wants — skip the
-            // generation while the word being typed looks like a typo (opt-out via
-            // Settings ▸ Text Tools). Like Cotypist, only the CURRENT word counts:
-            // finished words (slang, other languages, names) never block. It must
-            // also be 4+ letters, lowercase, and not the start of any word on
-            // screen or earlier in the text.
+            // A misspelled prefix alone doesn't tell us whether the completed
+            // word can be repaired. Check the actual suffix before presentation.
+            let preferences = self.spellingPreferences(in: origin)
+            var needsRepair = false
             if self.settings.skipOnTypo, let (token, isPartial) = Engine.typoCheckToken(ctx.input),
-               isPartial, Engine.partialMayBeTypo(token, context: ctx.input, screenContext: screenContext),
+               isPartial, !preferences.protects(token),
+               Engine.partialMayBeTypo(token, context: ctx.input, screenContext: screenContext),
                await SpellChecker.shared.isLikelyTypo(
                    word: token, isPartial: isPartial, language: self.settings.autocorrectLanguage) {
-                Log.shared.debug("engine.predict_typo_before_caret_skipped")
-                Statistics.shared.record(.gatedTypo)
-                return
+                guard self.inFlight?.id == id, ContentAccessPolicy.isCurrent(origin) else { return }
+                guard ctx.hasAccessibleText, self.allowsAutocorrect(policy, in: origin) else {
+                    Statistics.shared.record(.gatedTypo)
+                    return
+                }
+                needsRepair = true
             }
             guard self.inFlight?.id == id, ContentAccessPolicy.isCurrent(origin) else { return }
             Statistics.shared.record(.requested)
             let raw = await engine.complete(req)
             guard self.inFlight?.id == id, ContentAccessPolicy.isCurrent(origin) else { return }
-            self.handlePredictionResult(raw: raw, req: req, origin: origin, policy: policy,
-                                        onDemand: onDemand, startedAt: startedAt)
+            let suggestion = preferences.suggestion(before: ctx.input, raw: raw)
+            self.handlePredictionResult(raw: suggestion, req: req, origin: origin, policy: policy,
+                                        onDemand: onDemand, startedAt: startedAt, needsRepair: needsRepair)
         }
     }
 
@@ -1819,7 +1943,7 @@ final class Engine: ObservableObject {
     /// after-cursor duplicate trim, staleness/remainder/repeat checks via the
     /// session, then presentation.
     private func handlePredictionResult(raw: String?, req: CompletionRequest, origin: ContentAccessPolicy.Snapshot,
-                                        policy: AppPolicy, onDemand: Bool, startedAt: DispatchTime) {
+                                        policy: AppPolicy, onDemand: Bool, startedAt: DispatchTime, needsRepair: Bool) {
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000
         if settings.verboseLog {
             Log.shared.debug("engine.predict_raw_model_output_pre_post_processing")
@@ -1851,6 +1975,19 @@ final class Engine: ObservableObject {
         if let tail = Engine.splice(suggestion, requested: requestedInput, current: fresh.input) {
             suggestion = tail
             requestedInput = fresh.input
+        }
+        var requiresRepair = false
+        if needsRepair, requestedInput == fresh.input {
+            let preferences = spellingPreferences(in: origin)
+            let word = SpellChecker.joinedWord(before: requestedInput, insert: suggestion)
+            requiresRepair = !preferences.protects(word)
+            guard !requiresRepair ||
+                  (fresh.hasAccessibleText && pendingKeys.isEmpty && fieldRead?.caret != nil &&
+                   SpellChecker.shared.acceptanceEdit(before: requestedInput, insert: suggestion, after: fresh.afterCursor,
+                                                       language: settings.autocorrectLanguage) != nil) else {
+                Statistics.shared.record(.gatedTypo)
+                return
+            }
         }
         switch session.evaluate(suggestion, requestedInput: requestedInput, currentInput: fresh.input,
                                 afterCursor: fresh.afterCursor, onDemand: onDemand) {
@@ -1887,7 +2024,7 @@ final class Engine: ObservableObject {
         // Keep first-word choices tied to this prediction until typing or acceptance.
         let choices = requestedInput == req.beforeCursor ? router.current.lastResult?.alternatives.map(\.text) ?? [] : []
         suggestionAnchor = SuggestionAnchor(origin: origin, before: requestedInput, after: req.afterCursor,
-                                            alternatives: choices)
+                                            alternatives: choices, requiresRepair: requiresRepair)
         presentWhenSettled(suggestion: suggestion, isNewSuggestion: true, allowWrap: allowWrap)
         startLookahead(after: suggestion, input: requestedInput, request: req, origin: origin)
     }
@@ -1907,7 +2044,8 @@ final class Engine: ObservableObject {
                   ContentAccessPolicy.isCurrent(origin) else { return }
             let text = await engine.complete(ahead)
             guard self.lookahead?.id == entry.id, ContentAccessPolicy.isCurrent(origin) else { return }
-            self.lookahead?.text = text ?? ""
+            let preferences = self.spellingPreferences(in: origin)
+            self.lookahead?.text = preferences.suggestion(before: ahead.beforeCursor, raw: text) ?? ""
         }
     }
 
@@ -2301,7 +2439,34 @@ final class Engine: ObservableObject {
             return false
         }
         Log.shared.debug("engine.accept")
-        let inserted = TextInserter.transformed(toInsert, options: insertPolicy.insertion)
+        // Plan one edit against confirmed host text. Never erase a fallback
+        // buffer or a prediction of what pending keys will eventually produce.
+        let correction: SpellChecker.AcceptanceEdit?
+        let originalCaret = fieldRead?.caret
+        if field.hasAccessibleText, originalCaret != nil, pendingKeys.isEmpty,
+           allowsAutocorrect(insertPolicy, in: origin),
+           !spellingPreferences(in: origin).protects(SpellChecker.joinedWord(before: anchor.before, insert: toInsert)) {
+            correction = SpellChecker.shared.acceptanceEdit(
+                before: anchor.before, insert: toInsert, after: anchor.after,
+                language: settings.autocorrectLanguage)
+        } else {
+            correction = nil
+        }
+        // A correction-dependent suggestion must never silently turn back into
+        // a misspelling if the host stops reporting the caret or the index is evicted.
+        if anchor.requiresRepair && correction == nil {
+            clearSuggestion()
+            return false
+        }
+        suggestionAnchor?.requiresRepair = false
+        let removed = correction?.removed ?? ""
+        let payload = correction?.insertion ?? toInsert
+        let inserted = TextInserter.transformed(payload, options: insertPolicy.insertion)
+        let retained = String(anchor.before.dropLast(removed.count))
+        if correction != nil {
+            suggestionAnchor?.before = retained
+            lookahead = nil  // computed from the misspelled word
+        }
         advanceSuggestionAnchor(by: inserted)
 
         // Accepting the last word: the lookahead (when ready) is what comes next.
@@ -2320,7 +2485,9 @@ final class Engine: ObservableObject {
         let shownNext = next ?? remainder
         // Slide the rest of the ghost (or the next words) to where the inserted text
         // will end — no gap while the app catches up; the settled caret confirms it.
-        if shownNext.isEmpty || !overlay.advance(typed: inserted, remainder: shownNext) { overlay.hide() }
+        if correction != nil || shownNext.isEmpty || !overlay.advance(typed: inserted, remainder: shownNext) {
+            overlay.hide()
+        }
         if remainder.isEmpty { lookahead = nil }
         if let next, let request = continuationRequest {
             startLookahead(after: next, input: request.beforeCursor, request: request, origin: origin)
@@ -2344,10 +2511,20 @@ final class Engine: ObservableObject {
         DispatchQueue.main.async {
             guard ContentAccessPolicy.isCurrent(origin) else { return }
             guard let actual = self.currentFieldText(in: origin, policy: insertPolicy) else { return }
-            guard !actual.hasSelection, !actual.hasAccessibleText
-                   || (actual.input == anchor.before && actual.afterCursor == anchor.after) else {
-                self.clearSuggestion()
-                return
+            guard !actual.hasSelection else { self.clearSuggestion(); return }
+            if actual.hasAccessibleText {
+                guard actual.input == anchor.before, actual.afterCursor == anchor.after else {
+                    self.clearSuggestion()
+                    return
+                }
+            }
+            if correction != nil {
+                guard actual.hasAccessibleText, self.pendingKeys.isEmpty,
+                      self.fieldRead?.caret == originalCaret,
+                      AccessibilityBridge.hasCollapsedCaret(of: origin.element) else {
+                    self.clearSuggestion()
+                    return
+                }
             }
             // Synthesized keystrokes are invisible to the tap (injected marker), so
             // stamp the keystroke clock manually — the settle gate must treat the
@@ -2355,10 +2532,23 @@ final class Engine: ObservableObject {
             // pre-insert caret and overlaps the inserted text.
             self.markEdit()
             self.noteAcceptedWriting(in: origin)
+            if !removed.isEmpty {
+                self.buffer = self.buffer.hasSuffix(removed) ? String(self.buffer.dropLast(removed.count)) : ""
+                for _ in removed {
+                    self.recordKeystroke(chars: "", isDeletion: true, at: Engine.uptimeNow())
+                }
+                TextInserter.backspace(count: removed.count)
+            }
             self.buffer += inserted
             self.recordKeystroke(chars: inserted, isDeletion: false, at: Engine.uptimeNow())
-            TextInserter.insert(toInsert, policy: insertPolicy)
-            self.session.didInsert(inserted, before: anchor.before, after: anchor.after)
+            TextInserter.insert(payload, policy: insertPolicy)
+            if let correction, let originalCaret {
+                let left = String(anchor.before.reversed().drop(while: \.isLetter).reversed())
+                let trailing = String(inserted.drop(while: \.isLetter))
+                self.armSpellingUndo(correction.change, trailing: trailing, left: left, after: anchor.after,
+                                     caret: originalCaret - removed.utf16.count + inserted.utf16.count, in: origin)
+            }
+            self.session.didInsert(inserted, before: retained, after: anchor.after)
             let wordCount = inserted.split(whereSeparator: \.isWhitespace).count
             Statistics.shared.recordAccepted(wordCount: max(wordCount, inserted.isEmpty ? 0 : 1))
             if let next {
@@ -2374,7 +2564,7 @@ final class Engine: ObservableObject {
                 // continuation as soon as the insert lands.
                 guard self.currentSuggestion == nil else { return }
                 self.hostBaselineLen = baselineLen
-                self.hostExpectedLen = baselineLen.map { $0 + inserted.utf16.count }
+                self.hostExpectedLen = baselineLen.map { $0 - removed.utf16.count + inserted.utf16.count }
                 self.schedulePrediction()
                 return
             }
@@ -2426,6 +2616,7 @@ final class Engine: ObservableObject {
 
     /// Forget context without triggering another AX seed read or storing a draft.
     private func discardSensitiveState() {
+        cancelSpellingUndo()
         ContentAccessPolicy.invalidate()
         seedRead?.cancel()
         labsTimer?.cancel()

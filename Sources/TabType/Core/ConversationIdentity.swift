@@ -6,6 +6,12 @@ struct ConversationIdentity: Equatable, Sendable {
     let key: String
     let recipient: String?
 
+    /// A display label can be shared by two contacts. Persistent spelling
+    /// choices need an unambiguous route or Messages conversation handle.
+    var hasStableIdentifier: Bool {
+        ["messages:id:", "slack:route:", "discord:route:", "messenger:route:"].contains { key.hasPrefix($0) }
+    }
+
     private enum Service: String {
         case messages, slack, discord, messenger, other
     }

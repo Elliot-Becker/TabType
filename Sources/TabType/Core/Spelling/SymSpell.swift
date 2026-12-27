@@ -2,7 +2,7 @@ import Foundation
 
 /// Symmetric-delete spelling corrector (Wolf Garbe's SymSpell algorithm).
 /// Builds a delete-index once (in the background) and answers nearest-word lookups.
-final class SymSpell {
+struct SymSpell: Sendable {
     private let maxEditDistance: Int
     private let prefixLength: Int
 
@@ -16,7 +16,7 @@ final class SymSpell {
     }
 
     /// Parse a "word<space>frequency" dictionary and build the index.
-    func load(contents: String) {
+    mutating func load(contents: String) {
         for line in contents.split(separator: "\n") {
             let parts = line.split(separator: " ")
             guard parts.count >= 2 else { continue }
@@ -66,13 +66,14 @@ final class SymSpell {
 
     /// Best correction for `input`, or nil if it's already a known word or no
     /// confident suggestion exists.
-    func bestSuggestion(_ input: String) -> String? {
+    func bestSuggestion(_ input: String, forAcceptance: Bool = false) -> String? {
         guard isReady else { return nil }
         let word = input.lowercased()
         if words[word] != nil { return nil }               // already valid
         guard word.count >= 3 else { return nil }
 
-        var best: (word: String, dist: Int, freq: Int)?
+        var best: (word: String, dist: Int, score: Double)?
+        var runnerUpScore = 0.0
         var considered = Set<String>()
         for cand in candidateDeletes(word) {
             guard let list = deletes[cand] else { continue }
@@ -81,10 +82,33 @@ final class SymSpell {
                 let dist = Self.damerauOSA(word, candidateWord, max: maxEditDistance)
                 guard dist >= 0 else { continue }
                 let freq = words[candidateWord] ?? 0
-                if best == nil || dist < best!.dist || (dist == best!.dist && freq > best!.freq) {
-                    best = (candidateWord, dist, freq)
+                // Normal autocorrect ranks by distance, then frequency. On Tab,
+                // let an overwhelmingly common two-edit word beat a rare neighbor
+                // ("dxferent" is closer to "deferent" than to "different").
+                if forAcceptance && dist > 1 {
+                    guard dist == 2, word.count >= 7, candidateWord.count >= 7, freq >= 1000 else { continue }
                 }
+                // For short words an unrelated common word can be one
+                // initial-letter substitution away. Prefer a matching start.
+                let initialPenalty = word.count == 4 && candidateWord.first != word.first ? 10.0 : 1.0
+                let score = Double(freq) / initialPenalty / (forAcceptance && dist == 2 ? 100 : 1)
+                if let current = best {
+                    if forAcceptance {
+                        runnerUpScore = max(runnerUpScore, min(score, current.score))
+                        if score <= current.score { continue }
+                    } else if dist > current.dist || (dist == current.dist && score <= current.score) {
+                        continue
+                    }
+                }
+                best = (candidateWord, dist, score)
             }
+        }
+        // Skip ties regardless of dictionary traversal order. Two edits
+        // require a fourfold lead after applying the distance penalty.
+        if forAcceptance, let best {
+            guard best.score > runnerUpScore else { return nil }
+            if word.count == 4, best.word.first != word.first || best.score < 1000 { return nil }
+            if best.dist == 2 && best.score < 4 * runnerUpScore { return nil }
         }
         return best?.word
     }
