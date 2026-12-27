@@ -1,5 +1,19 @@
 import AppKit
 
+/// Ends a command after three typed characters in a row that can't lead to a match.
+struct UnmatchedStreak {
+    private var count = 0
+
+    /// Returns true when the command should end.
+    mutating func typed(isDead: Bool) -> Bool {
+        count = isDead ? count + 1 : 0
+        return count >= 3
+    }
+
+    /// Deleting is fixing a mistake, so earlier misses no longer count.
+    mutating func reset() { count = 0 }
+}
+
 /// Detects and drives inline `:emoji:` and `/macro` commands from the keystroke
 /// stream, previews results, and reports acceptance back to the Engine. While a
 /// command is active, LLM ghost suggestions are suppressed.
@@ -12,9 +26,7 @@ final class InlineCommandController {
     private var lastChar: Character?
     /// Which char started the session ("/" or ":"), for verifying it still exists.
     private var triggerChar: Character = "/"
-    /// Consecutive appended chars for which the query matched nothing and can no
-    /// longer become a match — after 3, the session gives up instead of chasing.
-    private var unmatchedStreak = 0
+    private var unmatchedStreak = UnmatchedStreak()
     /// Bumped on every state change so async trigger-verification callbacks can
     /// detect they're stale and no-op.
     private var generation = 0
@@ -43,6 +55,7 @@ final class InlineCommandController {
                 cancel()                    // deleted the trigger itself
             } else {
                 query.removeLast()
+                unmatchedStreak.reset()
                 refreshPreview(caretRect())
                 // The keystroke counter desyncs on selection-deletes (one event,
                 // many chars gone) — verify against the REAL field text once the
@@ -88,12 +101,7 @@ final class InlineCommandController {
         refreshPreview(caretRect())
         // Give up once the query is clearly going nowhere — no match now and no
         // way to become one — instead of shadowing normal typing indefinitely.
-        if queryIsDead() {
-            unmatchedStreak += 1
-            if unmatchedStreak >= 3 { cancel(); return false }
-        } else {
-            unmatchedStreak = 0
-        }
+        if unmatchedStreak.typed(isDead: queryIsDead()) { cancel(); return false }
         return true
     }
 
@@ -212,7 +220,7 @@ final class InlineCommandController {
         query = ""
         candidates = []
         selectedIndex = 0
-        unmatchedStreak = 0
+        unmatchedStreak.reset()
         generation += 1
         preview.hide()
     }
