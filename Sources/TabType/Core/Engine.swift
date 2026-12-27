@@ -2511,14 +2511,20 @@ final class Engine: ObservableObject {
         DispatchQueue.main.async {
             guard ContentAccessPolicy.isCurrent(origin) else { return }
             guard let actual = self.currentFieldText(in: origin, policy: insertPolicy) else { return }
-            guard !actual.hasSelection,
-                  correction == nil || (actual.hasAccessibleText && self.pendingKeys.isEmpty
-                      && self.fieldRead?.caret == originalCaret
-                      && AccessibilityBridge.hasCollapsedCaret(of: origin.element)),
-                  !actual.hasAccessibleText
-                   || (actual.input == anchor.before && actual.afterCursor == anchor.after) else {
-                self.clearSuggestion()
-                return
+            guard !actual.hasSelection else { self.clearSuggestion(); return }
+            if actual.hasAccessibleText {
+                guard actual.input == anchor.before, actual.afterCursor == anchor.after else {
+                    self.clearSuggestion()
+                    return
+                }
+            }
+            if correction != nil {
+                guard actual.hasAccessibleText, self.pendingKeys.isEmpty,
+                      self.fieldRead?.caret == originalCaret,
+                      AccessibilityBridge.hasCollapsedCaret(of: origin.element) else {
+                    self.clearSuggestion()
+                    return
+                }
             }
             // Synthesized keystrokes are invisible to the tap (injected marker), so
             // stamp the keystroke clock manually — the settle gate must treat the
